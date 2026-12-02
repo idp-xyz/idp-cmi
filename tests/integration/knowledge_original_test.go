@@ -402,7 +402,8 @@ func TestOriginalKeyUsesTheCanonicalID(t *testing.T) {
 	}
 }
 
-// A store that refuses the delete fails the erasure's originals domain: the erasure is not verified until it is done (S14).
+// A store that refuses the delete fails the erasure's originals domain: the erasure is not verified until it is done (S14). It is retrying (pending, with
+// its domain errors); failed is for good, after the last attempt (H6, D82).
 func TestOriginalErasureFailureIsNotVerified(t *testing.T) {
 	e := newEnv(t)
 	kbSources(e)
@@ -418,7 +419,7 @@ func TestOriginalErasureFailureIsNotVerified(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := e.must(200, "GET", "/api/v1/erasures/"+er["erasureId"].(string), "alice", nil)
-	if got["status"] != "failed" || got["domains"].(map[string]any)["originals"].(map[string]any)["status"] != "failed" || len(fs.Keys()) != 1 {
+	if got["status"] != "pending" || got["domains"].(map[string]any)["originals"].(map[string]any)["status"] != "failed" || len(fs.Keys()) != 1 {
 		t.Fatalf("erasure %v", got)
 	}
 	fs.deleteErr.Store(nil)

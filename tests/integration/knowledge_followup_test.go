@@ -465,7 +465,7 @@ func TestErasureFailsWhenAnObjectSurvivesItsDelete(t *testing.T) {
 	if _, err := e.store.Purge(context.Background(), e.tenantA, 5); err != nil {
 		t.Fatal(err)
 	}
-	if got := e.must(200, "GET", "/api/v1/erasures/"+er["erasureId"].(string), "alice", nil); got["status"] != "failed" {
+	if got := e.must(200, "GET", "/api/v1/erasures/"+er["erasureId"].(string), "alice", nil); got["status"] != "pending" {
 		t.Fatalf("an object that is still there, and the erasure is %v", got["status"])
 	}
 }

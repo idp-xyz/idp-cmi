@@ -156,11 +156,13 @@ func newEnvOn(t *testing.T, ownerURL, serviceURL string) *env {
 		"erin":  {tenantB, []string{authorization.RoleAdmin, authorization.RoleReader}},
 		// H6 (D82): two erasers, who may only erase (an erasure is asked by one and approved by the other), one of the other tenant,
 		// and HOST's own service identity
-		"eli":     {tenantA, []string{authorization.RoleEraser}},
-		"eva":     {tenantA, []string{authorization.RoleEraser}},
-		"evo":     {tenantA, []string{authorization.RoleEraser}},
-		"fay":     {tenantB, []string{authorization.RoleEraser}},
-		"hostsvc": {tenantA, []string{authorization.RoleReader, authorization.RoleWriter, authorization.RoleHost}},
+		"eli":      {tenantA, []string{authorization.RoleEraser}},
+		"eva":      {tenantA, []string{authorization.RoleEraser}},
+		"evo":      {tenantA, []string{authorization.RoleEraser}},
+		"fia":      {tenantB, []string{authorization.RoleEraser}},
+		"hostonly": {tenantA, []string{authorization.RoleHost}},
+		"fay":      {tenantB, []string{authorization.RoleEraser}},
+		"hostsvc":  {tenantA, []string{authorization.RoleReader, authorization.RoleWriter, authorization.RoleHost}},
 	} {
 		tok, err := identity.DevToken([]byte(devSecret), profile, name, spec.tenant, spec.roles, time.Hour)
 		if err != nil {

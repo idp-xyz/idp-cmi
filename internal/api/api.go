@@ -875,8 +875,10 @@ func (a *API) Handler() http.Handler {
 		if err := postgres.ValidateHostRedactions(in.PackageIDs, in.RunRefs); err != nil {
 			return 0, nil, transport.Fail(http.StatusUnprocessableEntity, "INVALID", err.Error())
 		}
-		if len(in.Subject) > 512 {
-			return 0, nil, transport.Fail(http.StatusUnprocessableEntity, "INVALID", "subject is at most 512 characters")
+		if in.Subject != "" {
+			if err := postgres.ValidSubject(in.Subject); err != nil {
+				return 0, nil, transport.Fail(http.StatusUnprocessableEntity, "INVALID", err.Error())
+			}
 		}
 		out, err := a.Store.HostRedactions(r.Context(), p.Tenant, p.Subject, in.Subject, in.PackageIDs, in.RunRefs)
 		return 200, out, err

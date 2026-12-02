@@ -32,6 +32,9 @@ ALTER TABLE erasures NO FORCE ROW LEVEL SECURITY;
 ALTER TABLE tenant_keys NO FORCE ROW LEVEL SECURITY;
 ALTER TABLE audit_events NO FORCE ROW LEVEL SECURITY;
 
+-- failed is for good (the attempts are used up); an erasure that failed and may still be retried is pending, as the worker now keeps it
+UPDATE erasures SET status = 'pending' WHERE status = 'failed' AND attempts < 5;
+
 -- HMAC-SHA256 as the Go code computes it (key shorter than the block, message = label, a zero byte, value), built from sha256(bytea) of
 -- PostgreSQL 11 and later, so that no extension is needed
 CREATE FUNCTION pg_temp.hmac_hex(k bytea, label text, val text) RETURNS text LANGUAGE plpgsql AS $$

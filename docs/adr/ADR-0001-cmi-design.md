@@ -1066,6 +1066,20 @@ R04、R05 在评测测试（`TestRetrievalOnTheLargeSet`、`TestRetrievalOnTheHe
 | R620 | migration: a legacy erasure that failed for good has its HMAC | `TestH6MigrationScrubsAndBackfillsLegacyErasures` |
 | R621 | migration: and keeps no subject in the clear | `TestH6MigrationScrubsAndBackfillsLegacyErasures` |
 | R622 | migration: the denials by the policy point keep no erasure reason | `TestH6MigrationScrubsAndBackfillsLegacyErasures` |
+| R623 | a retrying erasure is pending: failed only at the last attempt | `TestH6AnErasureDoesNotVerifyOverPersonalContentThatCameLate` / `TestH6AFailedErasureIsTerminalAndANewRequestTakesOver` |
+| R624 | the last attempt is the max-th, no sixth runs | `TestH6AFailedErasureIsTerminalAndANewRequestTakesOver` |
+| R625 | a retry waits its backoff | `TestH6AFailedErasureIsTerminalAndANewRequestTakesOver` |
+| R626 | one erasure that errors does not stop the ones behind it | `TestH6AnErasureThatErrorsDoesNotHaltTheWorker` |
+| R627 | one tenant that errors does not stop the tenants after it | `TestH6AnErasureThatErrorsDoesNotHaltTheWorker` |
+| R628 | a subject is not empty | `TestH6ReservedSubjectsAreRefused` |
+| R629 | a subject is not (none) | `TestH6ReservedSubjectsAreRefused` |
+| R630 | a subject is not an erased- marker | `TestH6ReservedSubjectsAreRefused` |
+| R631 | a subject is not a deleted- marker | `TestH6ReservedSubjectsAreRefused` |
+| R632 | a subject has no control characters | `TestH6ReservedSubjectsAreRefused` |
+| R633 | a subject is at most 512 characters | `TestH6ReservedSubjectsAreRefused` |
+| R634 | an erasure request checks its subject | `TestH6ReservedSubjectsAreRefused` |
+| R635 | the HOST route checks its subject | `TestH6ReservedSubjectsAreRefused` |
+| R636 | an eraser-only token opens no route of the router but its own | `TestH6EraserAndHostOnlyTokensOpenNoRouteButTheirOwn` |
 
 **KB5（D81）：R365 到 R459**，2026-12-02 逐行在隔离的副本里删掉那一处控制、跑对应的测试、看到它失败（`tests/integration/kb5_*_test.go` 与 `internal/kbzip/kbzip_test.go`）；删除是把条件换成恒真或恒假、把语句换成什么也不做，换完要能编译。**两处原来的行被取消**：「已经完成的条目重启后不再做」与「擦除请求人时删他任务的条目」——前者由 `outcomeOf`（已有原件的版本直接得出结果）单独也保证幂等，后者由删任务行时的 `ON DELETE CASCADE` 兜底，各自删掉都不会让任何测试失败，所以不算控制。并发的相同上传那一行（库行的 `FOR UPDATE`）靠竞态失败，用 `-count=8` 跑。没有测试的控制：`dedupe` 里「规范版本没有被擦除」的条件（被擦除的版本同时是 revoked，已被状态条件挡住）、`findOrphan`（重启后找回崩溃前建好的版本，要在两个事务之间杀进程才造得出来）、导入失败的条目撤回它的半份版本。
 
@@ -1170,3 +1184,13 @@ R04、R05 在评测测试（`TestRetrievalOnTheLargeSet`、`TestRetrievalOnTheHe
 3. **应答回显租户**：HOST 路由的应答多一个顶层 `tenant`（令牌里的租户），HOST 可以据此发现凭据与租户不匹配。契约 1.9.0 内的新增（`HostRedaction` 必有 `tenant`）。
 4. **主体不批准自己的擦除**：批准人等于被擦除的主体是 409（原来只拦请求人是主体）。
 5. **迁移 0023 里的旧擦除**：已经用完次数的失败擦除（`status = 'failed'` 且 `attempts >= 5`）也算出 HMAC，且**不再留着 `subject_plain`**（它不再被重试），以后同一主体的新擦除接手它的目标；还能重试的失败擦除照旧留着原文（清理要用）。旧的 `pdp.deny` 审计行里存着擦除理由的 `purpose` 换成 `erasure`。
+
+### D82 补记五：失败是终态；一个出错的擦除不拖住别的（2026-12-02，决策人委托维护方决定；迁移 0023 未推送，原地修改）
+
+**缺陷**：重试中的擦除是 `failed`（次数没用完），唯一索引不算 `failed`，所以这时对同一主体的新请求会插入第二条；工作线程下一轮把第一条改回 `running` 时撞上唯一索引，`Purge` 在第一个错误处返回、`PurgeAll` 跟着返回；第一条是该租户最老的，之后每一轮都停在它那里，后面的租户从此没人做。**与 HOST、Workspace、MCP 一致的决定**：
+1. **`failed` 是终态**，只在**最后一次尝试**（第 max 次，缺省 5，不多一次）之后出现，此时 `subject_plain` 清掉。**重试中的擦除保持 `pending`**，带着 `attempts`、各域的错误与退避（`RetryBackoff` 乘已试次数；第一次不等）。工作线程只取 `pending`、`running` 且次数没用完的。因此重试中的擦除仍占着主体（唯一索引、写入屏障都认 `pending`、`running`）：对同一主体的新请求返回它（200）；终态 `failed` 之后的新请求是一条新的擦除，批准时接手旧的目标（补记第 4 条）。`RequestErasure` 回头按主体找已有擦除时同样排除 `failed`。
+2. **`Purge` 与 `PurgeAll` 遇到一条擦除出错，记下错误、继续做后面的**（同租户的下一条、下一个租户），在最后把各个错误合并返回，由调用者记日志；下一轮再试出错的那条。测试用一个只对某条擦除报错的触发器造出来。
+3. **迁移 0023**：旧的"失败但还没用完次数"的擦除改成 `pending`；用完的仍是 `failed`（补记四已给它们 HMAC、清了原文）。
+4. **主体的写法**：`ValidSubject`——空或只有空白、`(none)`、以 `erased-` 或 `deleted-` 开头（那是脱敏写下的标记）、含控制字符、超过 512 个字符，都是 **422**；擦除请求与 HOST 路由的 `subject` 一样。
+5. **擦除员与 HOST 的令牌不能打开自己之外的路由**：表驱动测试读出路由器源码里所有 `mux.Handle`，只有 `cmi-eraser` 的令牌与只有 `cmi-host` 的令牌对每一条（自己的除外）都得 403，所以新加的没有角色检查的路由会让它失败。写这个测试时没有路由被查出来放行（它一开始就是绿的，是守卫，不是修复）。
+**没有单独一行的控制**：`Purge` 的取数条件里"不取 `failed`"（`attempts < max` 已经挡住，两道互相遮住）；`RequestErasure` 回头找已有擦除时排除 `failed`（要两个请求竞态才造得出来）。

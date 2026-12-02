@@ -15,6 +15,8 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -73,8 +75,9 @@ func TestH6PersonalWritesAreBarredWhileTheErasureRunsWithAStableCode(t *testing.
 	e.must(201, "POST", "/v1/knowledge/documents", "carol", kbDoc("member-notes", "kb://me/carol-note", "", "carol note"))
 }
 
-// The reviewer's scenario: the originals delete fails, the erasure is failed with its content domain done, the member uploads a note, the
-// store recovers: the erasure must not verify over a note that is alive and a base that still names the subject.
+// The reviewer's scenario: the originals delete fails, the erasure is retrying with its content domain done, a note gets into the personal base
+// through a gap in the barrier (here: with the barrier switched off for the moment), the store recovers: the erasure must not verify over a note
+// that is alive and a base that still names the subject. While it retries the erasure is pending and the barrier is on.
 func TestH6AnErasureDoesNotVerifyOverPersonalContentThatCameLate(t *testing.T) {
 	e := h6Quinn(t)
 	fs := &flaky{Mem: &blob.Mem{}}
@@ -88,11 +91,23 @@ func TestH6AnErasureDoesNotVerifyOverPersonalContentThatCameLate(t *testing.T) {
 	if _, err := e.store.Purge(context.Background(), e.tenantA, 5); err != nil {
 		t.Fatal(err)
 	}
-	if got := e.must(200, "GET", "/api/v1/erasures/"+er["erasureId"].(string), "eli", nil); got["status"] != "failed" {
-		t.Fatalf("setup: %v", got)
+	if got := e.must(200, "GET", "/api/v1/erasures/"+er["erasureId"].(string), "eli", nil); got["status"] != "pending" || got["attempts"] != 1.0 {
+		t.Fatalf("setup: a retrying erasure is pending, not failed: %v", got)
 	}
-	// a failed erasure bars nothing: the member uploads a note
-	e.must(201, "POST", "/v1/knowledge/documents", quinn, kbDoc("member-notes", "kb://me/late", "", "quinnlate arrived while the erasure was failed"))
+	// a retrying erasure holds the barrier
+	e.must(409, "POST", "/v1/knowledge/documents", quinn, kbDoc("member-notes", "kb://me/blocked", "", "quinnblocked"))
+	conn := e.ownerConn()
+	var hm string
+	if err := conn.QueryRow(context.Background(), `SELECT subject_hmac FROM erasures WHERE id = $1`, er["erasureId"]).Scan(&hm); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(context.Background(), `UPDATE erasures SET subject_hmac = NULL WHERE id = $1`, er["erasureId"]); err != nil {
+		t.Fatal(err)
+	}
+	e.must(201, "POST", "/v1/knowledge/documents", quinn, kbDoc("member-notes", "kb://me/late", "", "quinnlate arrived through a gap in the barrier"))
+	if _, err := conn.Exec(context.Background(), `UPDATE erasures SET subject_hmac = $2 WHERE id = $1`, er["erasureId"], hm); err != nil {
+		t.Fatal(err)
+	}
 	fs.deleteErr.Store(nil)
 	for i := 0; i < 3; i++ {
 		if _, err := e.store.Purge(context.Background(), e.tenantA, 5); err != nil {
@@ -100,7 +115,6 @@ func TestH6AnErasureDoesNotVerifyOverPersonalContentThatCameLate(t *testing.T) {
 		}
 	}
 	got := e.must(200, "GET", "/api/v1/erasures/"+er["erasureId"].(string), "eli", nil)
-	conn := e.ownerConn()
 	var alive int
 	if err := conn.QueryRow(context.Background(), `SELECT count(*) FROM knowledge_chunks WHERE content LIKE '%quinnlate%' OR search::text LIKE '%quinnlate%'`).Scan(&alive); err != nil {
 		t.Fatal(err)
@@ -116,7 +130,9 @@ func TestH6AnErasureDoesNotVerifyOverPersonalContentThatCameLate(t *testing.T) {
 	}
 }
 
-func TestH6AFailedErasureIsReplacedByANewRequestAndRetriesWaitTheirBackoff(t *testing.T) {
+// failed is for good (ADR-0001 D82): a retrying erasure is pending and a new request for the subject returns it; at the last attempt, and not one
+// later, it is failed, holds nothing, and the next request is a new erasure that takes over.
+func TestH6AFailedErasureIsTerminalAndANewRequestTakesOver(t *testing.T) {
 	e := h6Quinn(t)
 	fs := &flaky{Mem: &blob.Mem{}}
 	e.store.Originals = fs
@@ -126,27 +142,34 @@ func TestH6AFailedErasureIsReplacedByANewRequestAndRetriesWaitTheirBackoff(t *te
 	}
 	fs.deleteErr.Store(fail(errors.New("store unreachable")))
 	first := e.erased(map[string]any{"subject": quinn, "reason": "left"})
-	// a retry waits its backoff: the failed erasure is not touched again at once
 	e.store.RetryBackoff = time.Hour
 	if _, err := e.store.Purge(context.Background(), e.tenantA, 5); err != nil {
 		t.Fatal(err)
 	}
+	// it fails once and is retrying: pending, and a new request for the subject returns it (200), not a second erasure
+	if st, again := e.requestErasure("eva", map[string]any{"subject": quinn, "reason": "left"}); st != 200 || again["erasureId"] != first["erasureId"] || again["status"] != "pending" {
+		t.Fatalf("%d %v", st, again)
+	}
+	// a retry waits its backoff
 	if n, err := e.store.Purge(context.Background(), e.tenantA, 5); err != nil || n != 0 {
-		t.Fatalf("the failed erasure was retried inside its backoff: %d %v", n, err)
+		t.Fatalf("the erasure was retried inside its backoff: %d %v", n, err)
 	}
 	e.store.RetryBackoff = 0
-	// the last attempt: the erasure is failed for good, and it no longer holds the subject's name
-	if n, err := e.store.Purge(context.Background(), e.tenantA, 2); err != nil || n != 1 {
-		t.Fatalf("%d %v", n, err)
+	for i := 0; i < 4; i++ { // attempts 2 to 5
+		if n, err := e.store.Purge(context.Background(), e.tenantA, 5); err != nil || n != 1 {
+			t.Fatalf("attempt %d: %d %v", i+2, n, err)
+		}
 	}
 	conn := e.ownerConn()
 	var status string
 	var plain *string
-	if err := conn.QueryRow(context.Background(), `SELECT status, subject_plain FROM erasures WHERE id = $1`, first["erasureId"]).Scan(&status, &plain); err != nil || status != "failed" || plain != nil {
-		t.Fatalf("%s %v %v", status, plain, err)
+	var attempts int
+	if err := conn.QueryRow(context.Background(), `SELECT status, subject_plain, attempts FROM erasures WHERE id = $1`, first["erasureId"]).Scan(&status, &plain, &attempts); err != nil || status != "failed" || plain != nil || attempts != 5 {
+		t.Fatalf("%s %v %d %v", status, plain, attempts, err)
 	}
-	if n, err := e.store.Purge(context.Background(), e.tenantA, 2); err != nil || n != 0 {
-		t.Fatalf("a failed erasure past its attempts is retried: %d %v", n, err)
+	// no sixth attempt
+	if n, err := e.store.Purge(context.Background(), e.tenantA, 5); err != nil || n != 0 || fs.deletes.Load() != 5 {
+		t.Fatalf("a failed erasure is retried: %d %v, %d deletes", n, err, fs.deletes.Load())
 	}
 	// the subject is not stuck: a new request is a new erasure, and it finishes what the failed one left
 	fs.deleteErr.Store(nil)
@@ -155,11 +178,38 @@ func TestH6AFailedErasureIsReplacedByANewRequestAndRetriesWaitTheirBackoff(t *te
 		t.Fatalf("%d %v", st, second)
 	}
 	e.must(200, "POST", "/api/v1/erasures/"+second["erasureId"].(string)+"/approve", "eva", nil)
-	if _, err := e.store.Purge(context.Background(), e.tenantA, 2); err != nil {
+	if _, err := e.store.Purge(context.Background(), e.tenantA, 5); err != nil {
 		t.Fatal(err)
 	}
 	if got := e.must(200, "GET", "/api/v1/erasures/"+second["erasureId"].(string), "eli", nil); got["status"] != "verified" || len(fs.Keys()) != 0 {
 		t.Fatalf("%v %v", got, fs.Keys())
+	}
+}
+
+// One erasure that cannot be worked does not stop the others: not those behind it in its tenant, not the other tenants.
+func TestH6AnErasureThatErrorsDoesNotHaltTheWorker(t *testing.T) {
+	e := h6Env(t)
+	conn := e.ownerConn()
+	bad := e.erased(map[string]any{"subject": "s-bad", "reason": "left"})
+	good := e.erased(map[string]any{"subject": "s-good", "reason": "left"})
+	other := e.must(201, "POST", "/api/v1/erasures", "fay", map[string]any{"subject": "s-other", "reason": "left"}, "Idempotency-Key", key())
+	e.must(200, "POST", "/api/v1/erasures/"+other["erasureId"].(string)+"/approve", "fia", nil)
+	for _, q := range []string{
+		`CREATE FUNCTION h6_boom() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'boom'; END $$`,
+		fmt.Sprintf(`CREATE TRIGGER h6_boom BEFORE UPDATE ON erasures FOR EACH ROW WHEN (OLD.id = '%s') EXECUTE FUNCTION h6_boom()`, bad["erasureId"]),
+	} {
+		if _, err := conn.Exec(context.Background(), q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := e.store.PurgeAll(context.Background(), 5); err == nil {
+		t.Fatal("the failure of one erasure is not reported")
+	}
+	for name, id := range map[string]any{"the one behind it in its tenant": good["erasureId"], "the other tenant's": other["erasureId"]} {
+		var status string
+		if err := conn.QueryRow(context.Background(), `SELECT status FROM erasures WHERE id = $1`, id).Scan(&status); err != nil || status != "verified" {
+			t.Fatalf("%s is %s: %v", name, status, err)
+		}
 	}
 }
 
@@ -575,4 +625,75 @@ func TestH6HostRedactionWithASubjectUntiesBothKindsOfPackageAndEchoesTheTenant(t
 
 func identityToken(e *env, name, tenant string, roles ...string) (string, error) {
 	return identity.DevToken([]byte(devSecret), profile, name, tenant, roles, time.Hour)
+}
+
+// An eraser reads no content and HOST's service role opens nothing else: a token that holds only cmi-eraser, and one that holds only cmi-host,
+// get 403 on every route of the router but their own. The route list is read from the router's source, so a route added without a role check
+// fails this test.
+func TestH6EraserAndHostOnlyTokensOpenNoRouteButTheirOwn(t *testing.T) {
+	e := h6Env(t)
+	files, err := filepath.Glob("../../internal/api/*.go")
+	if err != nil || len(files) == 0 {
+		t.Fatalf("%v %v", files, err)
+	}
+	re := regexp.MustCompile(`mux\.Handle(?:Func)?\("([A-Z]+) ([^"]+)"`)
+	type route struct{ method, path string }
+	var routes []route
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		raw, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range re.FindAllStringSubmatch(string(raw), -1) {
+			routes = append(routes, route{m[1], m[2]})
+		}
+	}
+	if len(routes) < 60 {
+		t.Fatalf("found only %d routes: %v", len(routes), routes)
+	}
+	open := map[string]bool{"GET /healthz": true, "GET /readyz": true, "GET /version": true}
+	own := map[string]map[string]bool{
+		"eli":      {"POST /api/v1/erasures": true, "GET /api/v1/erasures": true, "GET /api/v1/erasures/{id}": true, "POST /api/v1/erasures/{id}/approve": true},
+		"hostonly": {"POST /internal/v1/hosts/redactions": true},
+	}
+	seen := map[string]bool{}
+	for _, r := range routes {
+		id := r.method + " " + r.path
+		seen[id] = true
+		path := regexp.MustCompile(`\{[^}]*\}`).ReplaceAllString(r.path, "00000000-0000-4000-8000-000000000001")
+		path = strings.TrimSuffix(path, "...")
+		for who, mine := range own {
+			if open[id] || mine[id] {
+				continue
+			}
+			st, _, body := e.callBytes(r.method, path, who, "application/json", []byte("{}"))
+			if st != 403 {
+				t.Errorf("%s as %s: %d %.120s (an eraser-only or host-only token must get 403 here)", id, who, st, body)
+			}
+		}
+	}
+	for _, m := range own {
+		for id := range m {
+			if !seen[id] {
+				t.Errorf("the route %s is not in the router", id)
+			}
+		}
+	}
+}
+
+// A subject that cannot be a person is refused (422): empty, "(none)", the markers a redaction writes, control characters, too long.
+func TestH6ReservedSubjectsAreRefused(t *testing.T) {
+	e := h6Env(t)
+	for _, bad := range []string{"   ", "(none)", "erased-1a2b3c4d", "deleted-1a2b3c4d", "a\x01b", "a\nb", strings.Repeat("x", 513)} {
+		if st, out := e.call("POST", "/api/v1/erasures", "eli", map[string]any{"subject": bad, "reason": "x"}, "Idempotency-Key", key()); st != 422 {
+			t.Errorf("erasure of %q: %d %v", bad, st, out)
+		}
+		if st, out := hostRedact(e, "hostsvc", map[string]any{"subject": bad, "packageIds": []string{}, "runRefs": []string{"run:1"}}); st != 422 {
+			t.Errorf("HOST route with subject %q: %d %v", bad, st, out)
+		}
+	}
+	e.must(201, "POST", "/api/v1/erasures", "eli", map[string]any{"subject": "an-ordinary-subject", "reason": "x"}, "Idempotency-Key", key())
 }
