@@ -313,6 +313,10 @@ func serve(log *slog.Logger) error {
 		}
 		defer stopConversion()
 	}
+	if store.Originals != nil { // the import of archives (D81): the archive waits in the object store, so there has to be one
+		iw := &postgres.ImportWorker{Store: store, Owner: instanceName(), Log: log}
+		go iw.Run(ctx)
+	}
 	var embedder embedding.Embedder
 	if e := cfg.Embedding; e != nil { // ADR-0001 D11
 		tlsCfg, err := transport.ClientTLS(e.CAFile, "", "")

@@ -547,3 +547,30 @@ func auditNamedBases(ctx context.Context, tx pgx.Tx, tenant string, v Visibility
 	}
 	return nil
 }
+
+// ListMemberBases returns the bases the caller can see (the list of kbListSQL: another member's personal base is never in it) with
+// what the caller may do: canManage is true for an administrator, and for the managers of a unit base, by subject or by a role the
+// caller holds; canWrite is canManage for a base that is active, and the owner's for a personal base. An enterprise base is
+// written and managed by administrators only. Computed here in SQL, from the same facts as canWrite.
+func (s *Store) ListMemberBases(ctx context.Context, tenant string, v Visibility) ([]cmi.MemberKnowledgeBase, error) {
+	out := []cmi.MemberKnowledgeBase{}
+	err := s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT name, display_name, scope_kind, source, status, manage, (status = 'active' AND (manage OR (scope_kind = 'subject' AND scope_id = $1))) AS write FROM (
+				SELECT kb.name, kb.display_name, kb.scope_kind, kb.scope_id, s.name AS source, kb.status,
+				  (kb.scope_kind <> 'subject' AND ($3 OR (kb.scope_kind <> 'tenant' AND ($1 = ANY(kb.manager_subjects) OR kb.manager_roles && $2::text[])))) AS manage
+				FROM knowledge_bases kb JOIN sources s ON s.id = kb.source_id WHERE true`+kbListSQL+`) x ORDER BY name`, v.Subject, rolesOrEmpty(v.Roles), isAdmin(v.Roles))
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var b cmi.MemberKnowledgeBase
+			if err := rows.Scan(&b.Name, &b.DisplayName, &b.Scope.Kind, &b.Source, &b.Status, &b.CanManage, &b.CanWrite); err != nil {
+				return err
+			}
+			out = append(out, b)
+		}
+		return rows.Err()
+	})
+	return out, err
+}

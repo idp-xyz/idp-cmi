@@ -7,6 +7,7 @@ import (
 	"errors"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -615,4 +616,64 @@ func parseRange(s string) *cellRange {
 
 func (a *cellRange) overlaps(b *cellRange) bool {
 	return a.c1 <= b.c2 && b.c1 <= a.c2 && a.r1 <= b.r2 && b.r1 <= a.r2
+}
+
+// Outline lists the places of the version of a document the caller may read: the chunks of that version in document order, adjacent
+// chunks with the same place counted together, with a line to show for each place and no text (KB5, D81). The version is found under
+// the visibility of read: whatever read does not see is a NOT_FOUND here too, and another member's personal base is outlined only when
+// the request names the member (scope). require, when set, is the version the caller has already been cleared for (the PDP).
+func (r *Resolver) Outline(ctx context.Context, tenant string, v postgres.Visibility, id, require string, scope *cmi.Scope) (*cmi.Outline, error) {
+	q := postgres.DocQuery{DocumentID: id, Via: "outline", RequireID: require, NamedOwner: ownerOf(scope)}
+	view, err := r.Store.DocumentChunks(ctx, tenant, v, q, false)
+	if err != nil {
+		return nil, err
+	}
+	out := &cmi.Outline{DocumentID: view.Document.ID, Version: view.Document.Version, Outline: []cmi.OutlineEntry{}}
+	var lastKey string
+	for _, c := range view.Chunks {
+		l := cmi.Locator{}
+		if c.Locator != nil {
+			l = *c.Locator
+		}
+		key := strings.Join(l.Headings, "\x1f") + "\x1e" + strconv.Itoa(l.Page) + "\x1e" + strconv.Itoa(l.Slide) + "\x1e" + l.Sheet + "\x1e" + l.Range + "\x1e" + l.Table
+		if n := len(out.Outline); n > 0 && key == lastKey {
+			out.Outline[n-1].ChunkCount++
+			continue
+		}
+		lastKey = key
+		out.Outline = append(out.Outline, cmi.OutlineEntry{Locator: l, Label: outlineLabel(l), ChunkCount: 1})
+	}
+	// the read of another member's personal base is recorded once, now that it has succeeded (D78)
+	if err := r.Store.AuditDocumentRead(ctx, tenant, v, view.Document.KnowledgeBase, view.Document.ID, "outline"); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// outlineLabel is the line shown for a place: the heading path, then the page, slide, sheet with its cells, or table. Plain text.
+func outlineLabel(l cmi.Locator) string {
+	var parts []string
+	if len(l.Headings) > 0 {
+		parts = append(parts, strings.Join(l.Headings, " › "))
+	}
+	if l.Page > 0 {
+		parts = append(parts, "Page "+strconv.Itoa(l.Page))
+	}
+	if l.Slide > 0 {
+		parts = append(parts, "Slide "+strconv.Itoa(l.Slide))
+	}
+	if l.Sheet != "" {
+		s := l.Sheet
+		if l.Range != "" {
+			s += "!" + l.Range
+		}
+		parts = append(parts, s)
+	}
+	if l.Table != "" {
+		parts = append(parts, "Table "+l.Table)
+	}
+	if len(parts) == 0 {
+		return "Text"
+	}
+	return strings.Join(parts, " · ")
 }

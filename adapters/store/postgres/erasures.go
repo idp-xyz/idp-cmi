@@ -161,6 +161,12 @@ func (s *Store) RequestErasure(ctx context.Context, tenant string, sel ErasureSe
 				return err
 			}
 		}
+		if len(documentIDs) > 0 { // the version a duplicate upload ended as is a name of the content (its title, its uri): it goes with the document (D81)
+			if err := add(&documentIDs, `SELECT a.duplicate_document_id::text FROM knowledge_aliases a JOIN knowledge_documents d ON d.id = a.duplicate_document_id
+				WHERE a.document_id = ANY($1::uuid[]) AND d.erasure_id IS NULL`, documentIDs); err != nil {
+				return err
+			}
+		}
 		recordIDs, documentIDs = unique(recordIDs), unique(documentIDs)
 		if len(recordIDs)+len(documentIDs) == 0 {
 			return fail("NOT_FOUND", "nothing matches the selector (or it is already under erasure)")
@@ -364,7 +370,15 @@ func (s *Store) purgeOne(ctx context.Context, tenant, id string) error {
 // purgeDomain erases one domain for the erasure's targets; returns rows affected.
 func (s *Store) purgeDomain(ctx context.Context, tenant, domain string, e *Erasure) (int, error) {
 	if domain == "originals" {
-		return s.deleteOriginals(ctx, tenant, e.DocumentIDs)
+		n, err := s.deleteOriginals(ctx, tenant, e.DocumentIDs)
+		if err != nil {
+			return n, err
+		}
+		if e.Selector.Subject != "" { // the archives of the importer's jobs (D81)
+			m, err := s.deleteImportRecords(ctx, tenant)
+			return n + m, err
+		}
+		return n, nil
 	}
 	n := 0
 	err := s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
@@ -410,6 +424,18 @@ func (s *Store) purgeDomain(ctx context.Context, tenant, domain string, e *Erasu
 				if err := count(`UPDATE knowledge_documents SET owner = '' WHERE owner = $1`, e.Selector.Subject); err != nil {
 					return err
 				}
+				// what the subject wrote in reports (the words, who) and when resolving them (who, the note): a placeholder stays (D81)
+				if err := count(`UPDATE knowledge_reports SET text = $2, where_text = '', reported_by = $2 WHERE reported_by = $1`, e.Selector.Subject, Erased); err != nil {
+					return err
+				}
+				if err := count(`UPDATE knowledge_reports SET resolved_by = $2, note = '' WHERE resolved_by = $1`, e.Selector.Subject, Erased); err != nil {
+					return err
+				}
+				// the jobs that expanded archives for the subject: their entries (the file names) go, the job is ended and anonymous
+				// until the originals domain has deleted its archive
+				if err := func() error { k, err := anonymizeImportsOf(ctx, tx, e.Selector.Subject); n += k; return err }(); err != nil {
+					return err
+				}
 				// the personal base itself names the subject (its scope, and its name is a slug of the subject): it is renamed
 				// to something derived from its id and closed. A member who is still around gets a new base on their next upload
 				if err := count(`UPDATE knowledge_bases SET name = 'personal-erased-' || substr(replace(id::text, '-', ''), 1, 12), scope_id = 'erased-' || id::text,
@@ -420,6 +446,19 @@ func (s *Store) purgeDomain(ctx context.Context, tenant, domain string, e *Erasu
 			// the conversions of the documents (their notices quote the document, their staged text is an object under the
 			// document's prefix, which the originals domain sweeps) and the tickets that were presented for them (D69)
 			if err := count(`DELETE FROM knowledge_conversions WHERE document_id = ANY($1::uuid[])`, e.DocumentIDs); err != nil {
+				return err
+			}
+			// the reports against the documents, their aliases, and the names of their files in import records (D81)
+			if err := count(`DELETE FROM knowledge_reports WHERE document_id = ANY($1::uuid[])`, e.DocumentIDs); err != nil {
+				return err
+			}
+			if err := count(`DELETE FROM knowledge_aliases WHERE document_id = ANY($1::uuid[]) OR duplicate_document_id = ANY($1::uuid[])`, e.DocumentIDs); err != nil {
+				return err
+			}
+			if err := count(`UPDATE knowledge_import_entries SET path = $2, uri = '', duplicate_of_uri = '' WHERE document_id = ANY($1::uuid[])`, e.DocumentIDs, Erased); err != nil {
+				return err
+			}
+			if err := count(`UPDATE knowledge_import_entries SET duplicate_of_uri = '' WHERE duplicate_of_id = ANY($1::uuid[])`, e.DocumentIDs); err != nil {
 				return err
 			}
 			if err := count(`DELETE FROM knowledge_ticket_uses WHERE document_id = ANY($1::uuid[])`, e.DocumentIDs); err != nil {
@@ -471,7 +510,7 @@ func (s *Store) purgeDomain(ctx context.Context, tenant, domain string, e *Erasu
 			return nil
 		case "audit":
 			// audit rows keep action, subject, time and ids; the detail that may carry content is reduced
-			return count(`UPDATE audit_events SET detail = jsonb_build_object('erased', true, 'erasureId', $2::text) WHERE resource_id = ANY($1::text[]) AND (action IN ('memory.create', 'knowledge.create') OR action LIKE 'knowledge.ingest.%')`,
+			return count(`UPDATE audit_events SET detail = jsonb_build_object('erased', true, 'erasureId', $2::text) WHERE resource_id = ANY($1::text[]) AND (action IN ('memory.create', 'knowledge.create', 'knowledge.original.duplicate') OR action LIKE 'knowledge.ingest.%')`,
 				append(append([]string{}, e.RecordIDs...), e.DocumentIDs...), e.ID)
 		}
 		return fmt.Errorf("unknown domain %s", domain)

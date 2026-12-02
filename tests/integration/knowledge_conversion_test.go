@@ -416,7 +416,7 @@ func TestConcurrencyStaysWithinTheSandboxAndTheNinthRunIsRetried(t *testing.T) {
 	var ids []string
 	for i := 0; i < 8; i++ {
 		id := c.stub("bob", fmt.Sprintf("doc-%d", i), "placeholder")
-		c.put("bob", id, mediaPDF, "%PDF TAG")
+		c.put("bob", id, mediaPDF, fmt.Sprintf("%%PDF TAG %d", i)) // different bytes for each: the same bytes twice in a base are kept once (KB5, D81)
 		ids = append(ids, id)
 	}
 	c.worker.Backoff = func(int) time.Duration { return 0 }

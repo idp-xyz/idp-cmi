@@ -60,9 +60,10 @@ func TestErasingAMemberCoversTheirConversionsInFlight(t *testing.T) {
 	c := newConv(t)
 	c.output("TAG", convtest.Output{Markdown: "<!-- page: 1 -->\nZqxInFlight text.\n"})
 	queued := c.stub("bob", "queued", "placeholder")
-	c.put("bob", queued, mediaPDF, "%PDF TAG")
-	running := c.running("bob", "running", "%PDF TAG")
-	staged := c.running("bob", "staged", "%PDF TAG")
+	// different bytes for each: the same bytes twice in a base are kept once (KB5, D81)
+	c.put("bob", queued, mediaPDF, "%PDF TAG queued")
+	running := c.running("bob", "running", "%PDF TAG running")
+	staged := c.running("bob", "staged", "%PDF TAG staged")
 	if st, _ := c.post(c.tok(c.claims(staged, "write")), []byte("<!-- page: 1 -->\nZqxStagedText\n")); st != 200 {
 		t.Fatalf("staged %d", st)
 	}

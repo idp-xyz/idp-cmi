@@ -66,7 +66,10 @@ const docCols = `d.id::text, s.name, d.uri, CASE WHEN d.erasure_id IS NULL THEN 
 	d.revoked_at, coalesce(d.revoked_by, ''), coalesce(d.revoked_reason, ''), d.created_by, d.created_at, d.flags, d.revision, ` +
 	"(SELECT coalesce(json_agg(json_build_object('type', e.entity_type, 'id', e.entity_id) ORDER BY e.entity_type, e.entity_id), '[]')::text FROM entity_refs e WHERE e.object_kind = 'knowledge' AND e.object_id = d.id), " +
 	"coalesce((SELECT kb.name FROM knowledge_bases kb WHERE kb.id = d.knowledge_base_id), ''), d.valid_from, coalesce(d.doc_type, ''), CASE WHEN d.erasure_id IS NULL THEN d.owner ELSE '' END, d.review_due, " +
-	"coalesce(d.original_media_type, ''), coalesce(d.original_byte_size, 0), coalesce(d.original_sha256, ''), " + ingestSQL
+	"coalesce(d.original_media_type, ''), coalesce(d.original_byte_size, 0), coalesce(d.original_sha256, ''), " + ingestSQL + ", " + aliasesSQL
+
+// aliasesSQL lists the uris that were uploaded with this version's content and kept as names of it (D81).
+const aliasesSQL = `coalesce((SELECT array_agg(a.alias_uri ORDER BY a.alias_uri) FROM knowledge_aliases a WHERE a.document_id = d.id), '{}')`
 
 // ingestSQL is the latest conversion job of the document as JSON (D63): its state, attempts, the code of its failure and the
 // notice for the uploader, never the detail, which may quote the converter.
@@ -81,12 +84,13 @@ type docScan struct {
 	originalMedia, originalSum                  string
 	originalSize                                int64
 	ingest                                      string
+	aliases                                     []string
 }
 
 // dest lists the scan targets of docCols for d.
 func (x *docScan) dest(d *cmi.Document) []any {
 	return []any{&d.ID, &d.Source, &d.URI, &d.Title, &d.Version, &d.ContentSHA256, &d.ByteSize, &d.ChunkCount, &d.Status, &x.validUntil, &d.Sensitivity, &d.ACL.Subjects, &d.ACL.Roles,
-		&x.revokedAt, &x.revokedBy, &x.revokedReason, &d.CreatedBy, &d.CreatedAt, &d.Flags, &d.Revision, &x.entities, &d.KnowledgeBase, &x.validFrom, &d.DocType, &d.Owner, &x.reviewDue, &x.originalMedia, &x.originalSize, &x.originalSum, &x.ingest}
+		&x.revokedAt, &x.revokedBy, &x.revokedReason, &d.CreatedBy, &d.CreatedAt, &d.Flags, &d.Revision, &x.entities, &d.KnowledgeBase, &x.validFrom, &d.DocType, &d.Owner, &x.reviewDue, &x.originalMedia, &x.originalSize, &x.originalSum, &x.ingest, &x.aliases}
 }
 
 func (x *docScan) finish(d *cmi.Document) {
@@ -105,6 +109,9 @@ func (x *docScan) finish(d *cmi.Document) {
 	}
 	setOriginal(d, x.originalMedia, x.originalSize, x.originalSum)
 	d.Ingest = decodeIngest(x.ingest)
+	if len(x.aliases) > 0 {
+		d.Aliases = x.aliases
+	}
 	if x.revokedAt != nil {
 		d.Revocation = &cmi.Revocation{At: *x.revokedAt, By: x.revokedBy, Reason: x.revokedReason}
 	}
@@ -141,6 +148,17 @@ func (s *Store) CreateDocument(ctx context.Context, tenant string, in cmi.Docume
 // With no knowledge base named, the document goes into the caller's personal base, created on first use.
 // The uri is kb://<base>/<path> of the base it lands in.
 func (s *Store) CreateMemberDocument(ctx context.Context, tenant string, in cmi.Document, text string, v Visibility) (*cmi.Document, error) {
+	if in.Source == "" && (in.KnowledgeBase == "" || in.KnowledgeBase == cmi.PersonalAlias) && strings.HasPrefix(in.URI, cmi.PersonalAliasPrefix) {
+		// a create into the personal base names no source (D81): the base's own, or the first user source of the tenant
+		name, err := s.personalSource(ctx, tenant, v.Subject)
+		if err != nil {
+			return nil, err
+		}
+		in.Source = name
+		if in.KnowledgeBase == cmi.PersonalAlias {
+			in.KnowledgeBase = ""
+		}
+	}
 	return s.createDocument(ctx, tenant, in, text, v.Subject, v, true)
 }
 
@@ -254,6 +272,11 @@ func (s *Store) createDocument(ctx context.Context, tenant string, in cmi.Docume
 			id, tenant, src.ID, b.ID, in.URI, in.Title, version, cmi.ContentSHA256(text), len(text), len(parts), validFrom, validUntil, in.DocType, in.Owner, reviewDue, in.Sensitivity, in.ACL.Subjects, in.ACL.Roles, by, docFlags, status); err != nil {
 			return err
 		}
+		if !in.AwaitsOriginal { // a version with text of its own: a uri that was an alias is a document now (D81)
+			if _, err := tx.Exec(ctx, `DELETE FROM knowledge_aliases WHERE knowledge_base_id = $1 AND alias_uri = $2`, b.ID, in.URI); err != nil {
+				return err
+			}
+		}
 		batch := &pgx.Batch{}
 		for i, part := range parts {
 			var vec, vecModel any
@@ -330,9 +353,30 @@ func (s *Store) GetDocument(ctx context.Context, tenant, id string, v Visibility
 	return out, err
 }
 
+// DocFilter narrows a document list (KB5, D81): the documents whose review date has passed (current versions only: a replaced,
+// withdrawn or erased version is nobody's to review), and those the caller is the owner of. $1 is the caller's subject in both lists.
+type DocFilter struct {
+	ReviewOverdue bool
+	OwnerMe       bool
+	// the member list also filters by base ("me" is the caller's personal base), displayed status and document type; the filters are
+	// predicates of the statement, so the limit counts what is left
+	KnowledgeBase, Status, DocType string
+}
+
+func (f DocFilter) sql() string {
+	out := ""
+	if f.ReviewOverdue {
+		out += ` AND d.erasure_id IS NULL AND d.status IN ('active', 'superseded') AND d.review_due IS NOT NULL AND d.review_due <= now()` + notReplacedSQL("d", "now()")
+	}
+	if f.OwnerMe {
+		out += ` AND d.owner = $1`
+	}
+	return out
+}
+
 // ListDocuments returns the tenant's documents, newest first. The documents of members' personal bases are not in the
 // list unless the base is named; naming another member's base is audited (D53).
-func (s *Store) ListDocuments(ctx context.Context, tenant string, v Visibility, base string, limit int) ([]cmi.Document, error) {
+func (s *Store) ListDocuments(ctx context.Context, tenant string, v Visibility, base string, limit int, f DocFilter) ([]cmi.Document, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
@@ -345,7 +389,7 @@ func (s *Store) ListDocuments(ctx context.Context, tenant string, v Visibility, 
 		}
 		rows, err := tx.Query(ctx, `SELECT `+docCols+` FROM knowledge_documents d JOIN sources s ON s.id = d.source_id
 			JOIN knowledge_bases kb ON kb.id = d.knowledge_base_id
-			WHERE ($2 = '' AND (kb.scope_kind <> 'subject' OR kb.scope_id = $1)) OR ($2 <> '' AND kb.name = $2)
+			WHERE (($2 = '' AND (kb.scope_kind <> 'subject' OR kb.scope_id = $1)) OR ($2 <> '' AND kb.name = $2))`+f.sql()+`
 			ORDER BY d.created_at DESC LIMIT $3`, v.Subject, base, limit)
 		if err != nil {
 			return err
@@ -408,9 +452,14 @@ func auditPersonalBase(ctx context.Context, tx pgx.Tx, tenant string, v Visibili
 // is a conflict, on every path (D19).
 func revokeDocument(ctx context.Context, tx pgx.Tx, id, by, reason string, ifMatch int) error {
 	tag, err := tx.Exec(ctx, `UPDATE knowledge_documents SET status = 'revoked', revoked_at = now(), revoked_by = $2, revoked_reason = $3, revision = revision + 1
-		WHERE id = $1 AND status IN ('active', 'superseded', 'pending') AND ($4 = 0 OR revision = $4)`, id, by, reason, ifMatch)
+		WHERE id = $1 AND status IN ('active', 'superseded', 'pending', 'duplicate') AND ($4 = 0 OR revision = $4)`, id, by, reason, ifMatch)
 	if err != nil {
 		return err
+	}
+	if tag.RowsAffected() > 0 { // withdrawing a duplicate version takes its alias away (D81)
+		if _, err := tx.Exec(ctx, `DELETE FROM knowledge_aliases WHERE duplicate_document_id = $1`, id); err != nil {
+			return err
+		}
 	}
 	if tag.RowsAffected() == 0 {
 		if ifMatch != 0 {
@@ -485,7 +534,7 @@ func (s *Store) GetMemberDocument(ctx context.Context, tenant, id string, v Visi
 
 // ListMemberDocuments returns the documents in bases the caller may write, newest first, that the caller can also
 // read: the same predicate as GetMemberDocument (D53).
-func (s *Store) ListMemberDocuments(ctx context.Context, tenant string, v Visibility, limit int) ([]cmi.Document, error) {
+func (s *Store) ListMemberDocuments(ctx context.Context, tenant string, v Visibility, limit int, f DocFilter) ([]cmi.Document, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
@@ -498,8 +547,10 @@ func (s *Store) ListMemberDocuments(ctx context.Context, tenant string, v Visibi
 			JOIN sources s ON s.id = d.source_id
 			JOIN knowledge_bases kb ON kb.id = d.knowledge_base_id, LATERAL (SELECT d.status, d.valid_until, d.sensitivity, d.acl_subjects, d.acl_roles) x
 			WHERE ((kb.scope_kind = 'subject' AND kb.scope_id = $1) OR $1 = ANY(kb.manager_subjects) OR kb.manager_roles && $2::text[])
-			  AND d.erasure_id IS NULL`+aclSQL+excludeSQL("$4")+kbScopeSQL+`
-			ORDER BY d.created_at DESC LIMIT $5`, v.Subject, rolesOrEmpty(v.Roles), rank(v.Ceiling), excluded(v), limit)
+			  AND d.erasure_id IS NULL`+aclSQL+excludeSQL("$4")+kbScopeSQL+f.sql()+`
+			  AND ($6 = '' OR ($6 = 'me' AND kb.scope_kind = 'subject' AND kb.scope_id = $1) OR ($6 <> 'me' AND kb.name = $6))
+			  AND ($7 = '' OR `+docStatusSQL+` = $7) AND ($8 = '' OR d.doc_type = $8)
+			ORDER BY d.created_at DESC LIMIT $5`, v.Subject, rolesOrEmpty(v.Roles), rank(v.Ceiling), excluded(v), limit, f.KnowledgeBase, f.Status, f.DocType)
 		if err != nil {
 			return err
 		}
@@ -738,4 +789,20 @@ func decodeIngest(raw string) *cmi.Ingest {
 		out.NextAttemptAt = *j.NextAttemptAt
 	}
 	return out
+}
+
+// personalSource is the source a member's personal base uses: that of the base when it exists, else the first user source by name.
+func (s *Store) personalSource(ctx context.Context, tenant, subject string) (string, error) {
+	var name string
+	err := s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
+		err := tx.QueryRow(ctx, `SELECT s.name FROM knowledge_bases kb JOIN sources s ON s.id = kb.source_id WHERE kb.scope_kind = 'subject' AND kb.scope_id = $1`, subject).Scan(&name)
+		if errors.Is(err, pgx.ErrNoRows) {
+			err = tx.QueryRow(ctx, `SELECT name FROM sources WHERE kind = 'user' ORDER BY name LIMIT 1`).Scan(&name)
+		}
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fail("INVALID", "no user source is registered: a personal knowledge base needs one")
+		}
+		return err
+	})
+	return name, err
 }

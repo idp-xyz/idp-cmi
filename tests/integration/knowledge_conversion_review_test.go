@@ -30,7 +30,7 @@ func TestVersionsWaitingForTheirTextCountAgainstTheQuota(t *testing.T) {
 		doc := kbDoc("handbook", fmt.Sprintf("kb://small/doc-%d", i), "small", "placeholder")
 		doc["awaitsOriginal"] = true
 		d := c.e.must(201, "POST", "/api/v1/knowledge/documents", "alice", doc)
-		st, _, _ := c.e.callBytes(http.MethodPut, "/v1/knowledge/documents/"+d["documentId"].(string)+"/original", "alice", mediaPDF, []byte(body))
+		st, _, _ := c.e.callBytes(http.MethodPut, "/v1/knowledge/documents/"+d["documentId"].(string)+"/original", "alice", mediaPDF, []byte(fmt.Sprintf("%s%d", body, i))) // different bytes for each: the same bytes twice in a base are kept once (KB5, D81)
 		if st == 200 {
 			accepted++
 		} else if st != 429 {
@@ -173,7 +173,7 @@ func TestSandboxConcurrencyHoldsOverReplicas(t *testing.T) {
 	c.e.store.Conversion.SandboxConcurrency = 2
 	for i := 0; i < 5; i++ {
 		id := c.stub("bob", fmt.Sprintf("d%d", i), "placeholder")
-		c.put("bob", id, mediaPDF, "%PDF TAG")
+		c.put("bob", id, mediaPDF, fmt.Sprintf("%%PDF TAG %d", i)) // different bytes for each (KB5, D81)
 	}
 	a, err := c.e.store.ClaimConversions(context.Background(), "replica-a", 5)
 	if err != nil || len(a) != 2 {

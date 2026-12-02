@@ -1,5 +1,5 @@
 {
-  "description": "idp.telos.cmi 1.7.0 的示例：每一个都是 idp-cmi 实际产出的文档（ContextPackage 经 cmi.Seal 密封，其余是 API 返回的记录）。",
+  "description": "idp.telos.cmi 1.8.0 的示例：每一个都是 idp-cmi 实际产出的文档（ContextPackage 经 cmi.Seal 密封，其余是 API 返回的记录）。",
   "generatedBy": "go test ./internal/cmi -run TestContract -update",
   "examples": [
     {
@@ -579,6 +579,9 @@
       "definition": "KnowledgeDocument",
       "value": {
         "acl": {},
+        "aliases": [
+          "kb://handbook/old/pickup-copy.pdf"
+        ],
         "byteSize": 56,
         "chunkCount": 1,
         "contentSha256": "sha256:ca2636bae99d12371279ee8b00bea64837b9f09ef3d76438f091adb2366e6ee6",
@@ -608,6 +611,26 @@
         "uri": "handbook://pickup",
         "validFrom": "2026-11-02T09:00:00Z",
         "version": 2
+      }
+    },
+    {
+      "definition": "KnowledgeDocument",
+      "value": {
+        "acl": {},
+        "byteSize": 35,
+        "chunkCount": 1,
+        "contentSha256": "sha256:3ba3367e1309e825a7db8a530e34584b6ac61ba1a49d35ec71d28432eeac8dfc",
+        "createdAt": "2026-11-04T08:30:00Z",
+        "createdBy": "alice",
+        "documentId": "e1f0a9b8-0000-4000-8000-000000000083",
+        "knowledgeBase": "handbook",
+        "revision": 2,
+        "sensitivity": "internal",
+        "source": "handbook",
+        "status": "duplicate",
+        "title": "pickup-copy",
+        "uri": "kb://handbook/old/pickup-copy.pdf",
+        "version": 1
       }
     },
     {
@@ -721,6 +744,186 @@
         "sensitivityCeiling": "restricted",
         "source": "handbook",
         "status": "active"
+      }
+    },
+    {
+      "definition": "KnowledgeReport",
+      "value": {
+        "documentId": "5b6c7d8e-0000-4000-8000-000000000020",
+        "reportId": "f2a1b0c9-0000-4000-8000-000000000084",
+        "reportedAt": "2026-11-04T07:00:00Z",
+        "reportedBy": "carol",
+        "status": "open",
+        "text": "The evening surcharge is 7 euro here but 8 euro on the rate card.",
+        "title": "Pickup handbook",
+        "uri": "handbook://pickup",
+        "where": "Pickup › Surcharges, p. 4"
+      }
+    },
+    {
+      "definition": "KnowledgeReport",
+      "value": {
+        "documentId": "5b6c7d8e-0000-4000-8000-000000000020",
+        "note": "Replaced by version 2.",
+        "reportId": "a3b2c1d0-0000-4000-8000-000000000085",
+        "reportedAt": "2026-11-03T07:00:00Z",
+        "reportedBy": "dan",
+        "resolvedAt": "2026-11-04T08:00:00Z",
+        "resolvedBy": "alice",
+        "status": "resolved",
+        "text": "Out of date.",
+        "title": "Pickup handbook",
+        "uri": "handbook://pickup"
+      }
+    },
+    {
+      "definition": "KnowledgeImport",
+      "value": {
+        "counts": {
+          "duplicates": 1,
+          "errors": 1,
+          "imported": 2,
+          "total": 4
+        },
+        "entries": [
+          {
+            "documentId": "c9d8e7f6-0000-4000-8000-000000000081",
+            "path": "policies/travel.pdf",
+            "uri": "kb://handbook/policies/travel.pdf"
+          },
+          {
+            "documentId": "d0e9f8a7-0000-4000-8000-000000000082",
+            "path": "policies/notes.md",
+            "uri": "kb://handbook/policies/notes.md"
+          },
+          {
+            "documentId": "e1f0a9b8-0000-4000-8000-000000000083",
+            "duplicateOf": {
+              "documentId": "d0e9f8a7-0000-4000-8000-000000000082",
+              "uri": "kb://handbook/policies/notes.md"
+            },
+            "path": "policies/copy of notes.md",
+            "uri": "kb://handbook/policies/copy%20of%20notes.md"
+          },
+          {
+            "error": "the path has a .. component",
+            "path": "../outside.md",
+            "uri": ""
+          }
+        ],
+        "importId": "b4c3d2e1-0000-4000-8000-000000000086",
+        "status": "done"
+      }
+    },
+    {
+      "definition": "KnowledgeImport",
+      "value": {
+        "counts": {
+          "duplicates": 0,
+          "errors": 0,
+          "imported": 0,
+          "total": 0
+        },
+        "entries": [],
+        "error": "the archive has more than 1000 entries",
+        "importId": "c5d4e3f2-0000-4000-8000-000000000087",
+        "status": "failed"
+      }
+    },
+    {
+      "definition": "DocumentOutline",
+      "value": {
+        "documentId": "5b6c7d8e-0000-4000-8000-000000000020",
+        "outline": [
+          {
+            "chunkCount": 2,
+            "label": "Pickup · Page 1",
+            "locator": {
+              "headings": [
+                "Pickup"
+              ],
+              "page": 1
+            }
+          },
+          {
+            "chunkCount": 1,
+            "label": "Pickup › Surcharges · Page 4",
+            "locator": {
+              "headings": [
+                "Pickup",
+                "Surcharges"
+              ],
+              "page": 4
+            }
+          },
+          {
+            "chunkCount": 3,
+            "label": "Rates 2026!A1:C40",
+            "locator": {
+              "range": "A1:C40",
+              "sheet": "Rates 2026"
+            }
+          },
+          {
+            "chunkCount": 1,
+            "label": "Slide 7",
+            "locator": {
+              "slide": 7
+            }
+          }
+        ],
+        "version": 2
+      }
+    },
+    {
+      "definition": "MemberKnowledgeBase",
+      "value": {
+        "canManage": true,
+        "canWrite": true,
+        "displayName": "lane-docs",
+        "name": "lane-docs",
+        "scope": {
+          "kind": "team"
+        },
+        "source": "handbook",
+        "status": "active"
+      }
+    },
+    {
+      "definition": "MemberKnowledgeBase",
+      "value": {
+        "canManage": false,
+        "canWrite": true,
+        "displayName": "personal-carol-1a2b3c4d5e6f",
+        "name": "personal-carol-1a2b3c4d5e6f",
+        "scope": {
+          "kind": "subject"
+        },
+        "source": "member-notes",
+        "status": "active"
+      }
+    },
+    {
+      "definition": "MemberKnowledgeBase",
+      "value": {
+        "canManage": false,
+        "canWrite": false,
+        "displayName": "handbook",
+        "name": "handbook",
+        "scope": {
+          "kind": "tenant"
+        },
+        "source": "handbook",
+        "status": "archived"
+      }
+    },
+    {
+      "definition": "OriginalDuplicate",
+      "value": {
+        "duplicateOf": {
+          "documentId": "5b6c7d8e-0000-4000-8000-000000000020",
+          "uri": "handbook://pickup"
+        }
       }
     },
     {

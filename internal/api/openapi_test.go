@@ -15,7 +15,7 @@ import (
 func TestOpenAPIMatchesRouter(t *testing.T) {
 	re := regexp.MustCompile(`mux\.Handle(?:Func)?\("([A-Z]+ /[^"]*)"`)
 	var routed []string
-	for _, file := range []string{"api.go"} {
+	for _, file := range []string{"api.go", "kb5.go"} {
 		src, err := os.ReadFile(file)
 		if err != nil {
 			t.Fatal(err)

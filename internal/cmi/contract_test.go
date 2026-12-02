@@ -28,7 +28,7 @@ var update = flag.Bool("update", false, "regenerate api/contracts/examples.json 
 
 const (
 	contractDir = "../../api/contracts"
-	contractID  = "urn:idp:telos:cmi:1.7.0"
+	contractID  = "urn:idp:telos:cmi:1.8.0"
 )
 
 type noLoader struct{}
@@ -82,7 +82,8 @@ func (k *contract) schema(def string) *jsonschema.Schema {
 	return s
 }
 
-var roots = map[string]bool{"ContextPackage": true, "MemoryRecord": true, "Source": true, "KnowledgeDocument": true, "KnowledgeBase": true, "Envelope": true, "Verification": true}
+var roots = map[string]bool{"ContextPackage": true, "MemoryRecord": true, "Source": true, "KnowledgeDocument": true, "KnowledgeBase": true, "Envelope": true, "Verification": true,
+	"KnowledgeReport": true, "KnowledgeImport": true, "DocumentOutline": true, "OriginalDuplicate": true, "MemberKnowledgeBase": true}
 
 func (k *contract) validate(def string, raw []byte) error {
 	inst, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
@@ -164,7 +165,10 @@ func exampleDocuments() []cmi.Document {
 			ByteSize: 56, ChunkCount: 1, Status: cmi.StatusActive, Sensitivity: cmi.SensitivityInternal, ACL: cmi.ACL{Subjects: []string{}, Roles: []string{}},
 			Entities: []cmi.Entity{{Type: "service", ID: "pickup"}}, Revision: 1, CreatedBy: "alice", CreatedAt: at.Add(-48 * time.Hour),
 			KnowledgeBase: "handbook", ValidFrom: at.Add(-48 * time.Hour), DocType: "policy", Owner: "alice", ReviewDue: at.Add(180 * 24 * time.Hour),
-			Original: &cmi.Original{MediaType: "application/pdf", ByteSize: 48213, SHA256: cmi.ContentSHA256("the original file")}},
+			Original: &cmi.Original{MediaType: "application/pdf", ByteSize: 48213, SHA256: cmi.ContentSHA256("the original file")}, Aliases: []string{"kb://handbook/old/pickup-copy.pdf"}},
+		{ID: "e1f0a9b8-0000-4000-8000-000000000083", Source: "handbook", URI: "kb://handbook/old/pickup-copy.pdf", Title: "pickup-copy", Version: 1, ContentSHA256: cmi.ContentSHA256("Waiting for the text of pickup-copy"),
+			ByteSize: 35, ChunkCount: 1, Status: cmi.DocumentDuplicate, Sensitivity: cmi.SensitivityInternal, ACL: cmi.ACL{Subjects: []string{}, Roles: []string{}},
+			Revision: 2, CreatedBy: "alice", CreatedAt: at.Add(-30 * time.Minute), KnowledgeBase: "handbook"},
 		{ID: "c9d8e7f6-0000-4000-8000-000000000081", Source: "handbook", URI: "kb://handbook/rates.xlsx", Title: "Pickup rates", Version: 1, ContentSHA256: cmi.ContentSHA256("placeholder"),
 			ByteSize: 11, ChunkCount: 1, Status: cmi.DocumentPending, Sensitivity: cmi.SensitivityInternal, ACL: cmi.ACL{Subjects: []string{}, Roles: []string{}},
 			Revision: 2, CreatedBy: "alice", CreatedAt: at.Add(-time.Hour), KnowledgeBase: "handbook",
@@ -178,6 +182,28 @@ func exampleDocuments() []cmi.Document {
 		{ID: "b1c2d3e4-0000-4000-8000-000000000080", Source: "handbook", URI: "handbook://pricing-internal", Title: "Pricing (confidential)", Version: 1, ContentSHA256: cmi.ContentSHA256("margins"),
 			ByteSize: 7, ChunkCount: 1, Status: cmi.StatusRevoked, ValidUntil: at.Add(30 * 24 * time.Hour), Sensitivity: cmi.SensitivityConfidential, ACL: cmi.ACL{Subjects: []string{}, Roles: []string{"finance"}},
 			Revision: 2, Revocation: &cmi.Revocation{At: at, By: "alice", Reason: "superseded by the public price list"}, CreatedBy: "alice", CreatedAt: at.Add(-72 * time.Hour)},
+	}
+}
+
+func exampleReports() []cmi.Report {
+	return []cmi.Report{
+		{ID: "f2a1b0c9-0000-4000-8000-000000000084", DocumentID: "5b6c7d8e-0000-4000-8000-000000000020", URI: "handbook://pickup", Title: "Pickup handbook", Where: "Pickup › Surcharges, p. 4",
+			Text: "The evening surcharge is 7 euro here but 8 euro on the rate card.", ReportedBy: "carol", ReportedAt: at.Add(-2 * time.Hour), Status: cmi.ReportOpen},
+		{ID: "a3b2c1d0-0000-4000-8000-000000000085", DocumentID: "5b6c7d8e-0000-4000-8000-000000000020", URI: "handbook://pickup", Title: "Pickup handbook",
+			Text: "Out of date.", ReportedBy: "dan", ReportedAt: at.Add(-26 * time.Hour), Status: cmi.ReportResolved, ResolvedBy: "alice", ResolvedAt: at.Add(-time.Hour), Note: "Replaced by version 2."},
+	}
+}
+
+func exampleImports() []cmi.Import {
+	return []cmi.Import{
+		{ID: "b4c3d2e1-0000-4000-8000-000000000086", Status: cmi.ImportDone, Counts: cmi.ImportCounts{Total: 4, Imported: 2, Duplicates: 1, Errors: 1},
+			Entries: []cmi.ImportEntry{
+				{Path: "policies/travel.pdf", URI: "kb://handbook/policies/travel.pdf", DocumentID: "c9d8e7f6-0000-4000-8000-000000000081"},
+				{Path: "policies/notes.md", URI: "kb://handbook/policies/notes.md", DocumentID: "d0e9f8a7-0000-4000-8000-000000000082"},
+				{Path: "policies/copy of notes.md", URI: "kb://handbook/policies/copy%20of%20notes.md", DocumentID: "e1f0a9b8-0000-4000-8000-000000000083",
+					DuplicateOf: &cmi.DuplicateOf{DocumentID: "d0e9f8a7-0000-4000-8000-000000000082", URI: "kb://handbook/policies/notes.md"}},
+				{Path: "../outside.md", Error: "the path has a .. component"}}},
+		{ID: "c5d4e3f2-0000-4000-8000-000000000087", Status: cmi.ImportFailed, Entries: []cmi.ImportEntry{}, Error: "the archive has more than 1000 entries"},
 	}
 }
 
@@ -229,6 +255,26 @@ func buildExamples(t *testing.T) []byte {
 	for _, b := range exampleKnowledgeBases() {
 		add("KnowledgeBase", b)
 	}
+	for _, r := range exampleReports() {
+		add("KnowledgeReport", r)
+	}
+	for _, i := range exampleImports() {
+		add("KnowledgeImport", i)
+	}
+	add("DocumentOutline", cmi.Outline{DocumentID: "5b6c7d8e-0000-4000-8000-000000000020", Version: 2, Outline: []cmi.OutlineEntry{
+		{Locator: cmi.Locator{Headings: []string{"Pickup"}, Page: 1}, Label: "Pickup · Page 1", ChunkCount: 2},
+		{Locator: cmi.Locator{Headings: []string{"Pickup", "Surcharges"}, Page: 4}, Label: "Pickup › Surcharges · Page 4", ChunkCount: 1},
+		{Locator: cmi.Locator{Sheet: "Rates 2026", Range: "A1:C40"}, Label: "Rates 2026!A1:C40", ChunkCount: 3},
+		{Locator: cmi.Locator{Slide: 7}, Label: "Slide 7", ChunkCount: 1}}})
+	for _, kind := range []struct {
+		name, kind, source, status string
+		write, manage              bool
+	}{{"lane-docs", "team", "handbook", "active", true, true}, {"personal-carol-1a2b3c4d5e6f", "subject", "member-notes", "active", true, false}, {"handbook", "tenant", "handbook", "archived", false, false}} {
+		b := cmi.MemberKnowledgeBase{Name: kind.name, DisplayName: kind.name, Source: kind.source, Status: kind.status, CanWrite: kind.write, CanManage: kind.manage}
+		b.Scope.Kind = kind.kind
+		add("MemberKnowledgeBase", b)
+	}
+	add("OriginalDuplicate", cmi.OriginalDuplicate{DuplicateOf: cmi.DuplicateOf{DocumentID: "5b6c7d8e-0000-4000-8000-000000000020", URI: "handbook://pickup"}})
 	add("Verification", cmi.Verification{PackageID: "3f2a9c1e-0000-4000-8000-000000000010", Stale: true, StaleItems: []string{"6c7d8e9f-0000-4000-8000-000000000030"}, Redacted: false,
 		Items: []cmi.ItemStatus{{Kind: cmi.ItemKnowledge, ID: "5b6c7d8e-0000-4000-8000-000000000020", Status: cmi.StatusActive, Version: 1, Usable: true},
 			{Kind: cmi.ItemMemory, ID: "6c7d8e9f-0000-4000-8000-000000000030", Status: cmi.StatusRevoked, Version: 2, Usable: false},
@@ -236,7 +282,7 @@ func buildExamples(t *testing.T) []byte {
 			{Kind: cmi.ItemMemory, ID: "c3d4e5f6-0000-4000-8000-000000000058", Status: cmi.StatusActive, Version: 1, Usable: true}},
 		ExpiresAt: at.Add(time.Hour), VerifiedAt: at.Add(30 * time.Minute)})
 	b, err := json.MarshalIndent(examplesFile{
-		Description: "idp.telos.cmi 1.7.0 的示例：每一个都是 idp-cmi 实际产出的文档（ContextPackage 经 cmi.Seal 密封，其余是 API 返回的记录）。",
+		Description: "idp.telos.cmi 1.8.0 的示例：每一个都是 idp-cmi 实际产出的文档（ContextPackage 经 cmi.Seal 密封，其余是 API 返回的记录）。",
 		GeneratedBy: "go test ./internal/cmi -run TestContract -update",
 		Examples:    out,
 	}, "", "  ")
@@ -332,7 +378,8 @@ func TestContractFieldsMatchGo(t *testing.T) {
 	}
 	closed := map[string]any{"ContextPackage": cmi.Package{}, "ContextItem": cmi.Item{}, "Scope": cmi.Scope{}, "Budget": cmi.Budget{}, "Provenance": cmi.Provenance{}, "ACL": cmi.ACL{},
 		"Validity": cmi.Validity{}, "Revocation": cmi.Revocation{}, "MemoryRecord": cmi.MemoryRecord{}, "Source": cmi.Source{}, "KnowledgeDocument": cmi.Document{}, "KnowledgeBase": cmi.KnowledgeBase{}, "Envelope": cmi.Envelope{}, "Entity": cmi.Entity{},
-		"Verification": cmi.Verification{}, "ItemStatus": cmi.ItemStatus{}, "AsOf": cmi.AsOf{}, "Omitted": cmi.Omitted{}}
+		"Verification": cmi.Verification{}, "ItemStatus": cmi.ItemStatus{}, "AsOf": cmi.AsOf{}, "Omitted": cmi.Omitted{},
+		"KnowledgeReport": cmi.Report{}, "KnowledgeImport": cmi.Import{}, "DocumentOutline": cmi.Outline{}, "OriginalDuplicate": cmi.OriginalDuplicate{}, "MemberKnowledgeBase": cmi.MemberKnowledgeBase{}}
 	for def, zero := range closed {
 		d, ok := defs[def].(map[string]any)
 		if !ok {

@@ -164,12 +164,29 @@ func (s *Store) CheckOriginalWrite(ctx context.Context, tenant, id string, v Vis
 	})
 }
 
-// PutOriginal stores the file for one document version and records its digest (D54). The permission is checked
+// OriginalResult is what storing an original came to: the version with its original recorded, or - when another document of the
+// base already holds the same bytes (D81) - the document that holds them.
+type OriginalResult struct {
+	Document  *cmi.Document
+	Duplicate *cmi.DuplicateOf
+}
+
+// PutOriginal is PutOriginalOrDuplicate for a caller that wants the document: a version that turned out to be a duplicate is
+// returned as it is now (status duplicate, no original).
+func (s *Store) PutOriginal(ctx context.Context, tenant, id string, v Visibility, media string, body io.Reader) (*cmi.Document, error) {
+	r, err := s.PutOriginalOrDuplicate(ctx, tenant, id, v, media, body)
+	if err != nil {
+		return nil, err
+	}
+	return r.Document, nil
+}
+
+// PutOriginalOrDuplicate stores the file for one document version and records its digest (D54). The permission is checked
 // first; the body is then read once, hashed while it is read, and refused above the limit of its type. Every
 // upload has its own object key; the row is updated only if it still points to the object this upload started
 // from and the document is not erased; the object it replaced is deleted after the commit. A failure leaves the
 // previous original in place.
-func (s *Store) PutOriginal(ctx context.Context, tenant, id string, v Visibility, media string, body io.Reader) (*cmi.Document, error) {
+func (s *Store) PutOriginalOrDuplicate(ctx context.Context, tenant, id string, v Visibility, media string, body io.Reader) (*OriginalResult, error) {
 	if s.Originals == nil {
 		return nil, fail("NOT_CONFIGURED", "no original store is configured")
 	}
@@ -191,6 +208,9 @@ func (s *Store) PutOriginal(ctx context.Context, tenant, id string, v Visibility
 		var status, source string
 		if err := tx.QueryRow(ctx, `SELECT status, text_source FROM knowledge_documents WHERE id = $1`, target.id).Scan(&status, &source); err != nil {
 			return err
+		}
+		if status == "duplicate" {
+			return fail("CONFLICT", "version %s is a duplicate of another document of the base and takes no original; write a new version", target.id)
 		}
 		if _, convert := IngestExtension(media); convert && s.Conversion.Enabled && status != "pending" && !((status == "active" || status == "superseded") && source == "extracted") {
 			return checkSourceTextUnchanged(target.id, status, source, false)
@@ -218,8 +238,10 @@ func (s *Store) PutOriginal(ctx context.Context, tenant, id string, v Visibility
 		return nil, unavailable(err)
 	}
 	var out *cmi.Document
+	var dup *cmi.DuplicateOf
 	var staged []string
 	err = s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
+		out, dup, staged = nil, nil, nil
 		var baseID, current string
 		var erased bool
 		err := tx.QueryRow(ctx, `SELECT d.knowledge_base_id::text, coalesce(d.original_key, ''), d.erasure_id IS NOT NULL FROM knowledge_documents d WHERE d.id = $1`, target.id).Scan(&baseID, &current, &erased)
@@ -235,9 +257,12 @@ func (s *Store) PutOriginal(ctx context.Context, tenant, id string, v Visibility
 			return err
 		}
 		// the row is re-read under the lock: an erasure that began after the permission check is seen here
-		var status, source, textSum string
-		if err := tx.QueryRow(ctx, `SELECT coalesce(d.original_key, ''), d.erasure_id IS NOT NULL, d.status, d.text_source, coalesce(d.text_original_sha256, '') FROM knowledge_documents d WHERE d.id = $1 FOR UPDATE`, target.id).Scan(&current, &erased, &status, &source, &textSum); err != nil {
+		var status, source, textSum, uri, contentSum string
+		if err := tx.QueryRow(ctx, `SELECT coalesce(d.original_key, ''), d.erasure_id IS NOT NULL, d.status, d.text_source, coalesce(d.text_original_sha256, ''), d.uri, d.content_sha256 FROM knowledge_documents d WHERE d.id = $1 FOR UPDATE`, target.id).Scan(&current, &erased, &status, &source, &textSum, &uri, &contentSum); err != nil {
 			return err
+		}
+		if status == "duplicate" && !erased {
+			return fail("CONFLICT", "version %s is a duplicate of another document of the base and takes no original; write a new version", target.id)
 		}
 		// a version still waiting for its first text is not given an original that is not converted: nothing would ever
 		// replace the placeholder and the version would stay pending for ever (D64)
@@ -270,6 +295,20 @@ func (s *Store) PutOriginal(ctx context.Context, tenant, id string, v Visibility
 		if current != target.key {
 			return fail("CONFLICT", "the original of document %s changed while this one was being uploaded; send it again", target.id)
 		}
+		// the same bytes as a document of this base already holds: kept once (D81). Decided here, under the lock of the base that
+		// serializes every upload into it, so that of two identical uploads at the same time one finds the other's committed original
+		// and ends as its alias; and before the quota, because a duplicate takes nothing
+		if dup, err = s.dedupeOriginal(ctx, tx, tenant, v.Subject, b, target.id, uri, status, source, contentSum, media, sum); err != nil {
+			return err
+		}
+		if dup != nil {
+			out, err = scanDoc(tx.QueryRow(ctx, `SELECT `+docCols+` FROM knowledge_documents d JOIN sources s ON s.id = d.source_id WHERE d.id = $1`, target.id))
+			return err
+		}
+		// this uri now has content of its own: if it was an alias it is not any more
+		if _, err := tx.Exec(ctx, `DELETE FROM knowledge_aliases WHERE knowledge_base_id = $1 AND alias_uri = $2`, b.ID, uri); err != nil {
+			return err
+		}
 		if err := s.checkOriginalQuota(ctx, tx, b, target.id, n); err != nil {
 			return err
 		}
@@ -294,6 +333,12 @@ func (s *Store) PutOriginal(ctx context.Context, tenant, id string, v Visibility
 		}
 		return nil, err
 	}
+	if dup != nil { // the duplicate's bytes are not kept: the object written for this upload goes
+		if derr := s.Originals.Delete(context.WithoutCancel(ctx), key); derr != nil && s.Log != nil {
+			s.Log.Error("the object of a duplicate upload could not be deleted", "key", key, "error", derr)
+		}
+		return &OriginalResult{Document: out, Duplicate: dup}, nil
+	}
 	for _, k := range staged { // the text a given-up conversion had staged is plaintext too
 		s.DeleteStaged(ctx, k)
 	}
@@ -302,7 +347,70 @@ func (s *Store) PutOriginal(ctx context.Context, tenant, id string, v Visibility
 			s.Log.Error("a replaced original could not be deleted", "key", target.key, "error", derr)
 		}
 	}
-	return out, nil
+	return &OriginalResult{Document: out}, nil
+}
+
+// dedupeOriginal ends the version as a duplicate when another document of the base already holds the original (D81), and says
+// which. The caller holds the lock of the base and of the version. The rule:
+//
+//   - the version is one that waits for its text (pending), or a text file whose text is its own bytes (a Markdown or plain text
+//     upload: its supplied text is exactly the original), and has no original yet;
+//   - its uri has no other version with content of its own: a uri that is a document is not turned into an alias, even by a new
+//     version (an alias is a name without content of its own);
+//   - some other uri of the base has a version that is current (active, superseded or pending, not erased, not withdrawn, and not
+//     replaced by a newer version that has started) whose original has the same SHA-256.
+//
+// The version then ends as 'duplicate': its chunks and queued projection events go, nothing is converted, it is not counted against
+// the quota, and its uri is registered as an alias of the document that holds the bytes. A later upload with different bytes to the
+// alias uri takes the alias away (PutOriginal) and is a document like any other.
+func (s *Store) dedupeOriginal(ctx context.Context, tx pgx.Tx, tenant, by string, b *baseRow, docID, uri, status, source, contentSum, media, sum string) (*cmi.DuplicateOf, error) {
+	_, convertible := IngestExtension(media)
+	eligible := status == "pending" && convertible
+	if !eligible && status == "active" && source == "supplied" && (media == "text/markdown" || media == "text/plain") && contentSum == sum {
+		var held bool
+		if err := tx.QueryRow(ctx, `SELECT original_key IS NOT NULL FROM knowledge_documents WHERE id = $1`, docID).Scan(&held); err != nil {
+			return nil, err
+		}
+		eligible = !held
+	}
+	if !eligible {
+		return nil, nil
+	}
+	var own bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM knowledge_documents o WHERE o.knowledge_base_id = $1 AND o.uri = $2 AND o.id <> $3 AND o.erasure_id IS NULL
+		AND o.status IN ('active', 'superseded', 'pending', 'expired'))`, b.ID, uri, docID).Scan(&own); err != nil || own {
+		return nil, err
+	}
+	var canonID, canonURI string
+	err := tx.QueryRow(ctx, `SELECT d.id::text, d.uri FROM knowledge_documents d
+		WHERE d.knowledge_base_id = $1 AND d.original_sha256 = $2 AND d.uri <> $3 AND d.erasure_id IS NULL AND d.status IN ('active', 'superseded', 'pending')`+notReplacedSQL("d", "now()")+`
+		ORDER BY d.created_at, d.id LIMIT 1`, b.ID, sum, uri).Scan(&canonID, &canonURI)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM knowledge_chunks WHERE document_id = $1`, docID); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE projection_events SET processed_at = now(), processed_reason = 'duplicate' WHERE processed_at IS NULL AND kind = 'chunk' AND object_id = $1`, docID); err != nil {
+		return nil, err
+	}
+	// an older alias at this uri may point to another document: the uri is a name of this one now
+	if _, err := tx.Exec(ctx, `INSERT INTO knowledge_aliases (tenant_id, knowledge_base_id, alias_uri, document_id, duplicate_document_id, created_by)
+		VALUES (current_tenant(), $1, $2, $3, $4, $5)
+		ON CONFLICT (knowledge_base_id, alias_uri) DO UPDATE SET document_id = EXCLUDED.document_id, duplicate_document_id = EXCLUDED.duplicate_document_id, created_by = EXCLUDED.created_by, created_at = now()`,
+		b.ID, uri, canonID, docID, by); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE knowledge_documents SET status = 'duplicate', in_force_since = NULL, revision = revision + 1 WHERE id = $1`, docID); err != nil {
+		return nil, err
+	}
+	if err := Audit(ctx, tx, tenant, by, "knowledge.original.duplicate", docID, map[string]any{"duplicateOf": canonID, "uri": uri, "sha256": sum}); err != nil {
+		return nil, err
+	}
+	return &cmi.DuplicateOf{DocumentID: canonID, URI: canonURI}, nil
 }
 
 // GetOriginal returns the stored file after checking that the caller can read the document and the digest. The object is

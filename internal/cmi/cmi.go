@@ -410,7 +410,8 @@ type Document struct {
 	Owner         string      `json:"owner,omitempty"` // the subject responsible for the document
 	ReviewDue     time.Time   `json:"reviewDue,omitzero"`
 	Original      *Original   `json:"original,omitempty"`
-	Ingest        *Ingest     `json:"ingest,omitempty"` // where the conversion of its original into text stands (1.6.0, D63)
+	Ingest        *Ingest     `json:"ingest,omitempty"`  // where the conversion of its original into text stands (1.6.0, D63)
+	Aliases       []string    `json:"aliases,omitempty"` // the uris that were uploaded with this version's content and are kept as names of it (1.8.0, D81)
 	// AwaitsOriginal (a write field, 1.7.0, D77) makes the new version start pending: it waits for the text of the PDF or Office
 	// original that is stored next, and is in force from the moment that text is committed.
 	AwaitsOriginal bool      `json:"awaitsOriginal,omitempty"`
@@ -449,6 +450,10 @@ const (
 // Document statuses besides active, superseded, revoked and expired: a version whose original is being converted for the first
 // time is not in force and replaces nothing.
 const DocumentPending = "pending"
+
+// DocumentDuplicate is the status of a version whose original another document of the base already holds (1.8.0, D81): it keeps
+// no text and no original, and its uri is an alias of that document.
+const DocumentDuplicate = "duplicate"
 
 // Knowledge base statuses.
 const (

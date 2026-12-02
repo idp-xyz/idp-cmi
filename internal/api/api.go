@@ -478,7 +478,11 @@ func (a *API) Handler() http.Handler {
 			return 0, nil, err
 		}
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-		out, err := a.Store.ListDocuments(r.Context(), p.Tenant, v, r.URL.Query().Get("knowledgeBase"), limit)
+		f, err := docFilter(r)
+		if err != nil {
+			return 0, nil, err
+		}
+		out, err := a.Store.ListDocuments(r.Context(), p.Tenant, v, r.URL.Query().Get("knowledgeBase"), limit, f)
 		return 200, map[string]any{"documents": out}, err
 	}, admin))
 	mux.Handle("GET /api/v1/knowledge/documents/{id}", a.role(func(r *http.Request, p authorization.Principal) (int, any, error) {
@@ -543,7 +547,11 @@ func (a *API) Handler() http.Handler {
 			return 0, nil, err
 		}
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-		out, err := a.Store.ListMemberDocuments(r.Context(), p.Tenant, v, limit)
+		f, err := memberDocFilter(r)
+		if err != nil {
+			return 0, nil, err
+		}
+		out, err := a.Store.ListMemberDocuments(r.Context(), p.Tenant, v, limit, f)
 		return 200, map[string]any{"documents": out}, err
 	}, reader, writer))
 	mux.Handle("GET /v1/knowledge/documents/{id}", a.role(func(r *http.Request, p authorization.Principal) (int, any, error) {
@@ -607,8 +615,14 @@ func (a *API) Handler() http.Handler {
 			return 0, nil, pb
 		}
 		defer releaseBytes()
-		out, err := a.Store.PutOriginal(r.Context(), p.Tenant, r.PathValue("id"), v, media, http.MaxBytesReader(nil, r.Body, limit+1))
-		return 200, out, err
+		res, err := a.Store.PutOriginalOrDuplicate(r.Context(), p.Tenant, r.PathValue("id"), v, media, http.MaxBytesReader(nil, r.Body, limit+1))
+		if err != nil {
+			return 0, nil, err
+		}
+		if res.Duplicate != nil { // the same bytes are already in the base: kept once, this upload is an alias (D81)
+			return 200, cmi.OriginalDuplicate{DuplicateOf: *res.Duplicate}, nil
+		}
+		return 200, res.Document, nil
 	}, admin, reader, writer)))
 	// D63: queue the conversion of the document's original again (a failed one, or another go at a finished one). The same
 	// right as for storing the original: knowledge.write, and the right to write the document's base.
@@ -655,6 +669,7 @@ func (a *API) Handler() http.Handler {
 		}
 		return 200, originalBody{media: f.MediaType, name: f.Name, size: f.Size, body: releasing{f.Body, release}}, nil
 	}, admin, reader, writer)))
+	a.kb5Routes(mux)
 	mux.Handle("GET /api/v1/policy", a.role(func(r *http.Request, p authorization.Principal) (int, any, error) {
 		out, err := a.Store.GetPolicy(r.Context(), p.Tenant)
 		return 200, out, err

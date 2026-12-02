@@ -70,8 +70,11 @@ paths:
       requestBody: {required: true, content: {application/json: {schema: {allOf: [{$ref: '#/components/schemas/Document'}, {type: object, required: [text], properties: {text: {type: string}}}]}}}}
       responses: {'201': {description: indexed}, '403': {$ref: '#/components/responses/Problem'}, '404': {$ref: '#/components/responses/Problem'}, '409': {$ref: '#/components/responses/Problem'}, '422': {$ref: '#/components/responses/Problem'}, '429': {$ref: '#/components/responses/Problem'}}
     get:
-      summary: Documents in knowledge bases the caller may write and can read (ACL, sensitivity, the PDP's obligations; D53)
-      responses: {'200': {description: documents}}
+      summary: >-
+        Documents in knowledge bases the caller may write and can read (ACL, sensitivity, the PDP's obligations; D53). `reviewOverdue=true` keeps the current versions whose review date has passed
+        (1.8.0); `owner=me` the documents the caller is the owner of; any other `owner` is 422
+      parameters: [{name: reviewOverdue, in: query, schema: {type: boolean}}, {name: owner, in: query, schema: {type: string, enum: [me]}}, {name: knowledgeBase, in: query, schema: {type: string}, description: 'me (the caller''s personal base) or a base name; another member''s base lists nothing'}, {name: status, in: query, schema: {type: string, enum: [active, superseded, revoked, expired, pending, duplicate]}}, {name: docType, in: query, schema: {type: string}}, {name: limit, in: query, schema: {type: integer}, description: 'applies after the filters'}]
+      responses: {'200': {description: documents}, '422': {$ref: '#/components/responses/Problem'}}
   /v1/knowledge/documents/{id}:
     parameters: [{$ref: '#/components/parameters/id'}]
     get:
@@ -97,7 +100,7 @@ paths:
         store the original with it. The same original again (a conversion repeated) is accepted. What can be refused without the digest (the state of the version) is refused before
         the body is read. Behaviour change from 1.6.0: an original for an active version used to turn it pending
       requestBody: {required: true, content: {'*/*': {schema: {type: string, format: binary}}}}
-      responses: {'200': {description: document metadata including original}, '404': {$ref: '#/components/responses/Problem'}, '409': {$ref: '#/components/responses/Problem'}, '422': {$ref: '#/components/responses/Problem'}, '429': {$ref: '#/components/responses/Problem'}, '503': {$ref: '#/components/responses/Problem'}}
+      responses: {'200': {description: 'document metadata including original; or, when another document of the same base already holds the same bytes (SHA-256, another uri; 1.8.0, ADR-0001 D81), {duplicateOf: {documentId, uri}} - the original is not stored, the version ends as status duplicate and its uri is an alias of that document', content: {application/json: {schema: {oneOf: [{$ref: \'#/components/schemas/Document\'}, {$ref: \'#/components/schemas/OriginalDuplicate\'}]}}}}, '404': {$ref: '#/components/responses/Problem'}, '409': {$ref: '#/components/responses/Problem'}, '422': {$ref: '#/components/responses/Problem'}, '429': {$ref: '#/components/responses/Problem'}, '503': {$ref: '#/components/responses/Problem'}}
     get:
       parameters: [{name: subject, in: query, schema: {type: string}, description: 'the member whose personal base the document is in (ADR-0001 D78): another member''s personal-base document, its metadata and its original are served only when the request names the owner and the caller may name members (the writing service, administrators); otherwise the 404 of a document that is not there; naming is audited as knowledge.read_other'}]
       summary: >-
@@ -112,6 +115,65 @@ paths:
         original (knowledge.write, and writing the document's base). 202 with the document and its `ingest` state; 409 while a conversion is queued or running; 422 when the
         document has no pdf, docx, pptx or xlsx original; 503 when this service does not convert originals
       responses: {'202': {description: document metadata, the conversion queued}, '404': {$ref: '#/components/responses/Problem'}, '409': {$ref: '#/components/responses/Problem'}, '422': {$ref: '#/components/responses/Problem'}, '503': {$ref: '#/components/responses/Problem'}}
+  /v1/knowledge/bases:
+    get:
+      summary: >-
+        The knowledge bases the caller can see, with what they may do (contract 1.8.0, ADR-0001 D81; the administrators' route is /api/v1/knowledge/bases): `{knowledgeBases: [MemberKnowledgeBase]}`.
+        Another member's personal base is never in it. `canManage`: an administrator for every base but a personal one; the managers of a unit base, by subject or by a role the caller holds; an enterprise base only an administrator; never a personal base.
+        `canWrite`: the base is active and `canManage`, or it is the caller's own personal base. Decided in SQL by the rules of the writes
+      responses: {'200': {description: the bases}}
+  /v1/knowledge/documents/{id}/outline:
+    parameters: [{$ref: '#/components/parameters/id'}]
+    get:
+      summary: >-
+        The places of the current version of a document (contract 1.8.0, ADR-0001 D81): sections, pages, slides, worksheets with their cell ranges, tables, each with `label` (a line of plain text),
+        the `locator` (the shape of ContextItem.locator, ready for POST /v1/context/read) and how many chunks it has - no text. Adjacent chunks with the same place are one entry.
+        The version is found under the visibility of read: a document the caller cannot see, one that is withdrawn, expired, not yet in force or still pending (no current version) is the same 404,
+        a PDP denial too; another member's personal base is outlined only when the request names its owner with `subject` (the caller must be allowed to name members; audited as knowledge.read_other, via outline)
+      parameters: [{name: subject, in: query, schema: {type: string}, description: 'the member whose personal base the document is in (D78)'}]
+      responses: {'200': {description: the outline, content: {application/json: {schema: {$ref: '#/components/schemas/DocumentOutline'}}}}, '404': {$ref: '#/components/responses/Problem'}}
+  /v1/knowledge/documents/{id}/reports:
+    parameters: [{$ref: '#/components/parameters/id'}]
+    post:
+      summary: >-
+        Report that a source is wrong, out of date or unclear (contract 1.8.0, ADR-0001 D81). Any member who can read the document may (a document the caller cannot read is 404). `text` is required,
+        at most 2000 characters; `where` (a page, a section) at most 1000; both plain text. The report lives only in CMI and is the reporter's personal data (erased with the reporter; deleted with the document). Audited by ids, never by words
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [text], properties: {where: {type: string, maxLength: 1000}, text: {type: string, maxLength: 2000}}}}}}
+      responses: {'201': {description: 'the report: {reportId}'}, '404': {$ref: '#/components/responses/Problem'}, '422': {$ref: '#/components/responses/Problem'}}
+  /v1/knowledge/reports:
+    get:
+      summary: >-
+        The reports the caller may see, newest first: those they wrote; those on documents they own (`owner`) or whose base they manage, when they can read the document; for an administrator all of them
+        but those on another member's personal base. `assignedToMe=true` keeps the reports on documents the caller owns
+      parameters: [{name: status, in: query, schema: {type: string, enum: [open, resolved]}}, {name: knowledgeBase, in: query, schema: {type: string}}, {name: assignedToMe, in: query, schema: {type: boolean}}, {name: limit, in: query, schema: {type: integer}}]
+      responses: {'200': {description: 'reports: [KnowledgeReport]'}, '422': {$ref: '#/components/responses/Problem'}}
+  /v1/knowledge/reports/{id}/resolve:
+    parameters: [{$ref: '#/components/parameters/id'}]
+    post:
+      summary: >-
+        Mark a report resolved, with an optional note (at most 2000 characters). The owner of the document, a manager of its base and an administrator may; a reporter who sees their own report may not (403);
+        a report the caller cannot see is 404; one resolved already is 409
+      requestBody: {required: false, content: {application/json: {schema: {type: object, properties: {note: {type: string, maxLength: 2000}}}}}}
+      responses: {'200': {description: the report, content: {application/json: {schema: {$ref: '#/components/schemas/KnowledgeReport'}}}}, '403': {$ref: '#/components/responses/Problem'}, '404': {$ref: '#/components/responses/Problem'}, '409': {$ref: '#/components/responses/Problem'}, '422': {$ref: '#/components/responses/Problem'}}
+  /v1/knowledge/imports:
+    post:
+      summary: >-
+        Import a zip archive as a background job (contract 1.8.0, ADR-0001 D81). The body is the archive (`application/zip`, at most 256 MiB; or `multipart/form-data` with the archive in the part `file` after any form fields).
+        `knowledgeBase` is a base name or `me` (the caller's personal base, created on first use); the caller must be able to write it: a member only their own personal base, a unit base its managers, an enterprise base an administrator (403/404 before the body is read).
+        `pathPrefix` is put before every entry's path in its uri. Default metadata for every entry: `docType`, `validFrom`, `owner`, `reviewDue`, `sensitivity` (RFC 3339 dates) and `entities` (JSON array of {type, id}) as query parameters,
+        the headers Idp-Doc-Type, Idp-Valid-From, Idp-Owner, Idp-Review-Due, Idp-Sensitivity, Idp-Entities, or form fields of the same names (query over header over form). 202 `{importId}`.
+        Limits: at most 1000 entries, 1 GiB expanded in all, a file at most the limit of its type (50 MiB for pdf and pptx, 25 MiB for the others), a compression ratio of at most 100 per entry (checked while the entry is read, not from the headers),
+        no archive inside the archive, no links or device files, paths that are valid UTF-8, relative, without `..` or backslashes and unique after normalizing, and only pdf, docx, pptx, xlsx, md and txt files. A package that breaks the entry count or the total is refused whole (`status: failed`, `error`);
+        any other entry that breaks a rule is refused alone, with the reason in its `error`. Each entry goes through exactly the path of a normal upload (a version that awaits its original, or with its own text for md and txt; then the original: dedupe, quota, conversion).
+        The job survives a restart. No file is written to the local file system
+      parameters: [{name: knowledgeBase, in: query, required: true, schema: {type: string}}, {name: pathPrefix, in: query, schema: {type: string}}, {name: docType, in: query, schema: {type: string}}, {name: validFrom, in: query, schema: {type: string, format: date-time}}, {name: owner, in: query, schema: {type: string}}, {name: reviewDue, in: query, schema: {type: string, format: date-time}}, {name: sensitivity, in: query, schema: {type: string}}, {name: entities, in: query, schema: {type: string}}]
+      requestBody: {required: true, content: {application/zip: {schema: {type: string, format: binary}}, multipart/form-data: {schema: {type: object}}}}
+      responses: {'202': {description: 'queued: {importId}'}, '403': {$ref: '#/components/responses/Problem'}, '404': {$ref: '#/components/responses/Problem'}, '409': {$ref: '#/components/responses/Problem'}, '413': {$ref: '#/components/responses/Problem'}, '422': {$ref: '#/components/responses/Problem'}, '429': {$ref: '#/components/responses/Problem'}, '503': {$ref: '#/components/responses/Problem'}}
+  /v1/knowledge/imports/{id}:
+    parameters: [{$ref: '#/components/parameters/id'}]
+    get:
+      summary: An import and the entries finished so far (they appear as they finish). Only the one who started it and an administrator see it; anyone else gets 404
+      responses: {'200': {description: the import, content: {application/json: {schema: {$ref: '#/components/schemas/KnowledgeImport'}}}}, '404': {$ref: '#/components/responses/Problem'}}
   /api/v1/knowledge/documents:
     post:
       summary: >-
@@ -122,7 +184,7 @@ paths:
       responses: {'201': {description: indexed, content: {application/json: {schema: {$ref: '#/components/schemas/Document'}}}}, '409': {$ref: '#/components/responses/Problem'}, '422': {$ref: '#/components/responses/Problem'}}
     get:
       summary: List documents (newest first). Documents of members' personal bases are not listed unless knowledgeBase names the base; naming another member's is audited (knowledge.read_other)
-      parameters: [{name: knowledgeBase, in: query, schema: {type: string}}, {name: limit, in: query, schema: {type: integer}}]
+      parameters: [{name: knowledgeBase, in: query, schema: {type: string}}, {name: limit, in: query, schema: {type: integer}}, {name: reviewOverdue, in: query, schema: {type: boolean}, description: 'current versions whose review date has passed (1.8.0)'}, {name: owner, in: query, schema: {type: string, enum: [me]}, description: 'only the documents the caller is the owner of (1.8.0)'}]
       responses: {'200': {description: documents}}
   /api/v1/knowledge/documents/{id}:
     parameters: [{$ref: '#/components/parameters/id'}]
@@ -319,7 +381,44 @@ components:
       description: contract idp.telos.cmi KnowledgeDocument (metadata; the text is indexed, not returned)
       type: object
       required: [source, uri, title]
-      properties: {documentId: {type: string}, source: {type: string}, uri: {type: string}, title: {type: string}, version: {type: integer}, contentSha256: {type: string}, byteSize: {type: integer}, chunkCount: {type: integer}, status: {type: string, enum: [active, superseded, revoked, expired, pending], description: 'pending: the original is being converted to text for the first time; not in force, not searched, replaces nothing (1.6.0)'}, validUntil: {type: string, format: date-time}, sensitivity: {type: string, enum: [public, internal, confidential, restricted]}, acl: {type: object}, revocation: {type: object}, createdBy: {type: string}, createdAt: {type: string, format: date-time}, entities: {type: array, maxItems: 32, items: {$ref: '#/components/schemas/Entity'}}, flags: {type: array, items: {type: string}, readOnly: true}, revision: {type: integer, readOnly: true}, knowledgeBase: {type: string, description: 'the base this version belongs to; on a write the base to put it in (administrators: absent = the base named after the source; members: absent = their personal base)'}, validFrom: {type: string, format: date-time, description: 'when this version takes effect; absent = from the beginning'}, docType: {type: string}, owner: {type: string}, reviewDue: {type: string, format: date-time}, awaitsOriginal: {type: boolean, description: 'write field (1.7.0, ADR-0001 D77): the new version starts pending and is in force from the moment the text of the PDF or Office original stored next is committed; a version that is or was in force takes no new convertible original (409): write a new version'}, original: {$ref: '#/components/schemas/Original'}, ingest: {$ref: '#/components/schemas/Ingest'}}
+      properties: {documentId: {type: string}, source: {type: string}, uri: {type: string}, title: {type: string}, version: {type: integer}, contentSha256: {type: string}, byteSize: {type: integer}, chunkCount: {type: integer}, status: {type: string, enum: [active, superseded, revoked, expired, pending, duplicate], description: 'pending: the original is being converted to text for the first time; not in force, not searched, replaces nothing (1.6.0). duplicate: the original is the same as another document of the base; no text, no original, not counted against the quota; its uri is an alias (1.8.0)'}, aliases: {type: array, items: {type: string}, readOnly: true, description: 'uris uploaded with this version''s content and kept as names of it (1.8.0)'}, validUntil: {type: string, format: date-time}, sensitivity: {type: string, enum: [public, internal, confidential, restricted]}, acl: {type: object}, revocation: {type: object}, createdBy: {type: string}, createdAt: {type: string, format: date-time}, entities: {type: array, maxItems: 32, items: {$ref: '#/components/schemas/Entity'}}, flags: {type: array, items: {type: string}, readOnly: true}, revision: {type: integer, readOnly: true}, knowledgeBase: {type: string, description: 'the base this version belongs to; on a write the base to put it in (administrators: absent = the base named after the source; members: absent = their personal base)'}, validFrom: {type: string, format: date-time, description: 'when this version takes effect; absent = from the beginning'}, docType: {type: string}, owner: {type: string}, reviewDue: {type: string, format: date-time}, awaitsOriginal: {type: boolean, description: 'write field (1.7.0, ADR-0001 D77): the new version starts pending and is in force from the moment the text of the PDF or Office original stored next is committed; a version that is or was in force takes no new convertible original (409): write a new version'}, original: {$ref: '#/components/schemas/Original'}, ingest: {$ref: '#/components/schemas/Ingest'}}
+    KnowledgeReport:
+      description: contract idp.telos.cmi KnowledgeReport (1.8.0)
+      type: object
+      required: [reportId, documentId, uri, title, text, reportedBy, reportedAt, status]
+      properties: {reportId: {type: string}, documentId: {type: string}, uri: {type: string}, title: {type: string}, where: {type: string}, text: {type: string}, reportedBy: {type: string}, reportedAt: {type: string, format: date-time}, status: {type: string, enum: [open, resolved]}, resolvedBy: {type: string}, resolvedAt: {type: string, format: date-time}, note: {type: string}}
+    KnowledgeImport:
+      description: contract idp.telos.cmi KnowledgeImport (1.8.0)
+      type: object
+      required: [importId, status, entries, counts]
+      properties:
+        importId: {type: string}
+        status: {type: string, enum: [running, done, failed]}
+        entries: {type: array, items: {type: object, required: [path, uri], properties: {path: {type: string}, uri: {type: string}, documentId: {type: string}, duplicateOf: {$ref: '#/components/schemas/DuplicateOf'}, error: {type: string}}}}
+        counts: {type: object, properties: {total: {type: integer}, imported: {type: integer}, duplicates: {type: integer}, errors: {type: integer}}}
+        error: {type: string, description: why the whole package was refused or the job failed}
+    MemberKnowledgeBase:
+      description: contract idp.telos.cmi MemberKnowledgeBase (1.8.0)
+      type: object
+      required: [name, displayName, scope, source, status, canWrite, canManage]
+      properties: {name: {type: string}, displayName: {type: string}, scope: {type: object, properties: {kind: {type: string}}}, source: {type: string}, status: {type: string, enum: [active, archived]}, canWrite: {type: boolean}, canManage: {type: boolean}}
+    DuplicateOf:
+      type: object
+      required: [documentId, uri]
+      properties: {documentId: {type: string}, uri: {type: string}}
+    OriginalDuplicate:
+      description: contract idp.telos.cmi OriginalDuplicate (1.8.0)
+      type: object
+      required: [duplicateOf]
+      properties: {duplicateOf: {$ref: '#/components/schemas/DuplicateOf'}}
+    DocumentOutline:
+      description: contract idp.telos.cmi DocumentOutline (1.8.0)
+      type: object
+      required: [documentId, version, outline]
+      properties:
+        documentId: {type: string}
+        version: {type: integer}
+        outline: {type: array, items: {type: object, required: [locator, label, chunkCount], properties: {locator: {type: object}, label: {type: string}, chunkCount: {type: integer}}}}
     Ingest:
       description: >-
         where the conversion of the version's original into text stands (the latest job; absent without one). `truncated` is a conversion that succeeded but left
