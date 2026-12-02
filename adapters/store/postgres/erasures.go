@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 
@@ -451,13 +452,18 @@ func (s *Store) EraseNow(ctx context.Context, tenant string, sel ErasureSelector
 	return out, err
 }
 
-// ValidSubject says a string can be the subject of an erasure: not empty, not the placeholder of a missing subject, not a marker an erasure or a
-// redaction wrote, no control characters, at most 512 characters (D82).
+// ValidSubject says a string can be the subject of an erasure, by the one rule every component of the platform applies (D82): not empty after
+// trimming Unicode white space, not exactly (none) or [erased], no prefix erased- or deleted- in any case, valid UTF-8 without a control rune
+// (C0, DEL, C1), at most 512 runes.
 func ValidSubject(s string) error {
-	if strings.TrimSpace(s) == "" || s == "(none)" || strings.HasPrefix(s, "erased-") || strings.HasPrefix(s, "deleted-") {
+	if !utf8.ValidString(s) {
+		return errors.New("a subject is valid UTF-8")
+	}
+	low := strings.ToLower(s)
+	if strings.TrimSpace(s) == "" || s == "(none)" || s == "[erased]" || strings.HasPrefix(low, "erased-") || strings.HasPrefix(low, "deleted-") {
 		return errors.New("that is not a subject")
 	}
-	if len(s) > 512 {
+	if utf8.RuneCountInString(s) > 512 {
 		return errors.New("a subject is at most 512 characters")
 	}
 	for _, r := range s {
@@ -469,8 +475,10 @@ func ValidSubject(s string) error {
 }
 
 // PurgeErasure runs the purge of one erasure now.
+// When the worker (or another request) holds the erasure it is left as it stands, pending or running: the caller polls (D82).
 func (s *Store) PurgeErasure(ctx context.Context, tenant, id string) error {
-	return s.purgeOne(ctx, tenant, id, 5)
+	_, err := s.purgeOne(ctx, tenant, id, 5)
+	return err
 }
 
 // retireProjectionEvents marks as processed, with the reason erased, every unprocessed projection event of the records and documents
@@ -552,13 +560,13 @@ func (s *Store) PurgeAll(ctx context.Context, maxAttempts int) (int, error) {
 	return n, errors.Join(errs...)
 }
 
-// Purge works the pending and failed erasures of a tenant, domain by domain, each in its own
-// transaction so a failure leaves the finished domains done. Returns how many erasures it touched.
+// Purge works the erasures of a tenant that are waiting (pending, after their backoff) or whose worker is gone (running with a lease that ran
+// out), domain by domain, each in its own transaction so a failure leaves the finished domains done. Returns how many erasures it took up.
 func (s *Store) Purge(ctx context.Context, tenant string, maxAttempts int) (int, error) {
 	var ids []string
 	err := s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT id::text FROM erasures WHERE status IN ('pending', 'running') AND attempts < $1
-			AND (attempts = 0 OR updated_at <= now() - ($2::bigint * attempts * interval '1 microsecond')) ORDER BY created_at LIMIT 20`, maxAttempts, s.RetryBackoff.Microseconds())
+		rows, err := tx.Query(ctx, `SELECT id::text FROM erasures WHERE ((status = 'pending' AND (attempts = 0 OR updated_at <= now() - ($1::bigint * attempts * interval '1 microsecond')))
+			OR (status = 'running' AND (lease_until IS NULL OR lease_until < now()))) ORDER BY created_at LIMIT 20`, s.RetryBackoff.Microseconds())
 		if err != nil {
 			return err
 		}
@@ -578,24 +586,95 @@ func (s *Store) Purge(ctx context.Context, tenant string, maxAttempts int) (int,
 	// one erasure that cannot be worked (an error of the database, not a failed domain) does not stop the ones behind it: its error is
 	// returned at the end, with the others', and the next round tries it again
 	var errs []error
+	taken := 0
 	for _, id := range ids {
-		if err := s.purgeOne(ctx, tenant, id, maxAttempts); err != nil {
+		ok, err := s.purgeOne(ctx, tenant, id, maxAttempts)
+		if ok {
+			taken++
+		}
+		if err != nil {
 			errs = append(errs, fmt.Errorf("erasure %s: %w", id, err))
 		}
 	}
-	return len(ids), errors.Join(errs...)
+	return taken, errors.Join(errs...)
 }
 
-func (s *Store) purgeOne(ctx context.Context, tenant, id string, maxAttempts int) error {
+// errLeaseLost says the worker no longer owns the erasure it was working: whoever took it over writes from here on, this one writes nothing.
+var errLeaseLost = errors.New("the erasure is no longer this worker's")
+
+func (s *Store) erasureLease() time.Duration {
+	if s.ErasureLease > 0 {
+		return s.ErasureLease
+	}
+	return 10 * time.Minute
+}
+
+// claimErasure takes the erasure for one worker: pending, or running under a lease that ran out. It is one statement that skips a row another
+// transaction holds, so two workers (the background one and a request's) never take the same erasure. Taking does not count an attempt: only a
+// failure does.
+func (s *Store) claimErasure(ctx context.Context, tenant, id string) (token string, attempts int, ok bool, err error) {
+	token = NewUUID()
+	err = s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
+		err := tx.QueryRow(ctx, `UPDATE erasures SET status = 'running', lease_until = now() + $2::bigint * interval '1 microsecond', lease_token = $3::uuid, updated_at = now()
+			WHERE id = (SELECT id FROM erasures WHERE id = $1 AND (status = 'pending' OR (status = 'running' AND (lease_until IS NULL OR lease_until < now()))) FOR UPDATE SKIP LOCKED)
+			RETURNING attempts`, id, s.erasureLease().Microseconds(), token).Scan(&attempts)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		ok = err == nil
+		return err
+	})
+	return token, attempts, ok, err
+}
+
+// leaseHeld fails with errLeaseLost unless the worker still owns the erasure (and keeps the row until the transaction ends).
+func leaseHeld(ctx context.Context, tx pgx.Tx, id, token string) error {
+	var one int
+	err := tx.QueryRow(ctx, `SELECT 1 FROM erasures WHERE id = $1 AND lease_token = $2::uuid AND status = 'running' FOR SHARE`, id, token).Scan(&one)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return errLeaseLost
+	}
+	return err
+}
+
+// purgeOne claims the erasure and works it; ok is false when someone else holds it (the caller polls). Every write is fenced by the lease; the
+// lease is renewed between the domains; an attempt is counted only when it really fails, not when it is stopped, loses its lease or ends in the
+// re-check that the subject has nothing left (D82).
+func (s *Store) purgeOne(ctx context.Context, tenant, id string, maxAttempts int) (ok bool, err error) {
+	token, attempts, ok, err := s.claimErasure(ctx, tenant, id)
+	if err != nil || !ok {
+		return false, err
+	}
+	// finish ends the claim in one transaction: the row is read FOR UPDATE under the lease, and nothing is written if the lease is gone
+	finish := func(ctx context.Context, f func(tx pgx.Tx, attempts int) error) error {
+		return s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
+			var n int
+			if err := tx.QueryRow(ctx, `SELECT attempts FROM erasures WHERE id = $1 AND lease_token = $2::uuid AND status = 'running' FOR UPDATE`, id, token).Scan(&n); err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return nil // lost the lease: whoever has it now decides
+				}
+				return err
+			}
+			return f(tx, n)
+		})
+	}
+	release := func(ctx context.Context) error { // stopped, not failed: back to pending with the attempts as they were
+		return finish(ctx, func(tx pgx.Tx, _ int) error {
+			_, err := tx.Exec(ctx, `UPDATE erasures SET status = 'pending', lease_until = NULL, lease_token = NULL, updated_at = now() WHERE id = $1`, id)
+			return err
+		})
+	}
+	if attempts >= maxAttempts { // not final but with no attempt left (an older build left it so): it is failed, and holds nothing
+		return true, finish(ctx, func(tx pgx.Tx, n int) error {
+			if _, err := tx.Exec(ctx, `UPDATE erasures SET status = 'failed', subject_plain = NULL, lease_until = NULL, lease_token = NULL, updated_at = now() WHERE id = $1`, id); err != nil {
+				return err
+			}
+			return Audit(ctx, tx, tenant, "idp-cmi/erasure", "erasure.failed", id, map[string]any{"attempts": n})
+		})
+	}
 	e, err := s.GetErasure(ctx, tenant, id)
 	if err != nil {
-		return err
-	}
-	if err := s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `UPDATE erasures SET status = 'running', attempts = attempts + 1, updated_at = now() WHERE id = $1`, id)
-		return err
-	}); err != nil {
-		return err
+		return true, err
 	}
 	failed, transient := false, false
 	var cause error
@@ -603,7 +682,13 @@ func (s *Store) purgeOne(ctx context.Context, tenant, id string, maxAttempts int
 		if d := e.Domains[domain]; d.Status == "done" {
 			continue
 		}
-		rows, derr := s.purgeDomain(ctx, tenant, domain, e)
+		rows, derr := s.purgeDomain(ctx, tenant, domain, e, token)
+		if errors.Is(derr, errLeaseLost) {
+			return true, nil
+		}
+		if derr != nil && ctx.Err() != nil { // stopped (a restart, a cancelled request): not a failure of the domain, not an attempt
+			return true, release(context.WithoutCancel(ctx))
+		}
 		d := Domain{Status: "done", Rows: rows, At: s.now().UTC()}
 		if derr != nil {
 			d = Domain{Status: "failed", At: s.now().UTC(), Error: derr.Error()}
@@ -611,64 +696,70 @@ func (s *Store) purgeOne(ctx context.Context, tenant, id string, maxAttempts int
 		}
 		e.Domains[domain] = d
 		raw, _ := json.Marshal(e.Domains)
+		lost := false
 		if err := s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
-			_, err := tx.Exec(ctx, `UPDATE erasures SET domains = $2, updated_at = now() WHERE id = $1`, id, raw)
+			tag, err := tx.Exec(ctx, `UPDATE erasures SET domains = $2, lease_until = now() + $4::bigint * interval '1 microsecond', updated_at = now() WHERE id = $1 AND lease_token = $3::uuid AND status = 'running'`,
+				id, raw, token, s.erasureLease().Microseconds())
+			lost = err == nil && tag.RowsAffected() == 0
 			return err
 		}); err != nil {
-			return err
+			return true, err
+		}
+		if lost {
+			return true, nil
 		}
 		if failed {
 			break
 		}
 	}
-	status := "verified"
-	if failed {
-		// failed is for good, at the last attempt and not one later; before that the erasure is retrying, and retrying is pending
-		status = "pending"
-		if e.Attempts+1 >= maxAttempts {
-			status = "failed"
-		}
-	}
 	if transient {
 		s.noteWaiting(id, cause)
-		// the object store is away or overloaded: that is not a failed attempt. The erasure stays pending, its attempt is
-		// given back, and the worker tries again on its next round - however long the store is away (D54)
-		return s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
-			_, err := tx.Exec(ctx, `UPDATE erasures SET status = 'pending', attempts = greatest(attempts - 1, 0), updated_at = now() WHERE id = $1`, id)
-			return err
-		})
+		// the object store is away or overloaded: that is not a failed attempt. The erasure goes back to pending and the worker tries again on
+		// its next round - however long the store is away (D54)
+		return true, release(ctx)
 	}
 	s.noteNotWaiting(id)
-	return s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
-		if status == "verified" && e.subject != "" {
+	return true, finish(ctx, func(tx pgx.Tx, n int) error {
+		if !failed && e.subject != "" {
 			// "verified" means none of the subject's content is left. A memory or a personal document that came while the purge ran (a write
 			// that began before the barrier, or one a failed erasure let through), or a personal base that still names the subject, is under
-			// no erasure yet: the domains run again over it (D82)
+			// no erasure yet: the domains run again over it, and that is not an attempt (D82)
 			var stray int
 			if err := tx.QueryRow(ctx, `SELECT (SELECT count(*) FROM memory_records WHERE scope_kind = 'subject' AND scope_id = $1 AND erasure_id IS NULL)
 				+ (SELECT count(*) FROM knowledge_bases WHERE scope_kind = 'subject' AND scope_id = $1)`, e.subject).Scan(&stray); err != nil {
 				return err
 			}
 			if stray > 0 {
-				_, err := tx.Exec(ctx, `UPDATE erasures SET status = 'pending', domains = '{}', updated_at = now() WHERE id = $1`, id)
+				_, err := tx.Exec(ctx, `UPDATE erasures SET status = 'pending', domains = '{}', lease_until = NULL, lease_token = NULL, updated_at = now() WHERE id = $1`, id)
 				return err
 			}
 		}
-		// failed for good (the attempts are used up): it holds the subject's name no longer, and the next request for the subject is a new erasure
-		final := status == "failed"
-		if _, err := tx.Exec(ctx, `UPDATE erasures SET status = $2, subject_plain = CASE WHEN $2 = 'verified' OR $3 THEN NULL ELSE subject_plain END, updated_at = now() WHERE id = $1`, id, status, final); err != nil {
-			return err
+		if !failed {
+			if _, err := tx.Exec(ctx, `UPDATE erasures SET status = 'verified', subject_plain = NULL, lease_until = NULL, lease_token = NULL, updated_at = now() WHERE id = $1`, id); err != nil {
+				return err
+			}
+			return Audit(ctx, tx, tenant, "idp-cmi/erasure", "erasure.verified", id, map[string]any{"records": len(e.RecordIDs), "documents": len(e.DocumentIDs)})
 		}
-		if failed && status == "pending" {
-			return nil // retrying: the domains carry the errors, the worker comes back after the backoff
+		// a real failure counts, decided on the value in the row and not on the copy this worker read: failed is for good at the last attempt
+		// and not one later, and keeps no subject in the clear; before that the erasure is retrying, which is pending
+		n++
+		if n >= maxAttempts {
+			if _, err := tx.Exec(ctx, `UPDATE erasures SET status = 'failed', attempts = $2, subject_plain = NULL, lease_until = NULL, lease_token = NULL, updated_at = now() WHERE id = $1`, id, n); err != nil {
+				return err
+			}
+			return Audit(ctx, tx, tenant, "idp-cmi/erasure", "erasure.failed", id, map[string]any{"records": len(e.RecordIDs), "documents": len(e.DocumentIDs), "attempts": n})
 		}
-		return Audit(ctx, tx, tenant, "idp-cmi/erasure", "erasure."+status, id, map[string]any{"records": len(e.RecordIDs), "documents": len(e.DocumentIDs)})
+		_, err := tx.Exec(ctx, `UPDATE erasures SET status = 'pending', attempts = $2, lease_until = NULL, lease_token = NULL, updated_at = now() WHERE id = $1`, id, n)
+		return err
 	})
 }
 
 // purgeDomain erases one domain for the erasure's targets; returns rows affected.
-func (s *Store) purgeDomain(ctx context.Context, tenant, domain string, e *Erasure) (int, error) {
+func (s *Store) purgeDomain(ctx context.Context, tenant, domain string, e *Erasure, token string) (int, error) {
 	if domain == "originals" {
+		if err := s.InTenant(ctx, tenant, func(tx pgx.Tx) error { return leaseHeld(ctx, tx, e.ID, token) }); err != nil {
+			return 0, err
+		}
 		n, err := s.deleteOriginals(ctx, tenant, e.DocumentIDs)
 		if err != nil {
 			return n, err
@@ -681,6 +772,9 @@ func (s *Store) purgeDomain(ctx context.Context, tenant, domain string, e *Erasu
 	}
 	n := 0
 	err := s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
+		if err := leaseHeld(ctx, tx, e.ID, token); err != nil { // a worker that lost the lease writes nothing
+			return err
+		}
 		count := func(q string, args ...any) error {
 			tag, err := tx.Exec(ctx, q, args...)
 			if err != nil {

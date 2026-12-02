@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -696,4 +697,222 @@ func TestH6ReservedSubjectsAreRefused(t *testing.T) {
 		}
 	}
 	e.must(201, "POST", "/api/v1/erasures", "eli", map[string]any{"subject": "an-ordinary-subject", "reason": "x"}, "Idempotency-Key", key())
+}
+
+// ---- the lease of an erasure's purge (ADR-0001 D82, supplement six) ----
+
+// hookStore is a store of originals whose delete runs a hook first: the tests stop a purge, cancel it or change the row under it there.
+type hookStore struct {
+	*flaky
+	onDelete func()
+}
+
+func (h *hookStore) Delete(ctx context.Context, key string) error {
+	if h.onDelete != nil {
+		h.onDelete()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return h.flaky.Delete(ctx, key)
+}
+
+// quinnWithAnOriginal: an approved erasure of the member, and the store of originals behind it.
+func quinnWithAnOriginal(t *testing.T) (*env, *hookStore, string) {
+	e := h6Quinn(t)
+	hs := &hookStore{flaky: &flaky{Mem: &blob.Mem{}}}
+	e.store.Originals = hs
+	id := personalDoc(e, quinn, "one")
+	if st, _, _ := e.callBytes(http.MethodPut, "/v1/knowledge/documents/"+id+"/original", quinn, "application/pdf", []byte("%PDF quinn one")); st != 200 {
+		t.Fatal(st)
+	}
+	er := e.erased(map[string]any{"subject": quinn, "reason": "left"})
+	return e, hs, er["erasureId"].(string)
+}
+
+func rowOf(t *testing.T, e *env, id string) (status string, attempts int, plain *string, leaseSet bool) {
+	t.Helper()
+	if err := e.ownerConn().QueryRow(context.Background(), `SELECT status, attempts, subject_plain, lease_until IS NOT NULL FROM erasures WHERE id = $1`, id).Scan(&status, &attempts, &plain, &leaseSet); err != nil {
+		t.Fatal(err)
+	}
+	return
+}
+
+// A purge that is stopped (a restart, a cancelled context) burns no attempt: the last attempt is not lost to a deploy.
+func TestH6AnInterruptedAttemptIsNotCounted(t *testing.T) {
+	e, hs, id := quinnWithAnOriginal(t)
+	conn := e.ownerConn()
+	if _, err := conn.Exec(context.Background(), `UPDATE erasures SET attempts = 4 WHERE id = $1`, id); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	hs.onDelete = cancel // the process is stopped while the originals are being deleted
+	_, _ = e.store.Purge(ctx, e.tenantA, 5)
+	hs.onDelete = nil
+	if status, attempts, plain, lease := rowOf(t, e, id); status != "pending" || attempts != 4 || plain == nil || lease {
+		t.Fatalf("a cancelled attempt: %s, attempts %d, plain %v, lease held %v", status, attempts, plain, lease)
+	}
+	if n, err := e.store.Purge(context.Background(), e.tenantA, 5); err != nil || n != 1 {
+		t.Fatalf("%d %v", n, err)
+	}
+	if status, _, plain, _ := rowOf(t, e, id); status != "verified" || plain != nil {
+		t.Fatalf("after the restart: %s %v", status, plain)
+	}
+}
+
+// A worker that died keeps its claim until the lease runs out; then the erasure is taken over, with the attempts it had.
+func TestH6AnExpiredLeaseIsReclaimedAndALiveOneIsNot(t *testing.T) {
+	e, _, id := quinnWithAnOriginal(t)
+	conn := e.ownerConn()
+	if _, err := conn.Exec(context.Background(), `UPDATE erasures SET status = 'running', attempts = 4, lease_until = now() + interval '1 hour', lease_token = gen_random_uuid() WHERE id = $1`, id); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := e.store.Purge(context.Background(), e.tenantA, 5); err != nil || n != 0 {
+		t.Fatalf("an erasure under a live lease was taken: %d %v", n, err)
+	}
+	if _, err := conn.Exec(context.Background(), `UPDATE erasures SET lease_until = now() - interval '1 second' WHERE id = $1`, id); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := e.store.Purge(context.Background(), e.tenantA, 5); err != nil || n != 1 {
+		t.Fatalf("%d %v", n, err)
+	}
+	if status, _, _, _ := rowOf(t, e, id); status != "verified" {
+		t.Fatalf("%s", status)
+	}
+}
+
+// The re-check at the end of the last attempt resets the erasure without counting an attempt: it runs again instead of holding the subject for good.
+func TestH6TheStrayRecheckOfTheLastAttemptIsNotAnAttempt(t *testing.T) {
+	e, hs, id := quinnWithAnOriginal(t)
+	conn := e.ownerConn()
+	e.must(201, "POST", "/v1/memory/records", "bob", memory("orders", "order:1", "subject", "carol", "A record to copy the shape of.", "internal", e.now))
+	if _, err := conn.Exec(context.Background(), `UPDATE erasures SET attempts = 4 WHERE id = $1`, id); err != nil {
+		t.Fatal(err)
+	}
+	planted := false
+	hs.onDelete = func() { // a memory that got into the subject's scope while the purge ran
+		if planted {
+			return
+		}
+		planted = true
+		if _, err := conn.Exec(context.Background(), `INSERT INTO memory_records (id, tenant_id, source_id, scope_kind, scope_id, kind, content, tags, prov_ref, prov_observed_at, prov_recorded_by, valid_from, sensitivity, search, created_by)
+			SELECT gen_random_uuid(), tenant_id, source_id, 'subject', $1, 'semantic', 'a straggler', '{}', 'order:late', now(), 'run_1', now(), 'internal', to_tsvector('simple', 'straggler'), 'bob' FROM memory_records LIMIT 1`, quinn); err != nil {
+			t.Error(err)
+		}
+	}
+	if n, err := e.store.Purge(context.Background(), e.tenantA, 5); err != nil || n != 1 {
+		t.Fatalf("%d %v", n, err)
+	}
+	if status, attempts, _, _ := rowOf(t, e, id); status != "pending" || attempts != 4 {
+		t.Fatalf("the re-check was counted as an attempt: %s, attempts %d", status, attempts)
+	}
+	if _, err := e.store.Purge(context.Background(), e.tenantA, 5); err != nil {
+		t.Fatal(err)
+	}
+	if status, _, plain, _ := rowOf(t, e, id); status != "verified" || plain != nil {
+		t.Fatalf("%s %v", status, plain)
+	}
+}
+
+// A row that is not final but has used up its attempts (an older build left it so) is finished as failed, and no longer holds the subject.
+func TestH6ANonTerminalErasureWithNoAttemptsLeftIsFinishedAsFailed(t *testing.T) {
+	e, hs, id := quinnWithAnOriginal(t)
+	if _, err := e.ownerConn().Exec(context.Background(), `UPDATE erasures SET attempts = 5 WHERE id = $1`, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.store.Purge(context.Background(), e.tenantA, 5); err != nil {
+		t.Fatal(err)
+	}
+	if status, attempts, plain, lease := rowOf(t, e, id); status != "failed" || attempts != 5 || plain != nil || lease || hs.deletes.Load() != 0 {
+		t.Fatalf("%s %d %v %v, %d deletes", status, attempts, plain, lease, hs.deletes.Load())
+	}
+	if st, second := e.requestErasure("eli", map[string]any{"subject": quinn, "reason": "again"}); st != 201 || second["erasureId"] == id {
+		t.Fatalf("%d %v", st, second)
+	}
+}
+
+// A worker that lost its lease writes nothing: not its outcome, not its progress.
+func TestH6AWorkerThatLostItsLeaseWritesNothing(t *testing.T) {
+	e, hs, id := quinnWithAnOriginal(t)
+	conn := e.ownerConn()
+	hs.onDelete = func() { // another worker took the erasure over
+		if _, err := conn.Exec(context.Background(), `UPDATE erasures SET lease_token = gen_random_uuid(), attempts = 3, domains = '{"content": {"status": "done", "rows": 7}}' WHERE id = $1`, id); err != nil {
+			t.Error(err)
+		}
+	}
+	_ = e.store.PurgeErasure(context.Background(), e.tenantA, id)
+	hs.onDelete = nil
+	var status string
+	var attempts int
+	var domains string
+	if err := conn.QueryRow(context.Background(), `SELECT status, attempts, domains::text FROM erasures WHERE id = $1`, id).Scan(&status, &attempts, &domains); err != nil {
+		t.Fatal(err)
+	}
+	if status != "running" || attempts != 3 || !strings.Contains(domains, `"rows": 7`) || strings.Contains(domains, "originals") {
+		t.Fatalf("the worker wrote after it lost the lease: %s %d %s", status, attempts, domains)
+	}
+}
+
+// The purge in a request and the worker's do not run one erasure at once: one attempt, one set of domains.
+func TestH6TwoConcurrentPurgesOfOneErasureAreOneAttempt(t *testing.T) {
+	e, hs, id := quinnWithAnOriginal(t)
+	hs.deleteErr.Store(fail(errors.New("store unreachable")))
+	release, entered := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	hs.onDelete = func() { once.Do(func() { close(entered); <-release }) } // the first purge is held in its originals domain when the second comes
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() { defer wg.Done(); _ = e.store.PurgeErasure(context.Background(), e.tenantA, id) }()
+	select {
+	case <-entered:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the first purge never reached the originals")
+	}
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+	second := make(chan error, 1)
+	go func() { second <- e.store.PurgeErasure(context.Background(), e.tenantA, id) }() // the second finds it claimed and leaves it
+	select {
+	case err := <-second:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the second purge did not leave an erasure that is being purged")
+	}
+	if n, err := e.store.Purge(context.Background(), e.tenantA, 5); err != nil || n != 0 {
+		t.Fatalf("the worker took an erasure that is being purged: %d %v", n, err)
+	}
+	close(release)
+	wg.Wait()
+	status, attempts, _, _ := rowOf(t, e, id)
+	var domains string
+	if err := e.ownerConn().QueryRow(context.Background(), `SELECT domains::text FROM erasures WHERE id = $1`, id).Scan(&domains); err != nil {
+		t.Fatal(err)
+	}
+	if status != "pending" || attempts != 1 || hs.deletes.Load() != 1 || !strings.Contains(domains, `"originals"`) {
+		t.Fatalf("%s, attempts %d, %d deletes, %s", status, attempts, hs.deletes.Load(), domains)
+	}
+}
+
+// Stopped and robbed of the lease at once: the release of the claim is fenced too, it does not hand back what another worker now holds.
+func TestH6AStoppedWorkerThatLostItsLeaseReleasesNothing(t *testing.T) {
+	e, hs, id := quinnWithAnOriginal(t)
+	conn := e.ownerConn()
+	ctx, cancel := context.WithCancel(context.Background())
+	hs.onDelete = func() {
+		if _, err := conn.Exec(context.Background(), `UPDATE erasures SET lease_token = gen_random_uuid(), attempts = 3 WHERE id = $1`, id); err != nil {
+			t.Error(err)
+		}
+		cancel()
+	}
+	_ = e.store.PurgeErasure(ctx, e.tenantA, id)
+	if status, attempts, _, leaseSet := rowOf(t, e, id); status != "running" || attempts != 3 || !leaseSet {
+		t.Fatalf("a worker that lost its lease released the claim: %s %d lease %v", status, attempts, leaseSet)
+	}
 }

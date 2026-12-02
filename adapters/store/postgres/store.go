@@ -67,6 +67,9 @@ type Store struct {
 	// RetryBackoff is how long a failed erasure waits before its next attempt, times the attempts made so far (zero = no wait; D82).
 	RetryBackoff time.Duration
 
+	// ErasureLease is how long a worker owns the erasure it claimed before another may take it over (zero = 10 minutes; D82).
+	ErasureLease time.Duration
+
 	vec vectorState
 
 	waitMu  sync.Mutex

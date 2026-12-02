@@ -1080,6 +1080,18 @@ R04、R05 在评测测试（`TestRetrievalOnTheLargeSet`、`TestRetrievalOnTheHe
 | R634 | an erasure request checks its subject | `TestH6ReservedSubjectsAreRefused` |
 | R635 | the HOST route checks its subject | `TestH6ReservedSubjectsAreRefused` |
 | R636 | an eraser-only token opens no route of the router but its own | `TestH6EraserAndHostOnlyTokensOpenNoRouteButTheirOwn` |
+| R637 | an erasure under a live lease is not taken: one worker at a time | `TestH6AnExpiredLeaseIsReclaimedAndALiveOneIsNot` / `TestH6TwoConcurrentPurgesOfOneErasureAreOneAttempt` |
+| R638 | an attempt that is stopped (a restart, a cancelled context) is not counted | `TestH6AnInterruptedAttemptIsNotCounted` |
+| R639 | the re-check at the end of the last attempt resets the erasure | `TestH6TheStrayRecheckOfTheLastAttemptIsNotAnAttempt` |
+| R640 | ... and does not count as an attempt | `TestH6TheStrayRecheckOfTheLastAttemptIsNotAnAttempt` |
+| R641 | a non-final erasure with no attempt left is finished as failed | `TestH6ANonTerminalErasureWithNoAttemptsLeftIsFinishedAsFailed` |
+| R642 | the progress of a worker that lost its lease is not written | `TestH6AWorkerThatLostItsLeaseWritesNothing` |
+| R643 | the outcome (or release) of a worker that lost its lease is not written | `TestH6AStoppedWorkerThatLostItsLeaseReleasesNothing` |
+| R644 | a subject is not [erased] | `TestValidSubjectSharedVectors` |
+| R645 | a subject's markers are refused in any case | `TestValidSubjectSharedVectors` |
+| R646 | a subject is valid UTF-8 | `TestValidSubjectSharedVectors` |
+| R647 | a subject is at most 512 runes, not bytes | `TestValidSubjectSharedVectors` |
+| R648 | a subject has no C1 control rune | `TestValidSubjectSharedVectors` |
 
 **KB5（D81）：R365 到 R459**，2026-12-02 逐行在隔离的副本里删掉那一处控制、跑对应的测试、看到它失败（`tests/integration/kb5_*_test.go` 与 `internal/kbzip/kbzip_test.go`）；删除是把条件换成恒真或恒假、把语句换成什么也不做，换完要能编译。**两处原来的行被取消**：「已经完成的条目重启后不再做」与「擦除请求人时删他任务的条目」——前者由 `outcomeOf`（已有原件的版本直接得出结果）单独也保证幂等，后者由删任务行时的 `ON DELETE CASCADE` 兜底，各自删掉都不会让任何测试失败，所以不算控制。并发的相同上传那一行（库行的 `FOR UPDATE`）靠竞态失败，用 `-count=8` 跑。没有测试的控制：`dedupe` 里「规范版本没有被擦除」的条件（被擦除的版本同时是 revoked，已被状态条件挡住）、`findOrphan`（重启后找回崩溃前建好的版本，要在两个事务之间杀进程才造得出来）、导入失败的条目撤回它的半份版本。
 
@@ -1194,3 +1206,14 @@ R04、R05 在评测测试（`TestRetrievalOnTheLargeSet`、`TestRetrievalOnTheHe
 4. **主体的写法**：`ValidSubject`——空或只有空白、`(none)`、以 `erased-` 或 `deleted-` 开头（那是脱敏写下的标记）、含控制字符、超过 512 个字符，都是 **422**；擦除请求与 HOST 路由的 `subject` 一样。
 5. **擦除员与 HOST 的令牌不能打开自己之外的路由**：表驱动测试读出路由器源码里所有 `mux.Handle`，只有 `cmi-eraser` 的令牌与只有 `cmi-host` 的令牌对每一条（自己的除外）都得 403，所以新加的没有角色检查的路由会让它失败。写这个测试时没有路由被查出来放行（它一开始就是绿的，是守卫，不是修复）。
 **没有单独一行的控制**：`Purge` 的取数条件里"不取 `failed`"（`attempts < max` 已经挡住，两道互相遮住）；`RequestErasure` 回头找已有擦除时排除 `failed`（要两个请求竞态才造得出来）。
+
+### D82 补记六：清理有租约；只有真正的失败才算一次尝试（2026-12-02，决策人委托维护方决定；迁移 0023 未推送，原地修改）
+
+**缺陷**：`purgeOne` 一开始就把 `attempts` 加一、状态改成 `running`，没有租约；`Purge` 只取 `attempts < max`。第 5 次尝试被打断（SIGTERM、重启、请求的上下文被取消、数据库错误），或者在末尾的复查里把擦除重置成 `pending`，行就停在 `attempts = 5` 的 `running`/`pending`：它占着唯一索引与写入屏障、留着 `subject_plain`，对该主体的每个新请求都返回它，这个主体再也擦除不了、写入不了。部署一次也会白白烧掉一次尝试。另外请求里的 `PurgeErasure` 与后台工作线程可以同时清理同一条擦除，各加一次 `attempts`，最后写 `domains` 的覆盖前者。**与 Workspace 一致的决定**：
+1. **带租约认领**：一条语句 `UPDATE … SET status='running', lease_until=now()+租约, lease_token=… WHERE id=(SELECT … FOR UPDATE SKIP LOCKED)`，只取 `pending`，或租约已过期的 `running`；认领**不算尝试**。租约缺省 10 分钟（`Store.ErasureLease`），**每做完一个域续一次**。迁移 0023 增 `lease_until`、`lease_token`。`Purge` 也回收租约过期的 `running`。
+2. **只有真正的失败才加一**：被打断（上下文取消）、丢了租约、末尾复查发现还有东西，都**不算**：打断放回 `pending`，`attempts` 不变（用 `WithoutCancel` 的上下文写）；复查重置各域，`attempts` 不变。真正的失败在**同一个事务里 `FOR UPDATE` 读出数据库里的 `attempts`** 再加一，由这个值判断是不是最后一次（第 max 次，缺省 5）：是则 `failed`，清 `subject_plain`；不是则 `pending`。对象存储暂时不可用（D54）也不算。
+3. **防御**：非终态但 `attempts >= max` 的行（旧版本留下的）认领后直接结成终态 `failed`，清 `subject_plain`，不再清理。
+4. **每一次写都受租约围栏**：每个域的事务一开始先确认租约还在（`FOR SHARE`），写 `domains` 与续租、写结果、放回 `pending`，都带 `lease_token` 条件；丢了租约的工作线程什么也不写，由现在的持有者决定。
+5. **请求里的 `PurgeErasure`**（HOST 路由、"我的记忆"删除）走同样的认领：工作线程或别的请求正拿着它时，原样返回，调用者去查状态（`pending` 或 `running`）。两个并发的清理只有一次尝试、一套域。`Purge` 返回的是真正认领到的条数。
+6. **`ValidSubject` 与四个组件的同一条规则对齐**：去掉 Unicode 空白后为空、恰好是 `(none)` 或 `[erased]`、以 `erased-` 或 `deleted-` 开头（**不分大小写**）、含 `unicode.IsControl` 的字符（C0、DEL、C1）、不是合法 UTF-8、超过 512 个**字符**（rune，不是字节），都是 422。共用的向量在 `adapters/store/postgres/subject_test.go`。
+**没有单独一行的控制**：续租（租约缺省 10 分钟，测试里没有一个域慢到要续）、"从库里的值而不是本地副本判断终态"（本地副本与库里的值在只有一个持有者时一样，丢租约的情形已由围栏挡住）、`SKIP LOCKED` 与认领是一条语句（与租约条件重叠）、`purgeDomain` 里 `errLeaseLost` 的识别（域的写入已被围栏挡住）。

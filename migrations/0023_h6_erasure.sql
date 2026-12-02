@@ -21,7 +21,9 @@ ALTER TABLE erasures
   ADD COLUMN approved_at    timestamptz,
   ADD COLUMN reason_sha256  text,         -- the reason is kept as its digest: it may name people
   ADD COLUMN idem_key       text,         -- the requester's Idempotency-Key
-  ADD COLUMN request_hmac   text;         -- HMAC of the request under the tenant key: the same key with another request is a conflict
+  ADD COLUMN request_hmac   text,  ADD COLUMN lease_until    timestamptz,   -- the worker that is purging it owns it until then (renewed between the domains)
+  ADD COLUMN lease_token    uuid;          -- who owns it: every write of the purge is made under it
+         -- HMAC of the request under the tenant key: the same key with another request is a conflict
 -- a failed erasure does not hold the subject: the next request for them is a new erasure
 CREATE UNIQUE INDEX erasures_one_per_subject ON erasures (tenant_id, subject_hmac) WHERE subject_hmac IS NOT NULL AND status <> 'failed';
 CREATE UNIQUE INDEX erasures_one_per_key ON erasures (tenant_id, requested_by, idem_key) WHERE idem_key IS NOT NULL;
