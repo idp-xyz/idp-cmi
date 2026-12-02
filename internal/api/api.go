@@ -276,7 +276,7 @@ func (a *API) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.As(err, &pb):
 	case errors.As(err, &se):
-		status := map[string]int{"NOT_FOUND": 404, "CONFLICT": 409, "FORBIDDEN": 403, "INVALID": 422, "GONE": 410, "APPROVAL_REQUIRED": 409, "QUOTA_EXCEEDED": 429, "RATE_LIMITED": 429, "IMPORT_LIMIT": 429, "NOT_CONFIGURED": 503}[se.Code]
+		status := map[string]int{"NOT_FOUND": 404, "CONFLICT": 409, "FORBIDDEN": 403, "INVALID": 422, "GONE": 410, "APPROVAL_REQUIRED": 409, "QUOTA_EXCEEDED": 429, "RATE_LIMITED": 429, "TEXT_MISMATCH": 422, "IMPORT_LIMIT": 429, "NOT_CONFIGURED": 503}[se.Code]
 		if status == 0 {
 			status = 500
 		}

@@ -31,15 +31,6 @@ func TestImportEntryURIsMatchTheWorkspaceVectors(t *testing.T) {
 	}
 	w := &ImportWorker{}
 	for _, v := range f.Vectors {
-		if v.Name == "a backslash is a character, not a separator" {
-			// the one disagreement, on purpose: in a zip a backslash is how a tool that wrote the archive on Windows spelled a
-			// separator, so an entry named dir\\a.pdf is ambiguous and CMI refuses it (the agreement's list of refused paths); a file
-			// of a folder upload that really has a backslash in its name gets the uri the vector says from the Workspace
-			if _, err := kbzip.CleanPath(v.Path); err == nil {
-				t.Errorf("%s: CMI accepts a backslash in a zip entry", v.Name)
-			}
-			continue
-		}
 		clean, err := kbzip.CleanPath(v.Path)
 		if v.Refused {
 			if err == nil {

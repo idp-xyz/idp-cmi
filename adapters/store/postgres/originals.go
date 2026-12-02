@@ -232,6 +232,9 @@ func (s *Store) PutOriginalOrDuplicate(ctx context.Context, tenant, id string, v
 		if _, convert := IngestExtension(media); convert && s.Conversion.Enabled && status != "pending" && !((status == "active" || status == "superseded") && source == "extracted") {
 			return checkSourceTextUnchanged(target.id, status, source, false)
 		}
+		if _, convert := IngestExtension(media); status == "pending" && convert && !s.Conversion.Enabled {
+			return fail("NOT_CONFIGURED", "originals are not converted on this service: version %s cannot take a PDF or Office file", target.id)
+		}
 		if _, convert := IngestExtension(media); status == "pending" && !convert && !isTextMedia(media) {
 			return fail("CONFLICT", "version %s is waiting for the text of its original; send that file, or withdraw the version", target.id)
 		}
@@ -295,8 +298,15 @@ func (s *Store) PutOriginalOrDuplicate(ctx context.Context, tenant, id string, v
 		// replace the placeholder and the version would stay pending for ever (D64)
 		// a text file is its own text: a version that waits with its text supplied (an import entry) takes exactly that file
 		ownText := status == "pending" && isTextMedia(media) && contentSum == sum
-		if _, convert := IngestExtension(media); status == "pending" && !convert && !ownText && !erased {
-			return fail("CONFLICT", "version %s is waiting for the text of its original; send that file, or withdraw the version", target.id)
+		if _, convert := IngestExtension(media); status == "pending" && !erased {
+			switch {
+			case convert && !s.Conversion.Enabled:
+				return fail("NOT_CONFIGURED", "originals are not converted on this service: version %s cannot take a PDF or Office file", target.id)
+			case !convert && isTextMedia(media) && !ownText:
+				return fail("TEXT_MISMATCH", "version %s was written with its text, and the file is not that text: send the file the text came from, or write the version again", target.id)
+			case !convert && !ownText:
+				return fail("CONFLICT", "version %s is waiting for the text of its original; send that file, or withdraw the version", target.id)
+			}
 		}
 		if erased {
 			return fail("NOT_FOUND", "document not found")

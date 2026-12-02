@@ -1,5 +1,5 @@
 {
- "description": "Shared vectors for the uri of a knowledge document made from a file's relative path (kb://me/<path>). Each segment is percent-encoded exactly as Go's url.PathEscape does (unreserved A-Za-z0-9 -_.~ and $&+=:@ stay, every other UTF-8 byte is %XX in upper case; space is %20, not +), after the path is normalized to NFC; nothing is trimmed or stripped. A path with a C0/C1 control character, a bidirectional or other format (Cf) character, an empty segment, '.' or '..', or a leading '/' is REFUSED (the same names idp-cmi refuses for a zip entry). `inputIsNotNFC` marks a path whose expected uri is that of its NFC form. Used by apps/web/test/knowledge.test.ts and internal/workspace/uri_vectors_test.go; idp-cmi can assert the same list.",
+ "description": "Shared vectors for the uri of a knowledge document made from a file's relative path (kb://me/<path>). Each segment is percent-encoded exactly as Go's url.PathEscape does (unreserved A-Za-z0-9 -_.~ and $&+=:@ stay, every other UTF-8 byte is %XX in upper case; space is %20, not +), after the path is normalized to NFC; nothing is trimmed or stripped. A path with a C0/C1 control character, a bidirectional or other format (Cf) character, a line or paragraph separator (U+2028, U+2029), a backslash (a zip written on Windows uses it as a separator), an empty segment, '.' or '..', or a leading '/' is REFUSED (the same names idp-cmi refuses for a zip entry). `inputIsNotNFC` marks a path whose expected uri is that of its NFC form. Used by apps/web/test/knowledge.test.ts and internal/workspace/uri_vectors_test.go; idp-cmi can assert the same list.",
  "vectors": [
   {
    "name": "a plain name",
@@ -85,11 +85,6 @@
    "name": "tilde, dot, hyphen, underscore",
    "path": "a~b.c-d_e.pdf",
    "uri": "kb://me/a~b.c-d_e.pdf"
-  },
-  {
-   "name": "a backslash is a character, not a separator",
-   "path": "dir\\a.pdf",
-   "uri": "kb://me/dir%5Ca.pdf"
   },
   {
    "name": "emoji",
@@ -211,6 +206,21 @@
   {
    "name": "a trailing slash",
    "path": "a/",
+   "refused": true
+  },
+  {
+   "name": "a backslash (a zip written on Windows uses it as a separator: refused by idp-cmi and by the workspace)",
+   "path": "dir\\a.pdf",
+   "refused": true
+  },
+  {
+   "name": "a line separator (U+2028)",
+   "path": "a\u2028b.pdf",
+   "refused": true
+  },
+  {
+   "name": "a paragraph separator (U+2029)",
+   "path": "a\u2029b.pdf",
    "refused": true
   }
  ]

@@ -205,9 +205,8 @@ func (s *Store) CreateMemberDocumentPendingText(ctx context.Context, tenant stri
 }
 
 func (s *Store) createDocument(ctx context.Context, tenant string, in cmi.Document, text, by string, v Visibility, strictURI, pendingText bool) (*cmi.Document, error) {
-	if in.AwaitsOriginal && !pendingText && !s.Conversion.Enabled {
-		return nil, fail("NOT_CONFIGURED", "originals are not converted on this service: a version cannot wait for the text of its original")
-	}
+	// awaitsOriginal needs no conversion: a text file is its own text, and a version that waits for a PDF with nothing to convert it is
+	// refused when that file comes (PutOriginal)
 	defaultSensitivity := in.Sensitivity == ""
 	if defaultSensitivity {
 		in.Sensitivity = cmi.SensitivityInternal // replaced by the base's default once the base is known

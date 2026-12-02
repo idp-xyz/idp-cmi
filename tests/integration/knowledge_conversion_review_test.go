@@ -73,7 +73,12 @@ func TestAPendingVersionIsNotGivenAnOriginalThatIsNeverConverted(t *testing.T) {
 	c.drain() // failed, still pending
 	for _, media := range []string{"text/markdown", "image/png", "text/plain"} {
 		st, _, raw := c.e.callBytes(http.MethodPut, "/v1/knowledge/documents/"+id+"/original", "bob", media, []byte("# text"))
-		if st != 409 || !strings.Contains(string(raw), "waiting for the text") {
+		// a text file is refused with its own code (the version was written with other text, D81); any other type as before
+		want, word := 409, "waiting for the text"
+		if media != "image/png" {
+			want, word = 422, "TEXT_MISMATCH"
+		}
+		if st != want || !strings.Contains(string(raw), word) {
 			t.Fatalf("%s: %d %s", media, st, raw)
 		}
 	}
@@ -453,11 +458,14 @@ func TestAVersionThatWasInForceKeepsItsText(t *testing.T) {
 	if st := putStatus(wait, mediaPDF, "%PDF TAG and more"); st != 409 {
 		t.Fatalf("another original on a version that holds converted text: %d", st)
 	}
-	// a document written to wait needs a service that converts
+	// a version may wait without conversion (a text file is its own text, D81), but a PDF for it needs a service that converts
 	c.e.store.Conversion.Enabled = false
 	body := kbDoc("member-notes", "kb://me/five", "", "placeholder")
 	body["awaitsOriginal"] = true
-	c.e.must(503, "POST", "/v1/knowledge/documents", "bob", body)
+	five := c.e.must(201, "POST", "/v1/knowledge/documents", "bob", body)["documentId"].(string)
+	if st := putStatus(five, mediaPDF, "%PDF TAG five"); st != 503 {
+		t.Fatalf("a PDF for a waiting version on a service that converts nothing: %d", st)
+	}
 }
 
 // ADR-0001 D77: the conversion switch is no way round the rule: a version that holds converted text takes no other original than
