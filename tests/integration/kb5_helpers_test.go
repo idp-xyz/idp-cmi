@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"hash/crc32"
 	"net/http"
 	"os"
 	"testing"
@@ -88,3 +89,69 @@ func ownerScan(t *testing.T, ownerURL, sql string, dests []any, args ...any) err
 	defer conn.Close(ctx)
 	return conn.QueryRow(ctx, sql, args...).Scan(dests...)
 }
+
+// raw zip pieces for the archives the standard library will not write
+
+func leb(n int, v uint64) []byte {
+	b := make([]byte, n)
+	for i := 0; i < n; i++ {
+		b[i] = byte(v >> (8 * i))
+	}
+	return b
+}
+
+func kbzipLocal(name string, size uint32, data []byte) []byte {
+	h := append([]byte("PK\x03\x04"), make([]byte, 26)...)
+	copy(h[14:], leb(4, uint64(crc32.ChecksumIEEE(data))))
+	copy(h[18:], leb(4, uint64(size)))
+	copy(h[22:], leb(4, uint64(size)))
+	copy(h[26:], leb(2, uint64(len(name))))
+	return append(append(h, name...), data...)
+}
+
+func kbzipCD(name string, size uint32, data []byte) []byte {
+	h := append([]byte("PK\x01\x02"), make([]byte, 42)...)
+	copy(h[4:], leb(2, 20))
+	copy(h[6:], leb(2, 20))
+	copy(h[16:], leb(4, uint64(crc32.ChecksumIEEE(data))))
+	copy(h[20:], leb(4, uint64(size)))
+	copy(h[24:], leb(4, uint64(size)))
+	copy(h[28:], leb(2, uint64(len(name))))
+	return append(h, name...)
+}
+
+func kbzipEOCD(n, size, off int) []byte {
+	h := append([]byte("PK\x05\x06"), make([]byte, 18)...)
+	copy(h[8:], leb(2, uint64(n)))
+	copy(h[10:], leb(2, uint64(n)))
+	copy(h[12:], leb(4, uint64(size)))
+	copy(h[16:], leb(4, uint64(off)))
+	return h
+}
+
+// pgxQuery returns the first column of every row, as the schema owner.
+func pgxQuery(t *testing.T, ownerURL, sql string) ([]string, error) {
+	t.Helper()
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, ownerURL)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close(ctx)
+	rows, err := conn.Query(ctx, sql)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+func osGetenv(k string) string { return os.Getenv(k) }

@@ -66,12 +66,14 @@ type Import struct {
 	Entries []ImportEntry `json:"entries"`
 	Counts  ImportCounts  `json:"counts"`
 	Error   string        `json:"error,omitempty"` // why the whole package was refused or the job failed
+	Next    string        `json:"next,omitempty"`  // the cursor of the next page of entries (?after=)
 }
 
 // DuplicateOf names the document that holds the content an upload repeated.
 type DuplicateOf struct {
-	DocumentID string `json:"documentId"`
-	URI        string `json:"uri"`
+	DocumentID string `json:"documentId,omitempty"`
+	URI        string `json:"uri,omitempty"`
+	Reason     string `json:"reason,omitempty"` // on a duplicate version whose document is gone (status orphaned): withdrawn, expired, erased, failed or replaced - upload again
 }
 
 // OriginalDuplicate is the answer to the storing of an original that another document of the base already holds.

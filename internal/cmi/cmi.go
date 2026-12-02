@@ -388,30 +388,31 @@ func (m *MemoryRecord) Normalize() {
 
 // Document is a knowledge document (D4): its text is indexed in chunks, not returned whole.
 type Document struct {
-	ID            string      `json:"documentId"`
-	Source        string      `json:"source"`
-	URI           string      `json:"uri"`
-	Title         string      `json:"title"`
-	Version       int         `json:"version"`
-	ContentSHA256 string      `json:"contentSha256"`
-	ByteSize      int         `json:"byteSize"`
-	ChunkCount    int         `json:"chunkCount"`
-	Status        string      `json:"status"`
-	ValidUntil    time.Time   `json:"validUntil,omitzero"`
-	Sensitivity   string      `json:"sensitivity"`
-	ACL           ACL         `json:"acl"`
-	Entities      []Entity    `json:"entities,omitempty"` // business objects the document refers to (D13)
-	Flags         []string    `json:"flags,omitempty"`    // union of its chunks' write-time scan findings (D12)
-	Revision      int         `json:"revision,omitempty"` // bumped by every state change of this document row (D19); version is the URI's
-	Revocation    *Revocation `json:"revocation,omitempty"`
-	KnowledgeBase string      `json:"knowledgeBase,omitempty"` // the base this version belongs to
-	ValidFrom     time.Time   `json:"validFrom,omitzero"`      // business time this version takes effect; absent means from the beginning (ADR-0001 D52)
-	DocType       string      `json:"docType,omitempty"`
-	Owner         string      `json:"owner,omitempty"` // the subject responsible for the document
-	ReviewDue     time.Time   `json:"reviewDue,omitzero"`
-	Original      *Original   `json:"original,omitempty"`
-	Ingest        *Ingest     `json:"ingest,omitempty"`  // where the conversion of its original into text stands (1.6.0, D63)
-	Aliases       []string    `json:"aliases,omitempty"` // the uris that were uploaded with this version's content and are kept as names of it (1.8.0, D81)
+	ID            string       `json:"documentId"`
+	Source        string       `json:"source"`
+	URI           string       `json:"uri"`
+	Title         string       `json:"title"`
+	Version       int          `json:"version"`
+	ContentSHA256 string       `json:"contentSha256"`
+	ByteSize      int          `json:"byteSize"`
+	ChunkCount    int          `json:"chunkCount"`
+	Status        string       `json:"status"`
+	ValidUntil    time.Time    `json:"validUntil,omitzero"`
+	Sensitivity   string       `json:"sensitivity"`
+	ACL           ACL          `json:"acl"`
+	Entities      []Entity     `json:"entities,omitempty"` // business objects the document refers to (D13)
+	Flags         []string     `json:"flags,omitempty"`    // union of its chunks' write-time scan findings (D12)
+	Revision      int          `json:"revision,omitempty"` // bumped by every state change of this document row (D19); version is the URI's
+	Revocation    *Revocation  `json:"revocation,omitempty"`
+	KnowledgeBase string       `json:"knowledgeBase,omitempty"` // the base this version belongs to
+	ValidFrom     time.Time    `json:"validFrom,omitzero"`      // business time this version takes effect; absent means from the beginning (ADR-0001 D52)
+	DocType       string       `json:"docType,omitempty"`
+	Owner         string       `json:"owner,omitempty"` // the subject responsible for the document
+	ReviewDue     time.Time    `json:"reviewDue,omitzero"`
+	Original      *Original    `json:"original,omitempty"`
+	Ingest        *Ingest      `json:"ingest,omitempty"`      // where the conversion of its original into text stands (1.6.0, D63)
+	DuplicateOf   *DuplicateOf `json:"duplicateOf,omitempty"` // for a duplicate version: what it duplicates and whether that is gone (1.8.0, D81)
+	Aliases       []string     `json:"aliases,omitempty"`     // the uris that were uploaded with this version's content and are kept as names of it (1.8.0, D81)
 	// AwaitsOriginal (a write field, 1.7.0, D77) makes the new version start pending: it waits for the text of the PDF or Office
 	// original that is stored next, and is in force from the moment that text is committed.
 	AwaitsOriginal bool      `json:"awaitsOriginal,omitempty"`

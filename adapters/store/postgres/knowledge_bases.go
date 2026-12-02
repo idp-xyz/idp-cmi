@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -83,7 +84,12 @@ const kbNamedSQL = `
 // that reads documents with kbScopeSQL calls it first; forgetting it only narrows the view.
 func bindView(ctx context.Context, tx pgx.Tx, v Visibility) error {
 	named := strings.Join(v.NamedSubjects, kbNamedSep)
-	_, err := tx.Exec(ctx, `SELECT set_config('app.kb_named', $1, true)`, named)
+	if _, err := tx.Exec(ctx, `SELECT set_config('app.kb_named', $1, true)`, named); err != nil {
+		return err
+	}
+	// who is reading, for what a column of a document row shows (the alias names): the ceiling and the ACL of D7
+	_, err := tx.Exec(ctx, `SELECT set_config('app.v_subject', $1, true), set_config('app.v_roles', $2, true), set_config('app.v_rank', $3, true)`,
+		v.Subject, strings.Join(rolesOrEmpty(v.Roles), kbNamedSep), strconv.Itoa(rank(v.Ceiling)))
 	return err
 }
 

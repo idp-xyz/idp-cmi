@@ -15,6 +15,9 @@ import (
 // Reports on a source (KB5, ADR-0001 D81). A member who can read a document may report that it is wrong; the owner of the document, the
 // managers of its base and the administrators see the reports and mark them resolved. A report lives only here.
 
+// MaxReportsPerHour is how many reports one reporter may write in an hour.
+const MaxReportsPerHour = 20
+
 // reportReadable is the visibility of a document as the member routes decide it (D7, D23, D53): the caller's ceiling and ACL, the
 // excluded sources, and the bases of the caller's scope. Placeholders $1 subject, $2 roles, $3 ceiling rank, $4 excluded sources.
 const reportReadable = `(TRUE` + aclSQL + kbScopeSQL + `)`
@@ -23,7 +26,7 @@ const reportReadable = `(TRUE` + aclSQL + kbScopeSQL + `)`
 // which stays that member's: D53), or - when they can read the document - the person it names as its owner or a manager of its base.
 // $5 is whether the caller is an administrator.
 func reportHandlerSQL() string {
-	return `(($5 AND (kb.scope_kind <> 'subject' OR kb.scope_id = $1)) OR (` + reportReadable + excludeSQL("$4") + ` AND (d.owner = $1 OR (kb.scope_kind <> 'subject' AND ($1 = ANY(kb.manager_subjects) OR kb.manager_roles && $2::text[])))))`
+	return `(($5 AND (kb.scope_kind <> 'subject' OR kb.scope_id = $1)) OR (` + reportReadable + excludeSQL("$4") + ` AND (d.owner = $1 OR (kb.scope_kind = 'subject' AND kb.scope_id = $1) OR (kb.scope_kind <> 'subject' AND ($1 = ANY(kb.manager_subjects) OR kb.manager_roles && $2::text[])))))`
 }
 
 const reportFrom = ` FROM knowledge_reports r JOIN knowledge_documents d ON d.id = r.document_id JOIN knowledge_bases kb ON kb.id = r.knowledge_base_id
@@ -63,6 +66,14 @@ func (s *Store) CreateReport(ctx context.Context, tenant, docID string, v Visibi
 	err := s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
 		if err := bindView(ctx, tx, v); err != nil {
 			return err
+		}
+		// a reporter writes at most so many reports an hour: a page that lets everyone write to the inbox of a document's owner is a way to flood it
+		var recent int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM knowledge_reports WHERE reported_by = $1 AND reported_at > now() - interval '1 hour'`, v.Subject).Scan(&recent); err != nil {
+			return err
+		}
+		if recent >= MaxReportsPerHour {
+			return fail("RATE_LIMITED", "at most %d reports an hour", MaxReportsPerHour)
 		}
 		var baseID string
 		err := tx.QueryRow(ctx, `SELECT d.knowledge_base_id::text FROM knowledge_documents d JOIN sources s ON s.id = d.source_id, LATERAL (SELECT d.status, d.valid_until, d.sensitivity, d.acl_subjects, d.acl_roles) x

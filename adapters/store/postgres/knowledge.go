@@ -53,7 +53,19 @@ const knowledgeCurrentSQL = ` AND d.erasure_id IS NULL AND d.status IN ('active'
 
 // docStatusSQL is the status a document is shown with: what is stored (revoked, expired), and for a live version
 // whether a newer one has started (superseded) or not (active).
-const docStatusSQL = `CASE WHEN d.status IN ('active', 'superseded') THEN
+// dupOrphanSQL is why the document a duplicate version stands for is gone, or NULL when it is not (D81): withdrawn, expired, erased, its
+// conversion failed, or a newer version of its uri with other content has replaced it (a newer version with the same original keeps it).
+var dupOrphanSQL = `(SELECT CASE
+		WHEN c.erasure_id IS NOT NULL THEN 'erased'
+		WHEN c.status = 'revoked' THEN 'withdrawn'
+		WHEN c.status = 'expired' OR (c.valid_until IS NOT NULL AND c.valid_until <= now()) THEN 'expired'
+		WHEN (SELECT j.state FROM knowledge_conversions j WHERE j.document_id = c.id ORDER BY j.created_at DESC LIMIT 1) = 'failed' THEN 'failed'
+		WHEN ` + newerStartedSQL("c", "now()") + ` AND NOT EXISTS (SELECT 1 FROM knowledge_documents n WHERE n.knowledge_base_id = c.knowledge_base_id AND n.uri = c.uri AND n.version > c.version
+			AND n.erasure_id IS NULL AND n.status IN ('active', 'superseded') AND n.original_sha256 = c.original_sha256) THEN 'replaced'
+	END FROM knowledge_aliases a JOIN knowledge_documents c ON c.id = a.document_id WHERE a.duplicate_document_id = d.id)`
+
+var docStatusSQL = `CASE WHEN d.status = 'duplicate' THEN CASE WHEN ` + dupOrphanSQL + ` IS NULL THEN 'duplicate' ELSE 'orphaned' END
+	WHEN d.status IN ('active', 'superseded') THEN
 		CASE WHEN ` + `EXISTS (
 			SELECT 1 FROM knowledge_documents d2
 			WHERE d2.knowledge_base_id = d.knowledge_base_id AND d2.uri = d.uri AND d2.version > d.version
@@ -62,14 +74,29 @@ const docStatusSQL = `CASE WHEN d.status IN ('active', 'superseded') THEN
 		) THEN 'superseded' ELSE 'active' END
 	ELSE d.status END`
 
-const docCols = `d.id::text, s.name, d.uri, CASE WHEN d.erasure_id IS NULL THEN d.title ELSE '[erased]' END, d.version, d.content_sha256, d.byte_size, d.chunk_count, ` + docStatusSQL + `, d.valid_until, d.sensitivity, d.acl_subjects, d.acl_roles,
+var docCols = `d.id::text, s.name, d.uri, CASE WHEN d.erasure_id IS NULL THEN d.title ELSE '[erased]' END, d.version, d.content_sha256, d.byte_size, d.chunk_count, ` + docStatusSQL + `, d.valid_until, d.sensitivity, d.acl_subjects, d.acl_roles,
 	d.revoked_at, coalesce(d.revoked_by, ''), coalesce(d.revoked_reason, ''), d.created_by, d.created_at, d.flags, d.revision, ` +
 	"(SELECT coalesce(json_agg(json_build_object('type', e.entity_type, 'id', e.entity_id) ORDER BY e.entity_type, e.entity_id), '[]')::text FROM entity_refs e WHERE e.object_kind = 'knowledge' AND e.object_id = d.id), " +
 	"coalesce((SELECT kb.name FROM knowledge_bases kb WHERE kb.id = d.knowledge_base_id), ''), d.valid_from, coalesce(d.doc_type, ''), CASE WHEN d.erasure_id IS NULL THEN d.owner ELSE '' END, d.review_due, " +
-	"coalesce(d.original_media_type, ''), coalesce(d.original_byte_size, 0), coalesce(d.original_sha256, ''), " + ingestSQL + ", " + aliasesSQL
+	"coalesce(d.original_media_type, ''), coalesce(d.original_byte_size, 0), coalesce(d.original_sha256, ''), " + ingestSQL + ", " + aliasesSQL + ", " + dupInfoSQL
 
-// aliasesSQL lists the uris that were uploaded with this version's content and kept as names of it (D81).
-const aliasesSQL = `coalesce((SELECT array_agg(a.alias_uri ORDER BY a.alias_uri) FROM knowledge_aliases a WHERE a.document_id = d.id), '{}')`
+// readerSees is the visibility of the document row r for the reader the transaction was bound to (bindView: app.v_subject, app.v_roles,
+// app.v_rank): the ceiling and the ACL of D7. A statement that was not bound (an administrator's list) sees everything.
+func readerSees(r string) string {
+	return `(nullif(current_setting('app.v_rank', true), '') IS NULL OR (
+		(CASE ` + r + `.sensitivity WHEN 'public' THEN 0 WHEN 'internal' THEN 1 WHEN 'confidential' THEN 2 ELSE 3 END) <= nullif(current_setting('app.v_rank', true), '')::int
+		AND ((cardinality(` + r + `.acl_subjects) = 0 AND cardinality(` + r + `.acl_roles) = 0) OR current_setting('app.v_subject', true) = ANY(` + r + `.acl_subjects)
+			OR ` + r + `.acl_roles && string_to_array(coalesce(current_setting('app.v_roles', true), ''), E'\x1f'))))`
+}
+
+// aliasesSQL lists the uris that were uploaded with this version's content and kept as names of it (D81) - the names of versions the
+// reader may read.
+var aliasesSQL = `coalesce((SELECT array_agg(a.alias_uri ORDER BY a.alias_uri) FROM knowledge_aliases a JOIN knowledge_documents dd ON dd.id = a.duplicate_document_id
+	WHERE a.document_id = d.id AND ` + readerSees("dd") + `), '{}')`
+
+// dupInfoSQL is, for a duplicate version, what it stands for as JSON: the document (when the reader may read it) and why it is gone.
+var dupInfoSQL = `coalesce((SELECT json_build_object('documentId', CASE WHEN ` + readerSees("c") + ` THEN c.id::text END, 'uri', CASE WHEN ` + readerSees("c") + ` THEN c.uri END, 'reason', ` + dupOrphanSQL + `)::text
+	FROM knowledge_aliases a JOIN knowledge_documents c ON c.id = a.document_id WHERE a.duplicate_document_id = d.id AND d.status = 'duplicate'), '')`
 
 // ingestSQL is the latest conversion job of the document as JSON (D63): its state, attempts, the code of its failure and the
 // notice for the uploader, never the detail, which may quote the converter.
@@ -85,12 +112,13 @@ type docScan struct {
 	originalSize                                int64
 	ingest                                      string
 	aliases                                     []string
+	dupInfo                                     string
 }
 
 // dest lists the scan targets of docCols for d.
 func (x *docScan) dest(d *cmi.Document) []any {
 	return []any{&d.ID, &d.Source, &d.URI, &d.Title, &d.Version, &d.ContentSHA256, &d.ByteSize, &d.ChunkCount, &d.Status, &x.validUntil, &d.Sensitivity, &d.ACL.Subjects, &d.ACL.Roles,
-		&x.revokedAt, &x.revokedBy, &x.revokedReason, &d.CreatedBy, &d.CreatedAt, &d.Flags, &d.Revision, &x.entities, &d.KnowledgeBase, &x.validFrom, &d.DocType, &d.Owner, &x.reviewDue, &x.originalMedia, &x.originalSize, &x.originalSum, &x.ingest, &x.aliases}
+		&x.revokedAt, &x.revokedBy, &x.revokedReason, &d.CreatedBy, &d.CreatedAt, &d.Flags, &d.Revision, &x.entities, &d.KnowledgeBase, &x.validFrom, &d.DocType, &d.Owner, &x.reviewDue, &x.originalMedia, &x.originalSize, &x.originalSum, &x.ingest, &x.aliases, &x.dupInfo}
 }
 
 func (x *docScan) finish(d *cmi.Document) {
@@ -111,6 +139,12 @@ func (x *docScan) finish(d *cmi.Document) {
 	d.Ingest = decodeIngest(x.ingest)
 	if len(x.aliases) > 0 {
 		d.Aliases = x.aliases
+	}
+	if x.dupInfo != "" {
+		var j cmi.DuplicateOf
+		if json.Unmarshal([]byte(x.dupInfo), &j) == nil {
+			d.DuplicateOf = &j
+		}
 	}
 	if x.revokedAt != nil {
 		d.Revocation = &cmi.Revocation{At: *x.revokedAt, By: x.revokedBy, Reason: x.revokedReason}
@@ -141,7 +175,7 @@ func scanDoc(row pgx.Row) (*cmi.Document, error) {
 // (connectors keep their uris; so does this legacy path). Naming a base, the uri must be kb://<base>/<path> (D51).
 // A version's identity is (tenant, base, uri): a new version retires an older one of the same base only.
 func (s *Store) CreateDocument(ctx context.Context, tenant string, in cmi.Document, text, by string) (*cmi.Document, error) {
-	return s.createDocument(ctx, tenant, in, text, by, Visibility{Subject: by, Roles: []string{"cmi-admin"}}, in.KnowledgeBase != "")
+	return s.createDocument(ctx, tenant, in, text, by, Visibility{Subject: by, Roles: []string{"cmi-admin"}}, in.KnowledgeBase != "", false)
 }
 
 // CreateMemberDocument indexes a document for a caller who is not an administrator.
@@ -159,11 +193,19 @@ func (s *Store) CreateMemberDocument(ctx context.Context, tenant string, in cmi.
 			in.KnowledgeBase = ""
 		}
 	}
-	return s.createDocument(ctx, tenant, in, text, v.Subject, v, true)
+	return s.createDocument(ctx, tenant, in, text, v.Subject, v, true, false)
 }
 
-func (s *Store) createDocument(ctx context.Context, tenant string, in cmi.Document, text, by string, v Visibility, strictURI bool) (*cmi.Document, error) {
-	if in.AwaitsOriginal && !s.Conversion.Enabled {
+// CreateMemberDocumentPendingText is CreateMemberDocument for a text file that is the text of its own original (an entry of an import):
+// the version waits, with its text already indexed but not searched, for the original that is stored next; storing it brings the version
+// into force (or ends it as a duplicate). A version that is in force never becomes a duplicate (D81).
+func (s *Store) CreateMemberDocumentPendingText(ctx context.Context, tenant string, in cmi.Document, text string, v Visibility) (*cmi.Document, error) {
+	in.AwaitsOriginal = true
+	return s.createDocument(ctx, tenant, in, text, v.Subject, v, true, true)
+}
+
+func (s *Store) createDocument(ctx context.Context, tenant string, in cmi.Document, text, by string, v Visibility, strictURI, pendingText bool) (*cmi.Document, error) {
+	if in.AwaitsOriginal && !pendingText && !s.Conversion.Enabled {
 		return nil, fail("NOT_CONFIGURED", "originals are not converted on this service: a version cannot wait for the text of its original")
 	}
 	defaultSensitivity := in.Sensitivity == ""
@@ -540,7 +582,7 @@ func (s *Store) ListMemberDocuments(ctx context.Context, tenant string, v Visibi
 	}
 	out := []cmi.Document{}
 	err := s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
-		if err := bindView(ctx, tx, Visibility{Subject: v.Subject, Roles: v.Roles}); err != nil {
+		if err := bindView(ctx, tx, Visibility{Subject: v.Subject, Roles: v.Roles, Ceiling: v.Ceiling}); err != nil {
 			return err
 		}
 		rows, err := tx.Query(ctx, `SELECT `+docCols+` FROM knowledge_documents d

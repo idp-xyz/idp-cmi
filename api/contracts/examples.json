@@ -623,6 +623,10 @@
         "createdAt": "2026-11-04T08:30:00Z",
         "createdBy": "alice",
         "documentId": "e1f0a9b8-0000-4000-8000-000000000083",
+        "duplicateOf": {
+          "documentId": "5b6c7d8e-0000-4000-8000-000000000020",
+          "uri": "handbook://pickup"
+        },
         "knowledgeBase": "handbook",
         "revision": 2,
         "sensitivity": "internal",
@@ -630,6 +634,31 @@
         "status": "duplicate",
         "title": "pickup-copy",
         "uri": "kb://handbook/old/pickup-copy.pdf",
+        "version": 1
+      }
+    },
+    {
+      "definition": "KnowledgeDocument",
+      "value": {
+        "acl": {},
+        "byteSize": 34,
+        "chunkCount": 1,
+        "contentSha256": "sha256:ef03c46b4375e657647bc7f0ec6cfc4b3e997e7ce5b5f16079ce42e0802faa25",
+        "createdAt": "2026-11-04T08:40:00Z",
+        "createdBy": "alice",
+        "documentId": "f2a1b0c9-0000-4000-8000-000000000093",
+        "duplicateOf": {
+          "documentId": "5b6c7d8e-0000-4000-8000-000000000021",
+          "reason": "withdrawn",
+          "uri": "kb://handbook/rates.xlsx"
+        },
+        "knowledgeBase": "handbook",
+        "revision": 2,
+        "sensitivity": "internal",
+        "source": "handbook",
+        "status": "orphaned",
+        "title": "rates-copy",
+        "uri": "kb://handbook/old/rates-copy.pdf",
         "version": 1
       }
     },
@@ -828,6 +857,27 @@
         "error": "the archive has more than 1000 entries",
         "importId": "c5d4e3f2-0000-4000-8000-000000000087",
         "status": "failed"
+      }
+    },
+    {
+      "definition": "KnowledgeImport",
+      "value": {
+        "counts": {
+          "duplicates": 0,
+          "errors": 0,
+          "imported": 3,
+          "total": 3
+        },
+        "entries": [
+          {
+            "documentId": "d0e9f8a7-0000-4000-8000-000000000082",
+            "path": "a.md",
+            "uri": "kb://handbook/a.md"
+          }
+        ],
+        "importId": "d6e5f4a3-0000-4000-8000-000000000094",
+        "next": "1",
+        "status": "running"
       }
     },
     {

@@ -903,8 +903,72 @@ R04、R05 在评测测试（`TestRetrievalOnTheLargeSet`、`TestRetrievalOnTheHe
 | R457 | an unknown status is a 422 | `TestMemberDocumentListFiltersAreSQLPredicates` |
 | R458 | a document type that is not a name is a 422 | `TestMemberDocumentListFiltersAreSQLPredicates` |
 | R459 | a base that is not a name is a 422 | `TestMemberDocumentListFiltersAreSQLPredicates` |
+| R460 | the end record's entry count is bounded before the directory is parsed | `TestTheDirectoryIsBoundedBeforeItIsParsed` |
+| R461 | the directory's size is bounded before it is parsed | `TestTheDirectoryIsBoundedBeforeItIsParsed` |
+| R462 | the directory has to lie inside the file | `TestTheDirectoryIsBoundedBeforeItIsParsed` |
+| R463 | the ZIP64 record is read | `TestTheDirectoryIsBoundedBeforeItIsParsed` |
+| R464 | entries whose data overlap are refused | `TestOverlappingEntriesAreRefused` / `TestEntriesThatOverlapRefuseThePackage` |
+| R465 | entries whose data run past the data of the file are refused | `TestOverlappingEntriesAreRefused` |
+| R466 | every byte the reader emits is counted, a failed read's too | `TestEveryByteTheReaderEmitsIsCounted` / `TestTheTotalCountsWhatFailedReadsEmitted` |
+| R467 | a C1 control in a name is refused | `TestStricterNames` |
+| R468 | a format or bidi character in a name is refused | `TestStricterNames` |
+| R469 | a line or paragraph separator in a name is refused | `TestStricterNames` |
+| R470 | a name is normalized to NFC | `TestStricterNames` |
+| R471 | an empty segment is refused | `TestEntryNames` |
+| R472 | a . segment is refused | `TestEntryNames` |
+| R473 | names that differ in case only are one name | `TestStricterNames` |
+| R474 | dedupe goes only against a canonical of the same sensitivity | `TestDedupeOnlyAgainstWhatTheUploaderMayReadAndIsAsVisible` |
+| R475 | dedupe goes only against a canonical with the same ACL subjects | `TestDedupeOnlyAgainstWhatTheUploaderMayReadAndIsAsVisible` |
+| R476 | dedupe goes only against a canonical with the same ACL roles | `TestDedupeOnlyAgainstWhatTheUploaderMayReadAndIsAsVisible` |
+| R477 | a version that is in force never becomes a duplicate | `TestAVersionInForceNeverBecomesADuplicate` |
+| R478 | a text version that waits for its own file comes into force with it | `TestImportExpandsAnArchiveThroughTheNormalUploadPath` |
+| R479 | the alias list shows the reader only the names they may read | `TestAliasNamesAreFilteredByTheReadersVisibility` |
+| R480 | the reader's ceiling is known to the statement | `TestAliasNamesAreFilteredByTheReadersVisibility` |
+| R481 | a withdrawn document orphans its aliases | `TestAnAliasWhoseDocumentWentIsOrphanedWithAReason` |
+| R482 | a document replaced by other content orphans its aliases | `TestAnAliasWhoseDocumentWentIsOrphanedWithAReason` |
+| R483 | a document replaced by the same content keeps its aliases | `TestAnAliasWhoseDocumentWentIsOrphanedWithAReason` |
+| R484 | an orphaned alias shows as status orphaned | `TestAnAliasWhoseDocumentWentIsOrphanedWithAReason` |
+| R485 | at most three imports per requester | `TestImportsHaveTheirOwnGateAndLimits` |
+| R486 | at most ten imports per tenant | `TestImportsHaveTheirOwnGateAndLimits` |
+| R487 | the archives waiting for a tenant are capped | `TestQueuedArchivesCountAgainstTheTenantsStagingCap` |
+| R488 | an import upload has a gate and a budget of its own | `TestAnImportNeverTakesTheRoomOfAnOriginal` |
+| R489 | the PDP is asked about an import | `TestImportAsksThePDPAboutTheBaseAndWhatTheEntriesWillBe` |
+| R490 | an administrator reads another member's personal import only by naming the member | `TestAnAdminReadsAMembersImportOnlyByNamingThemAndAnotherTenantNotAtAll` |
+| R491 | that read is audited | `TestAnAdminReadsAMembersImportOnlyByNamingThemAndAnotherTenantNotAtAll` |
+| R492 | a page of an import starts at its cursor | `TestHugeNamesAreCleanedStoredShortAndPaged` |
+| R493 | a stored name is cut to 1 KiB | `TestHugeNamesAreCleanedStoredShortAndPaged` |
+| R494 | a stored name has no bidi or format characters | `TestHugeNamesAreCleanedStoredShortAndPaged` |
+| R495 | an upload that never ended fails | `TestAnArchiveWithoutALiveRowIsSweptAndSoIsAFailedDelete` |
+| R496 | the sweeper finishes the delete of a job that is over | `TestAnArchiveWithoutALiveRowIsSweptAndSoIsAFailedDelete` |
+| R497 | the sweeper deletes an object no row names | `TestAnArchiveWithoutALiveRowIsSweptAndSoIsAFailedDelete` |
+| R498 | the key is cleared only once the object is deleted | `TestAnArchiveWithoutALiveRowIsSweptAndSoIsAFailedDelete` |
+| R499 | tenants are served in turn | `TestTheWorkerServesTenantsInTurn` |
+| R500 | the worker's memory is under a budget | `TestTheWorkerHoldsItsArchiveAndEntriesUnderABudget` |
+| R501 | a job has a wall time | `TestAJobOverItsWallTimeFailsCleanly` |
+| R502 | a worker that lost its lease writes nothing more | `TestAWorkerThatLostItsLeaseWritesNothingMore` |
+| R503 | an entry that fails keeps its version's id | `TestAFailedEntryKeepsItsDocumentSoErasureCoversItsPath` |
+| R504 | a shutdown gives the job back | `TestAShutdownGivesTheJobBackWithoutSpendingAnAttempt` |
+| R505 | giving a job back spends no attempt | `TestAShutdownGivesTheJobBackWithoutSpendingAnAttempt` / `TestTheWorkerHoldsItsArchiveAndEntriesUnderABudget` |
+| R506 | an owner resolves the reports on their personal base | `TestAnOwnerResolvesReportsOnTheirPersonalBase` |
+| R507 | a reporter writes at most 20 reports an hour | `TestReportsAreRateLimitedPerReporter` |
+| R508 | an import over its limit is a 429 | `TestImportsHaveTheirOwnGateAndLimits` |
+| R509 | an archive is read into one buffer of its size | `TestAnArchiveIsReadIntoOneBufferOfItsSize` |
 
 **KB5（D81）：R365 到 R459**，2026-12-02 逐行在隔离的副本里删掉那一处控制、跑对应的测试、看到它失败（`tests/integration/kb5_*_test.go` 与 `internal/kbzip/kbzip_test.go`）；删除是把条件换成恒真或恒假、把语句换成什么也不做，换完要能编译。**两处原来的行被取消**：「已经完成的条目重启后不再做」与「擦除请求人时删他任务的条目」——前者由 `outcomeOf`（已有原件的版本直接得出结果）单独也保证幂等，后者由删任务行时的 `ON DELETE CASCADE` 兜底，各自删掉都不会让任何测试失败，所以不算控制。并发的相同上传那一行（库行的 `FOR UPDATE`）靠竞态失败，用 `-count=8` 跑。没有测试的控制：`dedupe` 里「规范版本没有被擦除」的条件（被擦除的版本同时是 revoked，已被状态条件挡住）、`findOrphan`（重启后找回崩溃前建好的版本，要在两个事务之间杀进程才造得出来）、导入失败的条目撤回它的半份版本。
+
+### D81 补记：独立安全评审之后（2026-12-02，决策人委托维护方决定；`kb5` 的第二轮，迁移 0022 未推送、原地修改）
+
+独立评审用探针量出、复现了三处必须修的缺陷和一批应修的缺陷；下面每一条都有先写、先看到失败的测试（`internal/kbzip/kbzip_test.go`、`internal/api/kb5_read_test.go`、`adapters/store/postgres/uri_vectors_test.go`、`tests/integration/kb5_review_test.go`），删除表续到 R509（每一行都在隔离的副本里跑过）。
+
+**必须修**：
+1. **经中央目录的内存耗尽**：`kbzip.Open` 在标准库解析目录之前自己读结束记录（以及 ZIP64 的定位记录与记录），**条目数 > 1000、目录大于 `MaxDirectoryBytes`＝1000×(46＋3×1024)＝3 166 000 字节（每条：固定 46 字节，名字、额外字段、注释各按 1024 字节算）、目录的偏移与大小落在文件之外**，都在分配任何东西之前拒收（测试量到拒收一个 6 万条的包分配不到 4 MiB）。压缩包读进**恰好大小**的缓冲（`S3.Get` 按 `Content-Length`，`readArchive` 按请求的长度；没有长度的请求体分段读再合成一个，按两倍预留），不再用会翻倍增长的 `io.ReadAll`。导入工作线程的内存有自己的**字节预算**（`ByteBudget`，缺省 512 MiB，`IDP_CMI_IMPORT_MEMORY_BYTES`）：包的大小加两份一个条目（2×50 MiB）；放不下就把任务放回队列、不花一次尝试。导入上传的预算也与原件的分开（`IDP_CMI_IMPORT_UPLOAD_BYTES`，缺省 512 MiB）。条目的原件用 `BytesBody` 直接存，不再多拷一份。**实测**（`TestMeasureImportPeakHeap`，`KB5_MEASURE=1`）：一个 250 MiB 的合法包（5 个 50 MiB 的 PDF），工作线程在包之外多占的堆峰值缺省 GOGC 下约 500 MiB，设了内存限额时约 400 MiB（测试里的对象存储把包的副本留在进程里，生产里没有这一份，已扣除）。**建议**：开了导入的进程 `GOMEMLIMIT` ＝ 服务自己的稳态堆 ＋ 640 MiB；在 1 GiB 的 pod 里设 `GOMEMLIMIT=900MiB`，并把 `IDP_CMI_IMPORT_UPLOAD_BYTES` 压到 268435456（一个包）。最坏情形（同时在收两个包、在做一个包、在收原件）是 512＋356＋256 MiB，所以 pod 的限额要在 1.5 GiB 以上，或者把这两个预算压低。
+2. **`duplicateOf` 泄露读不到的文档**：去重**只**对着调用者读得到（完整的成员可见性谓词：ACL、敏感级别上限、排除的来源、库的范围）**并且敏感级别与 ACL 与这次上传完全相同**的规范版本；否则这次上传是一个普通版本——既不泄露，也不把谁的内容藏到读者看不到的文档后面。同时：**已经生效的版本从不变成 `duplicate`**（不再碰 `in_force_since` 的历史）；Markdown 与文本的导入条目改为等原件的版本（`CreateMemberDocumentPendingText`：带着自己的文本，不被检索，存进与文本相同的原件时才生效，或作为别名结束）。**后果**：单个 Markdown 与文本文件（先写文本再存原件）不再去重，导入里的会。
+3. **别名列表泄露受限的名字**：`aliases` 只列读的人读得到的版本的名字（`bindView` 把读的人的主体、角色与上限放进事务的设置，`aliasesSQL` 用 `readerSees` 过滤；没有绑定的管理员语句看全部）。
+
+**应修**：总量绕过——读出的每一个字节都计数（失败的读也算：`ReadN`、`Emitted`）；条目的数据区**互相重叠或落到数据区之外**的包整个拒收（`checkSpans`，按本地头偏移加压缩大小排序）；一个任务至多跑 30 分钟（`MaxWall`，从第一次认领起），超时干净地失败。状态里的名字清理（控制、格式、双向字符换成 `\uFFFD`）并截到 1 KiB，条目分页（`?after=`、`limit`，缺省 100、至多 1000，游标字段 `next`），`counts` 是整个任务的。导入上传有自己的闸门、预算与 5 分钟的传输时限（`ImportTransferTimeout`）。每个发起人至多 3 个、每个租户至多 10 个等待中或运行中的导入、租户的暂存字节至多 1 GiB（`IMPORT_LIMIT`，429）；工作线程按"最久没被服务的租户先，再最老的任务"认领。导入向 PDP 询问（库的来源、请求的敏感级别与业务对象，`knowledge.write`），条目的元数据只来自请求。管理员读别的成员个人库的导入要点名并记 `knowledge.read_other`（`via: import`），别的租户的管理员 404。**孤儿压缩包**：先写任务行（状态 `uploading`），再写对象，再转 `queued`；先删对象、删成功才清 `zip_key`；清扫器（`SweepImports`，工作线程每 10 分钟跑一次）把停在 `uploading` 超过 1 小时的上传判为失败，补删已结束任务的压缩包，删没有任何行指着的对象；主体擦除把没有结束的任务也置失败并删它的压缩包。**租约**：每个条目的写入在同一条语句里核对租约（`lease_owner`、`state`），丢了租约的工作线程什么也不再写；失败时只撤回**这一次尝试自己建的**版本；有两个工作线程、租约过期的测试。**别名的下落**：规范文档不在了（被撤回、过期、被擦除、转换失败，或被内容不同的新版本取代；被内容相同的新版本取代不算）时，别名版本的显示状态变成 `orphaned`，`duplicateOf.reason` 说明原因（`withdrawn`、`expired`、`erased`、`failed`、`replaced`），成员列表可以按 `status=orphaned` 过滤。
+
+**小问题**：负责人（库的所有者）可以处理自己个人库上的报错；条目名拒绝 C1 控制字符、格式与双向字符、行与段分隔符、空段与 `.` 段，规范化为 NFC，同一个包里规范化后相同或只差大小写的名字后到的被拒（与 Workspace 的 `tests/vectors/kb-uri-vectors.json` 逐条对过：42 条里 41 条一致，**不同的一条是"反斜杠是字符"**：zip 里的反斜杠含义含糊，约定要求拒绝，CMI 仍然拒绝）；优雅停机把任务放回队列、不花一次尝试；**任务带着请求时的权限运行，这是接受的**（CMI 没有实时的角色可问），开始运行时再核对一次库的写权限；失败的条目保留它的 `documentId`，擦除覆盖它的路径；每个报错人每小时至多 20 个报错（`RATE_LIMITED`，429）；补了缺的测试（总量与撒谎的头、目录大小先于解析、去重与 ACL 和敏感级别、别的租户的管理员读导入是 404）。**没有单独一行的控制**：去重里"规范版本读得到"的谓词（ACL 与敏感级别都相同、又在同一个库里，读得到就几乎是推论，剩下的只有 PDP 排除来源的情形，要 PDP 的配置才造得出来，它是纵深防御，与"敏感级别与 ACL 相同"各自独立）、状态里把还没结束的上传置失败（主体擦除按擦除者的行删任务与对象，不看状态）、`pg_advisory_xact_lock` 对限额检查的串行（要并发的请求才造得出来）、撤回"只撤本次尝试建的版本"（要重启后接手一个失败的条目才造得出来）、条目分页 `limit` 的 1000 上限。
+
 
 评审之后（2026-11-26）：R226、R227 改成「生效起点」的规则（原来是 `pending` 状态的判断），原 R271（擦除换掉找的原话）与原 R272（擦除换掉读点名的章节）合并成 R271，改成按 `consulted` 换掉 `query`（原来按条目里有没有 `hits` 与 `query` 的写法猜），R272 改成没有条目的包也被改写；R275 起是评审后新增的控制。**第二轮（D77）**：删掉了三行不再存在的控制（触发器在 active 变 pending 时清 `in_force_since`、回填里「等文本时被撤回的是 `NULL`」的两条，D77 把它们改了），接缝的「空串与空格都试」换成「硬切才用空串」的两行，R275 之后的编号因此重排，新增 `cut_after`、`awaitsOriginal`、409、PDP 拒绝答 404、取块钉住修订号、标记重查、`consulted` 记点名的 id 等行，到 R318。**第三轮（D77 ⑧ 起）**：接缝的连接改成三值（`cut_after` 可为 `NULL`）后，「硬切」「接缝用一个空格」「硬切用空串」三行的写法改了，另加「切口前、后是空白不标」「不知道的接缝两种都试」「回填记 `NULL`」「转换提交时记原件摘要」「只从文本来自的原件再转换」「关掉转换时也拒绝另一份原件」「读正文之前先拒绝」「读的修订号冲突重试一次」几行，到 R327。**D78**：点名成员（R328 到 R330）与 `sources` 过滤（R331 到 R334）的七行；原来「写入服务与管理员可以按 id 点名成员的库」的两行（R235、R236）改成「要请求点名才行」。**D78 第二次补**：文档元数据与原件点名（R335 到 R341）、包的管理员读与核验记审计（R342 到 R344）、对别人个人库的读只在成功后审计一次（R345，R237 改成「按这个函数记」）。**D79**：投影事件的退役与两个循环（R346 到 R357）；**D80**：认领、租约、写入守卫与不跨事务嵌入（R358 到 R364）。「嵌入期间不持有事务」本身（`TestNoTransactionIsHeldWhileTheEmbedderWorks`，查 `pg_stat_activity`）没有单独一行：它是整个三步结构，没有一处可删。写入守卫里「文档未被擦除、仍 active」「记忆未被擦除、仍 active」也没有单独一行：擦除会同时把修订号、版本加一，修订号与版本的守卫已经拦住，把这两个条件删掉所有测试照过（试过），它们是对不加一的状态变化的第二道防线；块的回填写入没有读修订号，所以它的同类条件有行（R364）。迁移 0020 里「把已排队、对象早已擦除的事件退役」的回填没有单独一行（没有测试覆盖，只在空库上跑过迁移）。R346 到 R364 逐行跑过。
 

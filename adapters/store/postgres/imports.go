@@ -8,8 +8,11 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
@@ -77,9 +80,8 @@ func CleanImportPrefix(p string) (string, error) {
 // importBase finds the base an import goes into and the caller's right to write it, inside tx: "me" is the caller's own personal base
 // (created on first use, with the first user source of the tenant), any other name a registered base. An enterprise base is written by
 // an administrator only (the agreement of KB5; a manager who is not an administrator uploads file by file); a unit base by its managers;
-// another member's personal base is not found, for everyone. It returns the base's name and its source's.
-func (s *Store) importBase(ctx context.Context, tx pgx.Tx, tenant string, v Visibility, name string) (baseName, source string, err error) {
-	var b *baseRow
+// another member's personal base is not found, for everyone. It returns the base and its source's name.
+func (s *Store) importBase(ctx context.Context, tx pgx.Tx, tenant string, v Visibility, name string) (b *baseRow, source string, err error) {
 	if name == cmi.PersonalAlias {
 		b, err = loadPersonalBase(ctx, tx, v.Subject, false)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -87,51 +89,94 @@ func (s *Store) importBase(ctx context.Context, tx pgx.Tx, tenant string, v Visi
 			row := tx.QueryRow(ctx, `SELECT `+sourceCols+` FROM sources WHERE kind = 'user' ORDER BY name LIMIT 1`)
 			if src, err = scanSource(row); err != nil {
 				if errors.Is(err, pgx.ErrNoRows) {
-					return "", "", fail("INVALID", "no user source is registered: a personal knowledge base needs one")
+					return nil, "", fail("INVALID", "no user source is registered: a personal knowledge base needs one")
 				}
-				return "", "", err
+				return nil, "", err
 			}
 			b, err = ensurePersonalBase(ctx, tx, tenant, src, v.Subject)
 		}
 		if err != nil {
-			return "", "", err
+			return nil, "", err
 		}
 	} else {
 		if b, err = loadBase(ctx, tx, name, false); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
-				return "", "", fail("NOT_FOUND", "knowledge base %s is not registered", name)
+				return nil, "", fail("NOT_FOUND", "knowledge base %s is not registered", name)
 			}
-			return "", "", err
+			return nil, "", err
 		}
 		if b.ScopeKind == cmi.ScopeTenant && !isAdmin(v.Roles) {
 			// a base that every member of the tenant may read is not "not found" to them: they may not import into it
-			return "", "", fail("FORBIDDEN", "only an administrator imports an archive into an enterprise knowledge base")
+			return nil, "", fail("FORBIDDEN", "only an administrator imports an archive into an enterprise knowledge base")
 		}
 	}
 	if err := b.canWrite(ctx, tx, v, true); err != nil {
-		return "", "", err
+		return nil, "", err
 	}
 	if err := tx.QueryRow(ctx, `SELECT name FROM sources WHERE id = $1`, b.SourceID).Scan(&source); err != nil {
-		return "", "", err
+		return nil, "", err
 	}
-	return b.Name, source, nil
+	return b, source, nil
 }
 
-// CheckImport is the permission check of an import request, run before the body is read.
-func (s *Store) CheckImport(ctx context.Context, tenant string, v Visibility, base string) error {
+// CheckImport is the permission check of an import request, run before the body is read. It says which source the entries will have and
+// the sensitivity they get when the request names none: what the PDP is asked about.
+func (s *Store) CheckImport(ctx context.Context, tenant string, v Visibility, base string) (source, sensitivity string, err error) {
 	if s.Originals == nil {
-		return fail("NOT_CONFIGURED", "no original store is configured")
+		return "", "", fail("NOT_CONFIGURED", "no original store is configured")
 	}
-	return s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
+	err = s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
 		if err := bindView(ctx, tx, v); err != nil {
 			return err
 		}
-		_, _, err := s.importBase(ctx, tx, tenant, v, base)
-		return err
+		b, src, err := s.importBase(ctx, tx, tenant, v, base)
+		if err != nil {
+			return err
+		}
+		source, sensitivity = src, b.DefaultSensitivity
+		return nil
 	})
+	return source, sensitivity, err
 }
 
-// CreateImport keeps the archive in the object store and queues the job. The permission is decided again here, with the base found.
+// ImportLimits are the limits of imports in flight (zero values are the defaults).
+type ImportLimits struct {
+	PerRequester, PerTenant int
+	StagingBytes            int64
+}
+
+// DefaultImportLimits: at most this many imports queued or running for one requester, for one tenant, and this many bytes of archives
+// waiting for one tenant (the staging cap).
+const (
+	DefaultImportsPerRequester = 3
+	DefaultImportsPerTenant    = 10
+	DefaultImportStagingBytes  = 1 << 30
+)
+
+func (l ImportLimits) requester() int {
+	if l.PerRequester <= 0 {
+		return DefaultImportsPerRequester
+	}
+	return l.PerRequester
+}
+
+func (l ImportLimits) tenant() int {
+	if l.PerTenant <= 0 {
+		return DefaultImportsPerTenant
+	}
+	return l.PerTenant
+}
+
+func (l ImportLimits) staging() int64 {
+	if l.StagingBytes <= 0 {
+		return DefaultImportStagingBytes
+	}
+	return l.StagingBytes
+}
+
+// CreateImport queues the job. The row comes first, in the state uploading and under the limits (per requester, per tenant, the
+// staging cap), then the archive is put in the object store, then the job is queued: a crash in between leaves a row that the sweeper
+// ends and an object it deletes, never an object nobody knows of. The permission is decided again here, with the base found.
 func (s *Store) CreateImport(ctx context.Context, tenant string, v Visibility, base, prefix string, def ImportDefaults, archive []byte) (string, error) {
 	if s.Originals == nil {
 		return "", fail("NOT_CONFIGURED", "no original store is configured")
@@ -153,93 +198,169 @@ func (s *Store) CreateImport(ctx context.Context, tenant string, v Visibility, b
 		}
 	}
 	id := NewUUID()
-	var dbTenant, baseName string
-	if err := s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
-		if err := bindView(ctx, tx, v); err != nil {
-			return err
-		}
-		var err error
-		if baseName, _, err = s.importBase(ctx, tx, tenant, v, base); err != nil {
-			return err
-		}
-		return tx.QueryRow(ctx, `SELECT current_tenant()::text`).Scan(&dbTenant)
-	}); err != nil {
-		return "", err
-	}
-	key := importKeyPrefix + dbTenant + "/" + id
-	if err := s.Originals.Put(ctx, key, archive); err != nil {
-		return "", unavailable(err)
-	}
 	vis, _ := json.Marshal(importVisibility{Subject: v.Subject, Roles: rolesOrEmpty(v.Roles), Ceiling: v.Ceiling, ExcludeSources: v.ExcludeSources, Client: v.Client, Actor: v.Actor, MayNameMembers: v.MayNameMembers})
 	defs, _ := json.Marshal(def)
+	var key, baseName string
 	err = s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
-		// the base is looked at again under the same transaction as the row: it may have been archived since
 		if err := bindView(ctx, tx, v); err != nil {
 			return err
 		}
-		if _, _, err := s.importBase(ctx, tx, tenant, v, base); err != nil {
+		b, _, err := s.importBase(ctx, tx, tenant, v, base)
+		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO knowledge_imports (id, tenant_id, knowledge_base, path_prefix, defaults, visibility, requested_by, zip_key, zip_bytes)
-			VALUES ($1, current_tenant(), $2, $3, $4, $5, $6, $7, $8)`, id, baseName, prefix, defs, vis, v.Subject, key, len(archive)); err != nil {
+		baseName = b.Name
+		var dbTenant string
+		if err := tx.QueryRow(ctx, `SELECT current_tenant()::text`).Scan(&dbTenant); err != nil {
 			return err
+		}
+		// one request at a time per tenant decides the limits, so that a burst cannot pass them all
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, "kb-import/"+dbTenant); err != nil {
+			return err
+		}
+		var mine, all int
+		var staged int64
+		if err := tx.QueryRow(ctx, `SELECT count(*) FILTER (WHERE requested_by = $1), count(*), coalesce(sum(zip_bytes), 0) FROM knowledge_imports WHERE state IN ('uploading', 'queued', 'running')`, v.Subject).Scan(&mine, &all, &staged); err != nil {
+			return err
+		}
+		switch {
+		case mine >= s.ImportLimits.requester():
+			return fail("IMPORT_LIMIT", "at most %d imports of yours may be waiting or running; wait for one to finish", s.ImportLimits.requester())
+		case all >= s.ImportLimits.tenant():
+			return fail("IMPORT_LIMIT", "this tenant has %d imports waiting or running, the most it may have; try again later", s.ImportLimits.tenant())
+		case staged+int64(len(archive)) > s.ImportLimits.staging():
+			return fail("IMPORT_LIMIT", "the archives waiting for this tenant would hold more than %d bytes; try again later", s.ImportLimits.staging())
+		}
+		key = importKeyPrefix + dbTenant + "/" + id
+		_, err = tx.Exec(ctx, `INSERT INTO knowledge_imports (id, tenant_id, knowledge_base, path_prefix, defaults, visibility, requested_by, state, zip_key, zip_bytes)
+			VALUES ($1, current_tenant(), $2, $3, $4, $5, $6, 'uploading', $7, $8)`, id, baseName, prefix, defs, vis, v.Subject, key, len(archive))
+		return err
+	})
+	if err != nil {
+		return "", err
+	}
+	abandon := func() {
+		_ = s.InTenant(context.WithoutCancel(ctx), tenant, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `UPDATE knowledge_imports SET state = 'failed', error = 'the archive could not be stored', finished_at = now(), updated_at = now() WHERE id = $1 AND state = 'uploading'`, id)
+			return err
+		})
+		s.deleteArchiveOf(context.WithoutCancel(ctx), tenant, id, key)
+	}
+	if err := s.Originals.Put(ctx, key, archive); err != nil {
+		abandon()
+		return "", unavailable(err)
+	}
+	err = s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE knowledge_imports SET state = 'queued', updated_at = now() WHERE id = $1 AND state = 'uploading'`, id)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return fail("CONFLICT", "the import was ended before its archive was stored")
 		}
 		return Audit(ctx, tx, tenant, v.Subject, "knowledge.import.create", id, map[string]any{"base": baseName, "bytes": len(archive)})
 	})
 	if err != nil {
-		if derr := s.Originals.Delete(context.WithoutCancel(ctx), key); derr != nil && s.Log != nil {
-			s.Log.Error("the archive of an import that was not queued could not be deleted", "key", key, "error", derr)
-		}
+		abandon()
 		return "", err
 	}
 	return id, nil
 }
 
-// GetImport returns an import with the entries finished so far. Only the one who asked for it and an administrator see it; for anyone
-// else it is not there.
-func (s *Store) GetImport(ctx context.Context, tenant, id string, v Visibility) (*cmi.Import, error) {
+// deleteArchiveOf deletes an import's archive from the store and, only after that has worked, clears the key in the row: a delete that
+// fails leaves the key where the sweeper will find it.
+func (s *Store) deleteArchiveOf(ctx context.Context, tenant, id, key string) {
+	if key == "" || s.Originals == nil {
+		return
+	}
+	if err := s.Originals.Delete(ctx, key); err != nil {
+		if s.Log != nil {
+			s.Log.Error("the archive of an import could not be deleted; the sweeper will try again", "key", key, "error", err)
+		}
+		return
+	}
+	_ = s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE knowledge_imports SET zip_key = NULL WHERE id = $1`, id)
+		return err
+	})
+}
+
+// ImportPage says which part of an import to return and who asks for it: entries from the cursor (the place of the first one), at most Limit of them (default 100,
+// at most 1000), and the member whose import an administrator names (D53).
+type ImportPage struct {
+	After   int
+	Limit   int
+	Subject string
+}
+
+// MaxImportPage is the most entries a page of an import holds.
+const MaxImportPage = 1000
+
+// GetImport returns an import with the entries finished so far, a page of them. The one who asked for it sees it. An administrator sees
+// another's import into an enterprise or unit base, and another member's import into a personal base only when naming that member (and
+// may name members): that read is audited as knowledge.read_other (D53). For anyone else it is not there.
+func (s *Store) GetImport(ctx context.Context, tenant, id string, v Visibility, pg ImportPage) (*cmi.Import, error) {
 	if !IsUUID(id) {
 		return nil, fail("NOT_FOUND", "import not found")
 	}
+	if pg.Limit <= 0 {
+		pg.Limit = 100
+	}
+	pg.Limit = min(pg.Limit, MaxImportPage)
 	var out *cmi.Import
 	err := s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
-		var state, errText string
-		err := tx.QueryRow(ctx, `SELECT state, error FROM knowledge_imports WHERE id = $1 AND (requested_by = $2 OR $3)`, id, v.Subject, isAdmin(v.Roles)).Scan(&state, &errText)
+		var state, errText, by, kind, baseID string
+		err := tx.QueryRow(ctx, `SELECT j.state, j.error, j.requested_by, coalesce(kb.scope_kind, ''), coalesce(kb.id::text, '') FROM knowledge_imports j LEFT JOIN knowledge_bases kb ON kb.name = j.knowledge_base WHERE j.id = $1`, id).Scan(&state, &errText, &by, &kind, &baseID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return fail("NOT_FOUND", "import not found")
 		}
 		if err != nil {
 			return err
 		}
+		if by != v.Subject {
+			switch {
+			case !isAdmin(v.Roles):
+				return fail("NOT_FOUND", "import not found")
+			case kind == cmi.ScopeSubject:
+				if !v.MayNameMembers || pg.Subject != by {
+					return fail("NOT_FOUND", "import not found")
+				}
+				if err := Audit(ctx, tx, tenant, v.Subject, "knowledge.read_other", baseID, map[string]any{"via": "import", "subject": by, "import": id, "client": v.Client, "actor": v.Actor}); err != nil {
+					return err
+				}
+			}
+		}
 		out = &cmi.Import{ID: id, Status: cmi.ImportRunning, Entries: []cmi.ImportEntry{}, Error: errText}
 		if state == "done" || state == "failed" {
 			out.Status = state
 		}
-		rows, err := tx.Query(ctx, `SELECT path, uri, state, coalesce(document_id::text, ''), coalesce(duplicate_of_id::text, ''), duplicate_of_uri, error
-			FROM knowledge_import_entries WHERE import_id = $1 AND state <> 'running' ORDER BY seq`, id)
+		if err := tx.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE state = 'imported'), count(*) FILTER (WHERE state = 'duplicate'), count(*) FILTER (WHERE state = 'error')
+			FROM knowledge_import_entries WHERE import_id = $1 AND state <> 'running'`, id).Scan(&out.Counts.Total, &out.Counts.Imported, &out.Counts.Duplicates, &out.Counts.Errors); err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, `SELECT seq, path, uri, coalesce(document_id::text, ''), coalesce(duplicate_of_id::text, ''), duplicate_of_uri, error
+			FROM knowledge_import_entries WHERE import_id = $1 AND state <> 'running' AND seq >= $2 ORDER BY seq LIMIT $3`, id, pg.After, pg.Limit+1)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
+		last := 0
 		for rows.Next() {
 			var e cmi.ImportEntry
-			var st, docID, dupID, dupURI string
-			if err := rows.Scan(&e.Path, &e.URI, &st, &docID, &dupID, &dupURI, &e.Error); err != nil {
+			var seq int
+			var docID, dupID, dupURI string
+			if err := rows.Scan(&seq, &e.Path, &e.URI, &docID, &dupID, &dupURI, &e.Error); err != nil {
 				return err
 			}
+			if len(out.Entries) == pg.Limit { // one more than the page: there is a next page
+				out.Next = strconv.Itoa(last + 1) // the cursor is the place of the next entry
+				break
+			}
+			last = seq
 			e.DocumentID = docID
 			if dupID != "" {
 				e.DuplicateOf = &cmi.DuplicateOf{DocumentID: dupID, URI: dupURI}
 			}
-			switch st {
-			case "imported":
-				out.Counts.Imported++
-			case "duplicate":
-				out.Counts.Duplicates++
-			case "error":
-				out.Counts.Errors++
-			}
-			out.Counts.Total++
 			out.Entries = append(out.Entries, e)
 		}
 		return rows.Err()
@@ -262,15 +383,120 @@ type ImportWorker struct {
 	// AfterEntry, for tests, runs after an entry has been recorded with the number of entries finished; false stops the job as a crash
 	// would (the lease stays).
 	AfterEntry func(importID string, done int) bool
+	// BeforeEntry, for tests, runs before an entry is worked.
+	BeforeEntry func(importID string, seq int)
+	// MaxWall is the longest a job may run in all, from its first claim (default 30 minutes).
+	MaxWall time.Duration
+	// Budget holds the memory of the archive and the entries being worked (nil = not held).
+	Budget *ByteBudget
 }
 
-func (w *ImportWorker) lease() time.Duration {
-	if w.Lease <= 0 {
-		return 5 * time.Minute
+// ByteBudget is a byte semaphore: the memory the import worker holds for an archive and the entries it is working is taken from it
+// first and given back after, separate from the budget of the uploads of originals.
+type ByteBudget struct {
+	mu   sync.Mutex
+	left int64
+}
+
+// NewByteBudget makes a budget of n bytes.
+func NewByteBudget(n int64) *ByteBudget { return &ByteBudget{left: n} }
+
+// TryTake takes n bytes when there are that many.
+func (b *ByteBudget) TryTake(n int64) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if n > b.left {
+		return false
 	}
-	return w.Lease
+	b.left -= n
+	return true
 }
 
+// Give returns n bytes.
+func (b *ByteBudget) Give(n int64) {
+	b.mu.Lock()
+	b.left += n
+	b.mu.Unlock()
+}
+
+// DefaultImportMemory is the budget of a worker that is not given one: an archive of 256 MiB and the buffers of the entry being worked
+// (two copies of one entry of at most 50 MiB).
+const DefaultImportMemory = 512 << 20
+
+// entryHold is what the worker holds for the entry it works besides the archive: the bytes of the file and the copy the store makes of
+// them while it hashes and sends them.
+const entryHold = 2 * (50 << 20)
+
+// DefaultImportWall is the longest a job may run in all.
+const DefaultImportWall = 30 * time.Minute
+
+// SweepImports ends what an import left behind (D81): an upload that never ended (older than an hour) fails; an archive of a job that is
+// over, whose delete failed, is deleted and its key cleared; an object of the import prefix that no row names is deleted. It reports how
+// many things it ended or deleted. Rows come before objects (CreateImport), so an object without a row is always an orphan.
+func (s *Store) SweepImports(ctx context.Context) (int, error) {
+	if s.Originals == nil {
+		return 0, nil
+	}
+	n := 0
+	type item struct{ tenant, id, key string }
+	var stale []item
+	known := map[string]bool{}
+	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT set_config('app.role', 'importer', true)`); err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `UPDATE knowledge_imports SET state = 'failed', error = 'the upload of the archive never ended', finished_at = now(), updated_at = now()
+			WHERE state = 'uploading' AND created_at < now() - interval '1 hour'`)
+		if err != nil {
+			return err
+		}
+		n += int(tag.RowsAffected())
+		rows, err := tx.Query(ctx, `SELECT id::text, tenant_id::text, coalesce(zip_key, ''), state FROM knowledge_imports`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var it item
+			var state string
+			if err := rows.Scan(&it.id, &it.tenant, &it.key, &state); err != nil {
+				return err
+			}
+			known[it.id] = true
+			if it.key != "" && (state == "done" || state == "failed") {
+				stale = append(stale, it)
+			}
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return n, err
+	}
+	for _, it := range stale {
+		if err := s.Originals.Delete(ctx, it.key); err != nil {
+			continue
+		}
+		n++
+		_ = s.InTenant(ctx, it.tenant, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `UPDATE knowledge_imports SET zip_key = NULL WHERE id = $1`, it.id)
+			return err
+		})
+	}
+	keys, err := s.Originals.ListKeys(ctx, importKeyPrefix)
+	if err != nil {
+		return n, err
+	}
+	for _, k := range keys {
+		id := k[strings.LastIndexByte(k, '/')+1:]
+		if known[id] {
+			continue
+		}
+		if err := s.Originals.Delete(ctx, k); err == nil {
+			n++
+		}
+	}
+	return n, nil
+}
 func (w *ImportWorker) log() *slog.Logger {
 	if w.Log != nil {
 		return w.Log
@@ -284,7 +510,16 @@ func (w *ImportWorker) Run(ctx context.Context) {
 	if pause <= 0 {
 		pause = 2 * time.Second
 	}
+	var swept time.Time
 	for {
+		if time.Since(swept) > 10*time.Minute {
+			swept = time.Now()
+			if n, err := w.Store.SweepImports(ctx); err != nil && ctx.Err() == nil {
+				w.log().Error("the import sweeper failed", "error", err)
+			} else if n > 0 {
+				w.log().Info("import leftovers swept", "count", n)
+			}
+		}
 		n, err := w.Tick(ctx)
 		if err != nil && ctx.Err() == nil {
 			w.log().Error("the import worker failed", "error", err)
@@ -309,10 +544,12 @@ type importJob struct {
 	vis                                           importVisibility
 	attempts                                      int
 	createdAt                                     time.Time
+	startedAt                                     *time.Time
+	zipBytes                                      int64
 }
 
 // Tick works at most one job: it fails the jobs whose workers died on their last attempt, claims a queued job or one whose lease has
-// lapsed, and runs it. It reports how many jobs it ran.
+// lapsed - from the tenant that was served longest ago, then the oldest job - and runs it. It reports how many jobs it ran.
 func (w *ImportWorker) Tick(ctx context.Context) (int, error) {
 	s := w.Store
 	var job *importJob
@@ -321,10 +558,9 @@ func (w *ImportWorker) Tick(ctx context.Context) (int, error) {
 		if _, err := tx.Exec(ctx, `SELECT set_config('app.role', 'importer', true)`); err != nil {
 			return err
 		}
-		rows, err := tx.Query(ctx, `WITH old AS (SELECT id, coalesce(zip_key, '') AS zip_key FROM knowledge_imports WHERE state = 'running' AND lease_until < now() AND attempts >= $1 FOR UPDATE)
-			UPDATE knowledge_imports j SET state = 'failed', error = 'the job was tried ' || j.attempts || ' times and its worker stopped each time (attempts exhausted)',
-				zip_key = NULL, lease_owner = NULL, lease_until = NULL, finished_at = now(), updated_at = now()
-			FROM old WHERE j.id = old.id RETURNING j.id::text, j.tenant_id::text, old.zip_key, j.requested_by`, importMaxAttempts)
+		rows, err := tx.Query(ctx, `UPDATE knowledge_imports j SET state = 'failed', error = 'the job was tried ' || j.attempts || ' times and its worker stopped each time (attempts exhausted)',
+				lease_owner = NULL, lease_until = NULL, finished_at = now(), updated_at = now()
+			WHERE state = 'running' AND lease_until < now() AND attempts >= $1 RETURNING j.id::text, j.tenant_id::text, coalesce(j.zip_key, ''), j.requested_by`, importMaxAttempts)
 		if err != nil {
 			return err
 		}
@@ -342,11 +578,13 @@ func (w *ImportWorker) Tick(ctx context.Context) (int, error) {
 		}
 		var j importJob
 		var defs, vis []byte
-		err = tx.QueryRow(ctx, `WITH due AS (SELECT id FROM knowledge_imports WHERE state = 'queued' OR (state = 'running' AND lease_until < now()) ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED)
-			UPDATE knowledge_imports i SET state = 'running', lease_owner = $1, lease_until = now() + $2::interval, attempts = i.attempts + 1, updated_at = now()
+		err = tx.QueryRow(ctx, `WITH due AS (SELECT i.id FROM knowledge_imports i WHERE i.state = 'queued' OR (i.state = 'running' AND i.lease_until < now())
+				ORDER BY (SELECT coalesce(max(x.claimed_at), 'epoch'::timestamptz) FROM knowledge_imports x WHERE x.tenant_id = i.tenant_id), i.created_at LIMIT 1 FOR UPDATE OF i SKIP LOCKED)
+			UPDATE knowledge_imports i SET state = 'running', lease_owner = $1, lease_until = now() + $2::interval, attempts = i.attempts + 1, updated_at = now(),
+				claimed_at = now(), started_at = coalesce(i.started_at, now())
 			FROM due WHERE i.id = due.id
-			RETURNING i.id::text, i.tenant_id::text, i.knowledge_base, i.path_prefix, coalesce(i.zip_key, ''), i.requested_by, i.defaults, i.visibility, i.attempts, i.created_at`,
-			w.Owner, w.lease().String()).Scan(&j.id, &j.tenant, &j.base, &j.prefix, &j.zipKey, &j.requestedBy, &defs, &vis, &j.attempts, &j.createdAt)
+			RETURNING i.id::text, i.tenant_id::text, i.knowledge_base, i.path_prefix, coalesce(i.zip_key, ''), i.requested_by, i.defaults, i.visibility, i.attempts, i.created_at, i.started_at, i.zip_bytes`,
+			w.Owner, w.lease().String()).Scan(&j.id, &j.tenant, &j.base, &j.prefix, &j.zipKey, &j.requestedBy, &defs, &vis, &j.attempts, &j.createdAt, &j.startedAt, &j.zipBytes)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
@@ -366,7 +604,7 @@ func (w *ImportWorker) Tick(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	for _, d := range dead { // the archive of a job that is given up
-		s.deleteImportArchive(ctx, d.zipKey)
+		s.deleteArchiveOf(ctx, d.tenant, d.id, d.zipKey)
 		_ = s.InTenant(ctx, d.tenant, func(tx pgx.Tx) error {
 			return Audit(ctx, tx, d.tenant, d.requestedBy, "knowledge.import.failed", d.id, map[string]any{"error": "attempts exhausted"})
 		})
@@ -374,41 +612,62 @@ func (w *ImportWorker) Tick(ctx context.Context) (int, error) {
 	if job == nil {
 		return len(dead), nil
 	}
-	if err := w.run(ctx, job); err != nil && !errors.Is(err, errImportStopped) {
-		return 1, err
+	if w.Budget == nil {
+		w.Budget = NewByteBudget(DefaultImportMemory)
 	}
-	return 1, nil
+	hold := job.zipBytes + entryHold
+	if !w.Budget.TryTake(hold) { // no room for it now: the job goes back as it was, with no attempt spent
+		w.giveBack(ctx, job)
+		return 0, nil
+	}
+	defer w.Budget.Give(hold)
+	err = w.run(ctx, job)
+	switch {
+	case err == nil || errors.Is(err, errImportStopped):
+		return 1, nil
+	case ctx.Err() != nil: // a shutdown: the job is handed back at once, with no attempt spent, for whoever is next
+		w.giveBack(ctx, job)
+		return 1, nil
+	}
+	return 1, err
+}
+
+// giveBack puts a job this worker holds back in the queue, without spending the attempt it claimed it with.
+func (w *ImportWorker) giveBack(ctx context.Context, j *importJob) {
+	ctx = context.WithoutCancel(ctx)
+	_ = w.Store.InTenant(ctx, j.tenant, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE knowledge_imports SET state = 'queued', attempts = greatest(attempts - 1, 0), lease_owner = NULL, lease_until = NULL, updated_at = now()
+			WHERE id = $1 AND lease_owner = $2 AND state = 'running'`, j.id, w.Owner)
+		return err
+	})
 }
 
 var errImportStopped = errors.New("the import stopped; its lease is kept")
 
-func (s *Store) deleteImportArchive(ctx context.Context, key string) {
-	if key == "" || s.Originals == nil {
-		return
-	}
-	if err := s.Originals.Delete(context.WithoutCancel(ctx), key); err != nil && s.Log != nil {
-		s.Log.Error("the archive of an import could not be deleted", "key", key, "error", err)
-	}
+// archiveGone is deleteArchiveOf for a job in hand.
+func (s *Store) archiveGone(ctx context.Context, j *importJob) {
+	s.deleteArchiveOf(ctx, j.tenant, j.id, j.zipKey)
 }
 
-// fail ends the job as failed with the reason, deletes its archive and audits it.
+// fail ends the job as failed with the reason, audits it, and deletes its archive (the key is cleared once the object is gone).
 func (w *ImportWorker) fail(ctx context.Context, j *importJob, reason string) error {
 	s := w.Store
 	err := s.InTenant(ctx, j.tenant, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `UPDATE knowledge_imports SET state = 'failed', error = $2, zip_key = NULL, lease_owner = NULL, lease_until = NULL, finished_at = now(), updated_at = now()
-			WHERE id = $1 AND state = 'running'`, j.id, reason)
+		tag, err := tx.Exec(ctx, `UPDATE knowledge_imports SET state = 'failed', error = $2, lease_owner = NULL, lease_until = NULL, finished_at = now(), updated_at = now()
+			WHERE id = $1 AND state = 'running' AND lease_owner = $3`, j.id, reason, w.Owner)
 		if err != nil {
 			return err
 		}
 		if tag.RowsAffected() == 0 {
-			return nil
+			return errImportStopped
 		}
 		return Audit(ctx, tx, j.tenant, j.requestedBy, "knowledge.import.failed", j.id, map[string]any{"error": reason})
 	})
-	s.deleteImportArchive(ctx, j.zipKey)
+	if err == nil {
+		s.archiveGone(ctx, j)
+	}
 	return err
 }
-
 func importTypeLimit(media string) (int64, bool) { return OriginalLimit(media) }
 
 // run expands the archive. It returns errImportStopped when a hook stops it or the job is no longer this worker's.
@@ -425,15 +684,20 @@ func (w *ImportWorker) run(ctx context.Context, j *importJob) error {
 	if err != nil {
 		return w.fail(ctx, j, importRefusal(err, w.Limits))
 	}
+	// the rights of the request are the rights of the job (CMI has no live roles to ask), but the base is looked at again: it may have
+	// been archived, or the requester may have stopped managing it, since
 	v := j.vis.view()
 	var baseName, source string
 	if err := s.InTenant(ctx, j.tenant, func(tx pgx.Tx) error {
 		if err := bindView(ctx, tx, v); err != nil {
 			return err
 		}
-		var err error
-		baseName, source, err = s.importBase(ctx, tx, j.tenant, v, j.base)
-		return err
+		b, src, err := s.importBase(ctx, tx, j.tenant, v, j.base)
+		if err != nil {
+			return err
+		}
+		baseName, source = b.Name, src
+		return nil
 	}); err != nil {
 		var se *Error
 		if errors.As(err, &se) {
@@ -472,6 +736,14 @@ func (w *ImportWorker) run(ctx context.Context, j *importJob) error {
 	}); err != nil {
 		return err
 	}
+	wall := w.MaxWall
+	if wall <= 0 {
+		wall = DefaultImportWall
+	}
+	started := time.Now()
+	if j.startedAt != nil {
+		started = *j.startedAt
+	}
 	limit := w.Limits
 	for seq, e := range arc.Entries() {
 		if err := ctx.Err(); err != nil {
@@ -481,16 +753,22 @@ func (w *ImportWorker) run(ctx context.Context, j *importJob) error {
 		if prior.state != "" && prior.state != "running" {
 			continue
 		}
+		if w.BeforeEntry != nil {
+			w.BeforeEntry(j.id, seq)
+		}
+		if time.Since(started) > wall {
+			return w.fail(ctx, j, fmt.Sprintf("the job ran over its time limit of %s", wall))
+		}
 		if !w.holdsLease(ctx, j) {
 			return errImportStopped
 		}
-		// an entry that is refused is shown by the name the archive gave it (as far as the database can hold it) and has no uri
+		// an entry that is refused is shown by the name the archive gave it (cleaned, and cut short) and has no uri
 		shown, uri := displayName(e.Name), ""
 		res := entryResult{}
 		if e.Err != "" {
 			res.err = e.Err
 		} else {
-			shown, uri = e.Path, w.entryURI(baseName, j.prefix, e.Path)
+			shown, uri = displayName(e.Path), w.entryURI(baseName, j.prefix, e.Path)
 			if len(uri) > 2048 {
 				res.err = "the uri of the entry would be longer than 2048 characters"
 			} else if total >= effectiveTotal(limit) {
@@ -501,9 +779,13 @@ func (w *ImportWorker) run(ctx context.Context, j *importJob) error {
 			return err
 		}
 		if res.err == "" {
-			res = w.importEntry(ctx, j, seq, v, baseName, source, uri, arc, e, prior.doc, prior.state == "running", effectiveTotal(limit)-total)
-			total += res.bytes
+			var lost bool
+			res, lost = w.importEntry(ctx, j, seq, v, baseName, source, uri, arc, e, prior.doc, prior.state == "running", effectiveTotal(limit)-total)
+			if lost {
+				return errImportStopped
+			}
 		}
+		total += res.bytes
 		if err := w.record(ctx, j, seq, shown, uri, &res); err != nil {
 			return err
 		}
@@ -512,9 +794,9 @@ func (w *ImportWorker) run(ctx context.Context, j *importJob) error {
 			return errImportStopped
 		}
 	}
-	// the job is done: the archive goes, the outcome is audited
+	// the job is done: the outcome is audited, and the archive goes (its key is cleared once the object is gone)
 	err = s.InTenant(ctx, j.tenant, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `UPDATE knowledge_imports SET state = 'done', zip_key = NULL, lease_owner = NULL, lease_until = NULL, finished_at = now(), updated_at = now()
+		tag, err := tx.Exec(ctx, `UPDATE knowledge_imports SET state = 'done', lease_owner = NULL, lease_until = NULL, finished_at = now(), updated_at = now()
 			WHERE id = $1 AND state = 'running' AND lease_owner = $2`, j.id, w.Owner)
 		if err != nil {
 			return err
@@ -532,10 +814,9 @@ func (w *ImportWorker) run(ctx context.Context, j *importJob) error {
 	if err != nil {
 		return err
 	}
-	s.deleteImportArchive(ctx, j.zipKey)
+	s.archiveGone(ctx, j)
 	return nil
 }
-
 func effectiveTotal(l kbzip.Limits) int64 {
 	if l.MaxTotal > 0 {
 		return l.MaxTotal
@@ -555,6 +836,10 @@ func importRefusal(err error, l kbzip.Limits) string {
 		return fmt.Sprintf("the archive has more than %d entries", n)
 	case errors.Is(err, kbzip.ErrTooLarge):
 		return fmt.Sprintf("the archive expands to more than %d bytes in total", effectiveTotal(l))
+	case errors.Is(err, kbzip.ErrOverlap):
+		return "the entries of the archive overlap, or lie outside its data"
+	case errors.Is(err, kbzip.ErrDirectory):
+		return "the central directory of the archive is not acceptable"
 	}
 	return "the archive could not be read"
 }
@@ -590,24 +875,39 @@ type entryResult struct {
 	bytes                   int64
 }
 
-// record writes the entry: as running (res nil) before it is worked, and with its outcome after.
+// record writes the entry: as running (res nil) before it is worked, and with its outcome after. Both are written only while the job is
+// still this worker's - the lease is checked in the same statement - and a worker that lost it gets errImportStopped and writes nothing.
 func (w *ImportWorker) record(ctx context.Context, j *importJob, seq int, path, uri string, res *entryResult) error {
 	return w.Store.InTenant(ctx, j.tenant, func(tx pgx.Tx) error {
+		var n int64
 		if res == nil {
-			_, err := tx.Exec(ctx, `INSERT INTO knowledge_import_entries (import_id, tenant_id, seq, path, uri) SELECT $1, i.tenant_id, $2, $3, $4 FROM knowledge_imports i WHERE i.id = $1
-				ON CONFLICT (import_id, seq) DO UPDATE SET updated_at = now()`, j.id, seq, path, uri)
-			return err
+			tag, err := tx.Exec(ctx, `INSERT INTO knowledge_import_entries (import_id, tenant_id, seq, path, uri) SELECT i.id, i.tenant_id, $2, $3, $4 FROM knowledge_imports i
+				WHERE i.id = $1 AND i.state = 'running' AND i.lease_owner = $5
+				ON CONFLICT (import_id, seq) DO UPDATE SET updated_at = now()`, j.id, seq, path, uri, w.Owner)
+			if err != nil {
+				return err
+			}
+			n = tag.RowsAffected()
+		} else {
+			state := "imported"
+			switch {
+			case res.err != "":
+				state = "error"
+			case res.dupID != "":
+				state = "duplicate"
+			}
+			tag, err := tx.Exec(ctx, `UPDATE knowledge_import_entries e SET state = $3, document_id = coalesce(nullif($4, '')::uuid, e.document_id), duplicate_of_id = nullif($5, '')::uuid, duplicate_of_uri = $6, error = $7, bytes = $8, updated_at = now()
+				WHERE e.import_id = $1 AND e.seq = $2 AND EXISTS (SELECT 1 FROM knowledge_imports i WHERE i.id = $1 AND i.state = 'running' AND i.lease_owner = $9)`,
+				j.id, seq, state, res.doc, res.dupID, res.dupURI, res.err, res.bytes, w.Owner)
+			if err != nil {
+				return err
+			}
+			n = tag.RowsAffected()
 		}
-		state := "imported"
-		switch {
-		case res.err != "":
-			state = "error"
-		case res.dupID != "":
-			state = "duplicate"
+		if n == 0 {
+			return errImportStopped
 		}
-		_, err := tx.Exec(ctx, `UPDATE knowledge_import_entries SET state = $3, document_id = nullif($4, '')::uuid, duplicate_of_id = nullif($5, '')::uuid, duplicate_of_uri = $6, error = $7, bytes = $8, updated_at = now()
-			WHERE import_id = $1 AND seq = $2`, j.id, seq, state, res.doc, res.dupID, res.dupURI, res.err, res.bytes)
-		return err
+		return nil
 	})
 }
 
@@ -619,11 +919,13 @@ func (w *ImportWorker) setEntryDocument(ctx context.Context, j *importJob, seq i
 	})
 }
 
-// importEntry takes one file through the upload path. It never returns an error: what went wrong is the entry's error.
-func (w *ImportWorker) importEntry(ctx context.Context, j *importJob, seq int, v Visibility, baseName, source, uri string, arc *kbzip.Archive, e kbzip.Entry, priorDoc string, resumed bool, roomLeft int64) (res entryResult) {
+// importEntry takes one file through the upload path. It never returns an error: what went wrong is the entry's error. lost says the
+// job stopped being this worker's meanwhile: nothing more is done for it.
+func (w *ImportWorker) importEntry(ctx context.Context, j *importJob, seq int, v Visibility, baseName, source, uri string, arc *kbzip.Archive, e kbzip.Entry, priorDoc string, resumed bool, roomLeft int64) (res entryResult, lost bool) {
 	s := w.Store
 	limit, _ := OriginalLimit(e.Media)
-	data, err := arc.Read(e, min(limit, max(roomLeft, 0)+1))
+	data, emitted, err := arc.ReadN(e, min(limit, max(roomLeft, 0)+1))
+	res.bytes = emitted // every byte the reader produced counts against the total, a refused entry's too
 	if err != nil {
 		switch {
 		case errors.Is(err, kbzip.ErrRatio):
@@ -637,12 +939,11 @@ func (w *ImportWorker) importEntry(ctx context.Context, j *importJob, seq int, v
 		default:
 			res.err = "the entry is corrupt"
 		}
-		return res
+		return res, false
 	}
-	res.bytes = int64(len(data))
 	if len(data) == 0 {
 		res.err = "the file is empty"
-		return res
+		return res, false
 	}
 	title := strings.TrimSuffix(pathBase(e.Path), pathExt(e.Path))
 	if strings.TrimSpace(title) == "" {
@@ -651,17 +952,18 @@ func (w *ImportWorker) importEntry(ctx context.Context, j *importJob, seq int, v
 	if len(title) > 500 {
 		title = strings.ToValidUTF8(title[:500], "")
 	}
+	// the metadata is the request's, whatever the archive holds: the PDP decided on it (the review of KB5)
 	in := cmi.Document{Source: source, URI: uri, Title: title, KnowledgeBase: baseName, Sensitivity: j.defaults.Sensitivity, DocType: j.defaults.DocType,
 		ValidFrom: j.defaults.ValidFrom, ReviewDue: j.defaults.ReviewDue, Owner: j.defaults.Owner, Entities: j.defaults.Entities}
 	text := ""
 	if kbzip.IsText(e.Media) {
 		if !utf8.Valid(data) {
 			res.err = "the text file is not valid UTF-8"
-			return res
+			return res, false
 		}
 		if bytes.HasPrefix(data, []byte("PK\x03\x04")) {
 			res.err = "an archive inside the archive is not accepted"
-			return res
+			return res, false
 		}
 		text = string(data)
 	} else {
@@ -672,41 +974,61 @@ func (w *ImportWorker) importEntry(ctx context.Context, j *importJob, seq int, v
 	if docID == "" && resumed {
 		docID = w.findOrphan(ctx, j, uri)
 	}
+	created := false // this attempt made the version: only then is it this attempt's to withdraw
 	if docID != "" { // a restart: what the first attempt made is carried on, not made twice
 		if r, ok := w.outcomeOf(ctx, j, docID); ok {
 			r.bytes = res.bytes
-			return r
+			return r, false
 		}
 	} else {
-		doc, err := s.CreateMemberDocument(ctx, j.tenant, in, text, v)
+		var doc *cmi.Document
+		if kbzip.IsText(e.Media) { // a text file is its own text: the version waits, text and all, for its original
+			doc, err = s.CreateMemberDocumentPendingText(ctx, j.tenant, in, text, v)
+		} else {
+			doc, err = s.CreateMemberDocument(ctx, j.tenant, in, text, v)
+		}
 		if err != nil {
 			res.err = entryError(err)
-			return res
+			return res, false
 		}
-		docID = doc.ID
+		docID, created = doc.ID, true
 		w.setEntryDocument(ctx, j, seq, docID)
 	}
-	out, err := s.PutOriginalOrDuplicate(ctx, j.tenant, docID, v, e.Media, bytes.NewReader(data))
+	res.doc = docID // an entry that fails from here keeps its version's id: erasing the document covers its path
+	if !w.holdsLease(ctx, j) {
+		return res, true
+	}
+	out, err := s.PutOriginalOrDuplicate(ctx, j.tenant, docID, v, e.Media, &BytesBody{B: data})
 	if err != nil {
 		res.err = entryError(err)
-		// no half-made document is left behind: the version is withdrawn
-		if _, rerr := s.RevokeMemberDocument(context.WithoutCancel(ctx), j.tenant, docID, "import entry failed", v, 0); rerr != nil && s.Log != nil {
-			s.Log.Error("a version of a failed import entry could not be withdrawn", "document", docID, "error", rerr)
+		if created { // no half-made document is left behind: a version this attempt made is withdrawn; one it found is not its to withdraw
+			if _, rerr := s.RevokeMemberDocument(context.WithoutCancel(ctx), j.tenant, docID, "import entry failed", v, 0); rerr != nil && s.Log != nil {
+				s.Log.Error("a version of a failed import entry could not be withdrawn", "document", docID, "error", rerr)
+			}
 		}
-		return res
+		return res, false
 	}
-	res.doc = docID
 	if out.Duplicate != nil {
 		res.dupID, res.dupURI = out.Duplicate.DocumentID, out.Duplicate.URI
 	}
-	return res
+	return res, false
 }
 
-// displayName is a name the database can hold: invalid UTF-8 becomes one replacement character per run, and NUL goes.
+// displayName is a name the database can hold and a person can be shown: invalid UTF-8, control characters, format and bidi characters
+// become one replacement character each, and it is cut to 1 KiB.
 func displayName(name string) string {
-	return strings.ReplaceAll(strings.ToValidUTF8(name, "\uFFFD"), "\x00", "")
+	name = strings.ToValidUTF8(name, "\uFFFD")
+	name = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) {
+			return '\uFFFD'
+		}
+		return r
+	}, name)
+	if len(name) > 1024 {
+		name = strings.ToValidUTF8(name[:1024], "")
+	}
+	return name
 }
-
 func pathBase(p string) string {
 	if i := strings.LastIndexByte(p, '/'); i >= 0 {
 		return p[i+1:]
@@ -777,7 +1099,7 @@ func anonymizeImportsOf(ctx context.Context, tx pgx.Tx, subject string) (int, er
 		return 0, err
 	}
 	tag, err := tx.Exec(ctx, `UPDATE knowledge_imports SET requested_by = $2, visibility = '{}', defaults = '{}', path_prefix = '', knowledge_base = '', error = '',
-			state = CASE WHEN state IN ('queued', 'running') THEN 'failed' ELSE state END, lease_owner = NULL, lease_until = NULL, updated_at = now()
+			state = CASE WHEN state IN ('uploading', 'queued', 'running') THEN 'failed' ELSE state END, lease_owner = NULL, lease_until = NULL, updated_at = now()
 		WHERE requested_by = $1`, subject, Erased)
 	return int(tag.RowsAffected()), err
 }
@@ -818,4 +1140,11 @@ func (s *Store) deleteImportRecords(ctx context.Context, tenant string) (int, er
 		return err
 	})
 	return n, err
+}
+
+func (w *ImportWorker) lease() time.Duration {
+	if w.Lease <= 0 {
+		return 5 * time.Minute
+	}
+	return w.Lease
 }

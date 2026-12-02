@@ -1,0 +1,217 @@
+{
+ "description": "Shared vectors for the uri of a knowledge document made from a file's relative path (kb://me/<path>). Each segment is percent-encoded exactly as Go's url.PathEscape does (unreserved A-Za-z0-9 -_.~ and $&+=:@ stay, every other UTF-8 byte is %XX in upper case; space is %20, not +), after the path is normalized to NFC; nothing is trimmed or stripped. A path with a C0/C1 control character, a bidirectional or other format (Cf) character, an empty segment, '.' or '..', or a leading '/' is REFUSED (the same names idp-cmi refuses for a zip entry). `inputIsNotNFC` marks a path whose expected uri is that of its NFC form. Used by apps/web/test/knowledge.test.ts and internal/workspace/uri_vectors_test.go; idp-cmi can assert the same list.",
+ "vectors": [
+  {
+   "name": "a plain name",
+   "path": "a.pdf",
+   "uri": "kb://me/a.pdf"
+  },
+  {
+   "name": "a folder and a name",
+   "path": "dir/sub/a.pdf",
+   "uri": "kb://me/dir/sub/a.pdf"
+  },
+  {
+   "name": "ampersand, space and parentheses",
+   "path": "Q&A (v2).pdf",
+   "uri": "kb://me/Q&A%20%28v2%29.pdf"
+  },
+  {
+   "name": "spaces",
+   "path": "my file  name.pdf",
+   "uri": "kb://me/my%20file%20%20name.pdf"
+  },
+  {
+   "name": "Chinese",
+   "path": "\u8fd0\u4ef7/2026 \u62a5\u4ef7\u5355.pdf",
+   "uri": "kb://me/%E8%BF%90%E4%BB%B7/2026%20%E6%8A%A5%E4%BB%B7%E5%8D%95.pdf"
+  },
+  {
+   "name": "plus",
+   "path": "a+b.pdf",
+   "uri": "kb://me/a+b.pdf"
+  },
+  {
+   "name": "percent",
+   "path": "100%.pdf",
+   "uri": "kb://me/100%25.pdf"
+  },
+  {
+   "name": "percent that looks like an escape",
+   "path": "a%20b.pdf",
+   "uri": "kb://me/a%2520b.pdf"
+  },
+  {
+   "name": "hash",
+   "path": "a#b.pdf",
+   "uri": "kb://me/a%23b.pdf"
+  },
+  {
+   "name": "question mark",
+   "path": "a?b.pdf",
+   "uri": "kb://me/a%3Fb.pdf"
+  },
+  {
+   "name": "semicolon",
+   "path": "a;b.pdf",
+   "uri": "kb://me/a%3Bb.pdf"
+  },
+  {
+   "name": "equals",
+   "path": "a=b.pdf",
+   "uri": "kb://me/a=b.pdf"
+  },
+  {
+   "name": "at",
+   "path": "a@b.pdf",
+   "uri": "kb://me/a@b.pdf"
+  },
+  {
+   "name": "comma",
+   "path": "a,b.pdf",
+   "uri": "kb://me/a%2Cb.pdf"
+  },
+  {
+   "name": "colon and dollar",
+   "path": "a:b$c.pdf",
+   "uri": "kb://me/a:b$c.pdf"
+  },
+  {
+   "name": "brackets, quotes, bang, star",
+   "path": "[a]'b'!c*.pdf",
+   "uri": "kb://me/%5Ba%5D%27b%27%21c%2A.pdf"
+  },
+  {
+   "name": "tilde, dot, hyphen, underscore",
+   "path": "a~b.c-d_e.pdf",
+   "uri": "kb://me/a~b.c-d_e.pdf"
+  },
+  {
+   "name": "a backslash is a character, not a separator",
+   "path": "dir\\a.pdf",
+   "uri": "kb://me/dir%5Ca.pdf"
+  },
+  {
+   "name": "emoji",
+   "path": "\ud83d\ude00.pdf",
+   "uri": "kb://me/%F0%9F%98%80.pdf"
+  },
+  {
+   "name": "a name that is already NFC",
+   "path": "\u00e9.pdf",
+   "uri": "kb://me/%C3%A9.pdf"
+  },
+  {
+   "name": "an NFD name is normalized to NFC first",
+   "path": "e\u0301.pdf",
+   "uri": "kb://me/%C3%A9.pdf",
+   "inputIsNotNFC": true
+  },
+  {
+   "name": "a Hangul syllable in NFD",
+   "path": "\u1112\u1161\u11ab.pdf",
+   "uri": "kb://me/%ED%95%9C.pdf",
+   "inputIsNotNFC": true
+  },
+  {
+   "name": "a C0 control (bell)",
+   "path": "a\u0007b.pdf",
+   "refused": true
+  },
+  {
+   "name": "a newline",
+   "path": "a\nb.pdf",
+   "refused": true
+  },
+  {
+   "name": "a NUL",
+   "path": "a\u0000b.pdf",
+   "refused": true
+  },
+  {
+   "name": "a tab",
+   "path": "a\tb.pdf",
+   "refused": true
+  },
+  {
+   "name": "DEL",
+   "path": "a\u007fb.pdf",
+   "refused": true
+  },
+  {
+   "name": "a C1 control (NEL)",
+   "path": "a\u0085b.pdf",
+   "refused": true
+  },
+  {
+   "name": "a bidi override",
+   "path": "a\u202eb.pdf",
+   "refused": true
+  },
+  {
+   "name": "a bidi isolate",
+   "path": "a\u2066b.pdf",
+   "refused": true
+  },
+  {
+   "name": "a left-to-right mark",
+   "path": "a\u200eb.pdf",
+   "refused": true
+  },
+  {
+   "name": "a zero-width space (format)",
+   "path": "a\u200bb.pdf",
+   "refused": true
+  },
+  {
+   "name": "a byte order mark (format)",
+   "path": "\ufeffa.pdf",
+   "refused": true
+  },
+  {
+   "name": "a soft hyphen (format)",
+   "path": "a\u00adb.pdf",
+   "refused": true
+  },
+  {
+   "name": "a control in a folder name",
+   "path": "di\u0001r/a.pdf",
+   "refused": true
+  },
+  {
+   "name": "a dot-dot segment",
+   "path": "../a.pdf",
+   "refused": true
+  },
+  {
+   "name": "a dot-dot inside",
+   "path": "a/../b.pdf",
+   "refused": true
+  },
+  {
+   "name": "a dot segment",
+   "path": "a/./b.pdf",
+   "refused": true
+  },
+  {
+   "name": "an absolute path",
+   "path": "/a.pdf",
+   "refused": true
+  },
+  {
+   "name": "an empty segment",
+   "path": "a//b.pdf",
+   "refused": true
+  },
+  {
+   "name": "an empty path",
+   "path": "",
+   "refused": true
+  },
+  {
+   "name": "a trailing slash",
+   "path": "a/",
+   "refused": true
+  }
+ ]
+}

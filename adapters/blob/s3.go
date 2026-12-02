@@ -155,6 +155,19 @@ func (s *S3) Get(ctx context.Context, key string, max int64) ([]byte, error) {
 	default:
 		return nil, s.failure("get", resp)
 	}
+	if n := resp.ContentLength; n >= 0 { // the size is known: one buffer of exactly that size, not a buffer that grows by doubling
+		if n > max {
+			return nil, ErrTooLarge
+		}
+		data := make([]byte, n)
+		if _, err := io.ReadFull(resp.Body, data); err != nil {
+			return nil, err
+		}
+		if extra, _ := io.ReadFull(resp.Body, make([]byte, 1)); extra > 0 {
+			return nil, ErrTooLarge
+		}
+		return data, nil
+	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, max+1))
 	if err != nil {
 		return nil, err

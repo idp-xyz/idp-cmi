@@ -164,6 +164,23 @@ func (s *Store) CheckOriginalWrite(ctx context.Context, tenant, id string, v Vis
 	})
 }
 
+// BytesBody is a body that is bytes the caller holds already (the import worker's entry): PutOriginalOrDuplicate hashes and stores them
+// without making a second copy.
+type BytesBody struct{ B []byte }
+
+// Read makes it an io.Reader, for the callers that do not know better.
+func (b *BytesBody) Read(p []byte) (int, error) {
+	if len(b.B) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, b.B)
+	b.B = b.B[n:]
+	return n, nil
+}
+
+// isTextMedia says the media type is a text file whose bytes are its own text.
+func isTextMedia(media string) bool { return media == "text/markdown" || media == "text/plain" }
+
 // OriginalResult is what storing an original came to: the version with its original recorded, or - when another document of the
 // base already holds the same bytes (D81) - the document that holds them.
 type OriginalResult struct {
@@ -215,26 +232,36 @@ func (s *Store) PutOriginalOrDuplicate(ctx context.Context, tenant, id string, v
 		if _, convert := IngestExtension(media); convert && s.Conversion.Enabled && status != "pending" && !((status == "active" || status == "superseded") && source == "extracted") {
 			return checkSourceTextUnchanged(target.id, status, source, false)
 		}
-		if _, convert := IngestExtension(media); s.Conversion.Enabled && status == "pending" && !convert {
-			return fail("CONFLICT", "version %s is waiting for the text of its PDF or Office original; send a PDF, Word, PowerPoint or Excel file, or withdraw the version", target.id)
+		if _, convert := IngestExtension(media); status == "pending" && !convert && !isTextMedia(media) {
+			return fail("CONFLICT", "version %s is waiting for the text of its original; send that file, or withdraw the version", target.id)
 		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	h := sha256.New()
-	var buf bytes.Buffer
-	n, err := io.Copy(io.MultiWriter(&buf, h), io.LimitReader(body, typ.Max+1))
-	if err != nil {
-		return nil, fail("INVALID", "the body could not be read: %v", err)
+	var data []byte
+	var sum string
+	var n int64
+	if bb, ok := body.(*BytesBody); ok { // bytes the caller holds already: no second copy of up to 50 MiB
+		data, n = bb.B, int64(len(bb.B))
+		h := sha256.Sum256(data)
+		sum = "sha256:" + hex.EncodeToString(h[:])
+	} else {
+		h := sha256.New()
+		var buf bytes.Buffer
+		var err error
+		if n, err = io.Copy(io.MultiWriter(&buf, h), io.LimitReader(body, typ.Max+1)); err != nil {
+			return nil, fail("INVALID", "the body could not be read: %v", err)
+		}
+		data = buf.Bytes()
+		sum = "sha256:" + hex.EncodeToString(h.Sum(nil))
 	}
 	if n == 0 || n > typ.Max {
 		return nil, fail("INVALID", "original must be 1 byte to %d bytes", typ.Max)
 	}
-	sum := "sha256:" + hex.EncodeToString(h.Sum(nil))
 	key := originalObjectKey(target.tenant, target.id, target.version, NewUUID())
-	if err := s.Originals.Put(ctx, key, buf.Bytes()); err != nil {
+	if err := s.Originals.Put(ctx, key, data); err != nil {
 		return nil, unavailable(err)
 	}
 	var out *cmi.Document
@@ -266,8 +293,10 @@ func (s *Store) PutOriginalOrDuplicate(ctx context.Context, tenant, id string, v
 		}
 		// a version still waiting for its first text is not given an original that is not converted: nothing would ever
 		// replace the placeholder and the version would stay pending for ever (D64)
-		if _, convert := IngestExtension(media); s.Conversion.Enabled && status == "pending" && !convert && !erased {
-			return fail("CONFLICT", "version %s is waiting for the text of its PDF or Office original; send a PDF, Word, PowerPoint or Excel file, or withdraw the version", target.id)
+		// a text file is its own text: a version that waits with its text supplied (an import entry) takes exactly that file
+		ownText := status == "pending" && isTextMedia(media) && contentSum == sum
+		if _, convert := IngestExtension(media); status == "pending" && !convert && !ownText && !erased {
+			return fail("CONFLICT", "version %s is waiting for the text of its original; send that file, or withdraw the version", target.id)
 		}
 		if erased {
 			return fail("NOT_FOUND", "document not found")
@@ -298,7 +327,7 @@ func (s *Store) PutOriginalOrDuplicate(ctx context.Context, tenant, id string, v
 		// the same bytes as a document of this base already holds: kept once (D81). Decided here, under the lock of the base that
 		// serializes every upload into it, so that of two identical uploads at the same time one finds the other's committed original
 		// and ends as its alias; and before the quota, because a duplicate takes nothing
-		if dup, err = s.dedupeOriginal(ctx, tx, tenant, v.Subject, b, target.id, uri, status, source, contentSum, media, sum); err != nil {
+		if dup, err = s.dedupeOriginal(ctx, tx, tenant, v, b, target.id, uri, status, media, sum); err != nil {
 			return err
 		}
 		if dup != nil {
@@ -318,6 +347,17 @@ func (s *Store) PutOriginalOrDuplicate(ctx context.Context, tenant, id string, v
 		}
 		if err := Audit(ctx, tx, tenant, v.Subject, "knowledge.original", target.id, map[string]any{"bytes": n, "mediaType": media}); err != nil {
 			return err
+		}
+		if ownText { // the text of the version is this file: it is in force from now (the trigger stamps in_force_since)
+			var rev, chunks int
+			if err := tx.QueryRow(ctx, `UPDATE knowledge_documents SET status = 'active', revision = revision + 1 WHERE id = $1 RETURNING revision, chunk_count`, target.id).Scan(&rev, &chunks); err != nil {
+				return err
+			}
+			for i := 0; i < chunks; i++ { // the vectors follow through the projection, at the revision the version has now
+				if _, err := tx.Exec(ctx, `INSERT INTO projection_events (tenant_id, kind, object_id, seq, version, action) VALUES ($1, 'chunk', $2, $3, $4, 'upsert')`, tenant, target.id, i, rev); err != nil {
+					return err
+				}
+			}
 		}
 		if _, convert := IngestExtension(media); convert && s.Conversion.Enabled { // D63: a PDF or Office original is converted to text
 			if staged, err = enqueueConversion(ctx, tx, tenant, target.id, v.Subject, media, key, sum, n); err != nil {
@@ -353,27 +393,22 @@ func (s *Store) PutOriginalOrDuplicate(ctx context.Context, tenant, id string, v
 // dedupeOriginal ends the version as a duplicate when another document of the base already holds the original (D81), and says
 // which. The caller holds the lock of the base and of the version. The rule:
 //
-//   - the version is one that waits for its text (pending), or a text file whose text is its own bytes (a Markdown or plain text
-//     upload: its supplied text is exactly the original), and has no original yet;
+//   - the version waits for its original (pending), and has none yet; a version that is in force never becomes a duplicate;
 //   - its uri has no other version with content of its own: a uri that is a document is not turned into an alias, even by a new
 //     version (an alias is a name without content of its own);
 //   - some other uri of the base has a version that is current (active, superseded or pending, not erased, not withdrawn, and not
-//     replaced by a newer version that has started) whose original has the same SHA-256.
+//     replaced by a newer version that has started) whose original has the same SHA-256, **that the uploader can read** (the whole
+//     visibility predicate of the member routes: ACL, ceiling, excluded sources, the bases of the caller's scope) **and whose
+//     sensitivity and ACL are exactly those of this version**. Otherwise the upload is a version like any other: no answer may name
+//     a document the uploader cannot read, and nobody's content may be hidden behind a document their readers cannot see.
 //
 // The version then ends as 'duplicate': its chunks and queued projection events go, nothing is converted, it is not counted against
 // the quota, and its uri is registered as an alias of the document that holds the bytes. A later upload with different bytes to the
 // alias uri takes the alias away (PutOriginal) and is a document like any other.
-func (s *Store) dedupeOriginal(ctx context.Context, tx pgx.Tx, tenant, by string, b *baseRow, docID, uri, status, source, contentSum, media, sum string) (*cmi.DuplicateOf, error) {
+func (s *Store) dedupeOriginal(ctx context.Context, tx pgx.Tx, tenant string, v Visibility, b *baseRow, docID, uri, status, media, sum string) (*cmi.DuplicateOf, error) {
+	by := v.Subject
 	_, convertible := IngestExtension(media)
-	eligible := status == "pending" && convertible
-	if !eligible && status == "active" && source == "supplied" && (media == "text/markdown" || media == "text/plain") && contentSum == sum {
-		var held bool
-		if err := tx.QueryRow(ctx, `SELECT original_key IS NOT NULL FROM knowledge_documents WHERE id = $1`, docID).Scan(&held); err != nil {
-			return nil, err
-		}
-		eligible = !held
-	}
-	if !eligible {
+	if status != "pending" || !(convertible || isTextMedia(media)) {
 		return nil, nil
 	}
 	var own bool
@@ -382,9 +417,11 @@ func (s *Store) dedupeOriginal(ctx context.Context, tx pgx.Tx, tenant, by string
 		return nil, err
 	}
 	var canonID, canonURI string
-	err := tx.QueryRow(ctx, `SELECT d.id::text, d.uri FROM knowledge_documents d
-		WHERE d.knowledge_base_id = $1 AND d.original_sha256 = $2 AND d.uri <> $3 AND d.erasure_id IS NULL AND d.status IN ('active', 'superseded', 'pending')`+notReplacedSQL("d", "now()")+`
-		ORDER BY d.created_at, d.id LIMIT 1`, b.ID, sum, uri).Scan(&canonID, &canonURI)
+	err := tx.QueryRow(ctx, `SELECT d.id::text, d.uri FROM knowledge_documents d JOIN sources s ON s.id = d.source_id, LATERAL (SELECT d.status, d.valid_until, d.sensitivity, d.acl_subjects, d.acl_roles) x, knowledge_documents t
+		WHERE t.id = $5 AND d.knowledge_base_id = $6 AND d.original_sha256 = $7 AND d.uri <> $8 AND d.status IN ('active', 'superseded', 'pending')`+notReplacedSQL("d", "now()")+`
+		  AND d.sensitivity = t.sensitivity AND d.acl_subjects @> t.acl_subjects AND d.acl_subjects <@ t.acl_subjects AND d.acl_roles @> t.acl_roles AND d.acl_roles <@ t.acl_roles`+
+		memberDocSQL(v, true)+`
+		ORDER BY d.created_at, d.id LIMIT 1`, v.Subject, rolesOrEmpty(v.Roles), rank(v.Ceiling), excluded(v), docID, b.ID, sum, uri).Scan(&canonID, &canonURI)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}

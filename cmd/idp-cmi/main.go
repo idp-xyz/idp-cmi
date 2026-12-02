@@ -315,6 +315,13 @@ func serve(log *slog.Logger) error {
 	}
 	if store.Originals != nil { // the import of archives (D81): the archive waits in the object store, so there has to be one
 		iw := &postgres.ImportWorker{Store: store, Owner: instanceName(), Log: log}
+		if v := env("IDP_CMI_IMPORT_MEMORY_BYTES", ""); v != "" { // what the worker may hold for an archive and its entry (default 512 MiB)
+			n, err := strconv.ParseInt(v, 10, 64)
+			if err != nil || n < 1 {
+				return fmt.Errorf("IDP_CMI_IMPORT_MEMORY_BYTES: want a number of bytes")
+			}
+			iw.Budget = postgres.NewByteBudget(n)
+		}
 		go iw.Run(ctx)
 	}
 	var embedder embedding.Embedder
@@ -406,6 +413,13 @@ func serve(log *slog.Logger) error {
 			return fmt.Errorf("IDP_CMI_CONFIG: %w", err)
 		}
 		a.MaxUploadBytesInFlight = *k.MaxInFlightUploadBytes
+	}
+	if v := env("IDP_CMI_IMPORT_UPLOAD_BYTES", ""); v != "" { // the archives being received at once (D81), apart from the originals' budget
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n < 1 {
+			return fmt.Errorf("IDP_CMI_IMPORT_UPLOAD_BYTES: want a number of bytes")
+		}
+		a.MaxImportBytesInFlight = n
 	}
 	if k := cfg.Knowledge; k != nil && k.MaxConcurrentDownloads != nil {
 		a.MaxConcurrentDownloads = *k.MaxConcurrentDownloads

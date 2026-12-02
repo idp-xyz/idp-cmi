@@ -59,11 +59,13 @@ CREATE TABLE knowledge_imports (
   defaults       jsonb NOT NULL DEFAULT '{}',   -- docType, validFrom, owner, reviewDue, entities, sensitivity
   visibility     jsonb NOT NULL DEFAULT '{}',   -- who asked, with the rights the request was made with
   requested_by   text NOT NULL,
-  state          text NOT NULL DEFAULT 'queued' CHECK (state IN ('queued', 'running', 'done', 'failed')),
+  state          text NOT NULL DEFAULT 'uploading' CHECK (state IN ('uploading', 'queued', 'running', 'done', 'failed')),
   error          text NOT NULL DEFAULT '',
   zip_key        text,                          -- the archive in the object store, until the job ends
   zip_bytes      bigint NOT NULL,
   attempts       int NOT NULL DEFAULT 0,
+  started_at     timestamptz,                   -- the first claim: the wall time of the job counts from it
+  claimed_at     timestamptz,                   -- the latest claim: tenants are served in turn by it
   lease_owner    text,
   lease_until    timestamptz,
   created_at     timestamptz NOT NULL DEFAULT now(),

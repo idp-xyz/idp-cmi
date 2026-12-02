@@ -77,8 +77,11 @@ func TestImportExpandsAnArchiveThroughTheNormalUploadPath(t *testing.T) {
 	if st, _ := getImport(c.e, "carol", id); st != 404 {
 		t.Fatalf("carol %d", st)
 	}
-	if st, _ := getImport(c.e, "alice", id); st != 200 {
-		t.Fatalf("alice %d", st)
+	if st, _ := getImport(c.e, "alice", id); st != 404 {
+		t.Fatalf("an administrator reads another member's import only by naming the member (D53): %d", st)
+	}
+	if st, _ := c.e.call("GET", "/v1/knowledge/imports/"+id+"?subject=bob", "alice", nil); st != 200 {
+		t.Fatalf("naming the member: %d", st)
 	}
 	if st, _ := getImport(c.e, "bob", "00000000-0000-4000-8000-000000000000"); st != 404 {
 		t.Fatalf("unknown %d", st)
@@ -149,7 +152,7 @@ func TestImportRefusesWhatTheLimitsRefuse(t *testing.T) {
 		{name: "a symlink", member: zmember{name: "link.md", data: md("target.md"), mode: os.ModeSymlink | 0o777}, want: "link", path: "link.md"},
 		{name: "a device file", member: zmember{name: "dev.md", data: nil, mode: os.ModeDevice | 0o666}, want: "link", path: "dev.md"},
 		{name: "a name that is not UTF-8", member: zmember{name: "\xff\xfe.md", data: md("# x")}, want: "UTF-8", path: "\uFFFD.md"},
-		{name: "duplicate normalized paths", member: zmember{name: "d/x.md", data: md("# one")}, extra: []zmember{{name: "d//x.md", data: md("# two")}}, want: "duplicate", path: "d//x.md"},
+		{name: "duplicate normalized paths", member: zmember{name: "d/\u00e9.md", data: md("# one")}, extra: []zmember{{name: "d/e\u0301.md", data: md("# two")}}, want: "duplicate", path: "d/e\u0301.md"},
 		{name: "a type outside the list", member: zmember{name: "run.exe", data: []byte("MZ")}, want: "not accepted", path: "run.exe"},
 		{name: "html is not on the import list", member: zmember{name: "page.html", data: []byte("<b>x</b>")}, want: "not accepted", path: "page.html"},
 		{name: "a file above the limit of its type", member: zmember{name: "huge.txt", data: oversize}, want: "larger", path: "huge.txt"},
@@ -178,7 +181,7 @@ func TestImportRefusesWhatTheLimitsRefuse(t *testing.T) {
 		})
 	}
 	var n int
-	if err := ownerQuery(t, c.e.ownerURL, `SELECT count(*) FROM knowledge_documents WHERE title !~ '^good$' AND title !~ '^(x|one)$'`, &n); err != nil || n != 0 {
+	if err := ownerQuery(t, c.e.ownerURL, `SELECT count(*) FROM knowledge_documents WHERE title !~ '^good$' AND title !~ '^(x|one|é)$'`, &n); err != nil || n != 0 {
 		t.Fatalf("a refused entry leaves no document: %d %v", n, err)
 	}
 }

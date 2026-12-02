@@ -653,9 +653,10 @@
             "revoked",
             "expired",
             "pending",
-            "duplicate"
+            "duplicate",
+            "orphaned"
           ],
-          "description": "pending（1.6.0）：这一版的原件正在转成文本，尚未生效，不取代任何版本，也不被检索；文本提交时变为 active。ingest 说明进展。duplicate（1.8.0）：这一版的原件与同一知识库里另一份文档的相同，不存原件、不转换、不进索引、不计配额，它的 uri 登记为那份文档的别名；撤回它就是删除这个别名"
+          "description": "pending（1.6.0）：这一版的原件正在转成文本，尚未生效，不取代任何版本，也不被检索；文本提交时变为 active。ingest 说明进展。duplicate（1.8.0）：这一版的原件与同一知识库里另一份文档的相同，不存原件、不转换、不进索引、不计配额，它的 uri 登记为那份文档的别名；撤回它就是删除这个别名。orphaned（1.8.0）：duplicate 版本所对应的那份文档已经不在了（被撤回、过期、被擦除、转换失败，或被内容不同的新版本取代），原因在 duplicateOf.reason：请重新上传"
         },
         "validUntil": {
           "type": "string",
@@ -732,6 +733,16 @@
         "awaitsOriginal": {
           "type": "boolean",
           "description": "写入字段（1.7.0，D77）：这一版一开始就是 pending，等着随后存进来的 PDF 或 Office 原件转成的文本；文本提交的那一刻它才生效。已经生效的版本不会再换文本：给它存要转换的原件是 409，写一个新版本"
+        },
+        "duplicateOf": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "（1.8.0，D81）duplicate 或 orphaned 的版本所对应的文档：documentId 与 uri 只在读的人读得到那份文档时才有；reason 只在 status 为 orphaned 时有：withdrawn（被撤回）、expired、erased、failed（转换失败）、replaced（被内容不同的新版本取代）",
+          "properties": {
+            "documentId": {"type": "string", "minLength": 1},
+            "uri": {"type": "string", "minLength": 1, "maxLength": 2048},
+            "reason": {"enum": ["withdrawn", "expired", "erased", "failed", "replaced"]}
+          }
         },
         "aliases": {
           "type": "array",
@@ -1097,6 +1108,7 @@
             "errors": {"type": "integer", "minimum": 0}
           }
         },
+        "next": {"type": "string", "minLength": 1, "description": "下一页条目的游标（1.8.0 补充）：GET …/imports/{id}?after=<next>&limit=<n>，limit 缺省 100、至多 1000；没有 next 就是最后一页。counts 是整个任务的"},
         "error": {"type": "string", "minLength": 1, "description": "整包被拒（条目数、解压后总大小、不是 zip）或任务失败的原因；只在 status 为 failed 时出现"}
       }
     },

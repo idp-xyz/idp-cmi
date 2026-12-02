@@ -3,11 +3,14 @@ package kbzip
 import (
 	"archive/zip"
 	"bytes"
+	"compress/flate"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"math/rand"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -55,14 +58,14 @@ func open(t *testing.T, data []byte) *Archive {
 }
 
 func TestEntryNames(t *testing.T) {
-	good := map[string]string{"a.pdf": "a.pdf", "dir/sub/b.md": "dir/sub/b.md", "dir//c.txt": "dir/c.txt", "./d.txt": "d.txt", "Ünï/文档.pdf": "Ünï/文档.pdf"}
+	good := map[string]string{"a.pdf": "a.pdf", "dir/sub/b.md": "dir/sub/b.md", "Ünï/文档.pdf": "Ünï/文档.pdf"}
 	for in, want := range good {
 		got, err := CleanPath(in)
 		if err != nil || got != want {
 			t.Errorf("%q: %q %v, want %q", in, got, err, want)
 		}
 	}
-	for _, bad := range []string{"../x.pdf", "a/../../x.pdf", "a/../x.pdf", "/etc/passwd.txt", `a\b.pdf`, `..\x.pdf`, `C:/x.pdf`, "a/\x00.pdf", "", "/", "a/./", "x/\n.pdf", "\xff.pdf"} {
+	for _, bad := range []string{"../x.pdf", "a/../../x.pdf", "a/../x.pdf", "/etc/passwd.txt", `a\b.pdf`, `..\x.pdf`, `C:/x.pdf`, "a/\x00.pdf", "", "/", "a/./", "x/\n.pdf", "\xff.pdf", "dir//c.txt", "./d.txt", "a/./b.txt"} {
 		if got, err := CleanPath(bad); err == nil {
 			t.Errorf("%q accepted as %q", bad, got)
 		}
@@ -90,7 +93,7 @@ func TestEntriesAreClassified(t *testing.T) {
 	for _, e := range a.Entries() {
 		got[e.Index] = e.Err
 	}
-	wantErr := map[int]string{2: "..", 3: "absolute", 4: "backslash", 5: "archive", 6: "link", 7: "link", 8: "UTF-8", 10: "duplicate", 11: "not accepted"}
+	wantErr := map[int]string{2: "..", 3: "absolute", 4: "backslash", 5: "archive", 6: "link", 7: "link", 8: "UTF-8", 9: "empty", 11: "not accepted"}
 	for i := 0; i < 13; i++ {
 		if w, bad := wantErr[i]; bad {
 			if !strings.Contains(got[i], w) {
@@ -191,5 +194,207 @@ func TestReadChecksTheCRC(t *testing.T) {
 	a := open(t, data)
 	if _, err := a.Read(a.Entries()[0], 1<<20); err == nil {
 		t.Fatal("a corrupt entry was accepted")
+	}
+}
+
+// raw archives, for what the writer of the standard library will not make
+
+func le16(b []byte, v uint16) { binary.LittleEndian.PutUint16(b, v) }
+func le32(b []byte, v uint32) { binary.LittleEndian.PutUint32(b, v) }
+func le64(b []byte, v uint64) { binary.LittleEndian.PutUint64(b, v) }
+
+// cdRecord is a central directory record of a stored or deflated entry whose local header is at off.
+func cdRecord(name string, method uint16, crc uint32, comp, uncomp uint32, off uint32) []byte {
+	r := make([]byte, 46+len(name))
+	le32(r[0:], 0x02014b50)
+	le16(r[4:], 20)
+	le16(r[6:], 20)
+	le16(r[10:], method)
+	le32(r[16:], crc)
+	le32(r[20:], comp)
+	le32(r[24:], uncomp)
+	le16(r[28:], uint16(len(name)))
+	le32(r[42:], off)
+	copy(r[46:], name)
+	return r
+}
+
+func localHeader(name string, method uint16, crc uint32, comp, uncomp uint32) []byte {
+	r := make([]byte, 30+len(name))
+	le32(r[0:], 0x04034b50)
+	le16(r[4:], 20)
+	le16(r[8:], method)
+	le32(r[14:], crc)
+	le32(r[18:], comp)
+	le32(r[22:], uncomp)
+	le16(r[26:], uint16(len(name)))
+	copy(r[30:], name)
+	return r
+}
+
+func eocd(count int, cdSize, cdOff int, zip64 bool) []byte {
+	var b []byte
+	c16 := uint16(count)
+	if zip64 {
+		rec := make([]byte, 56)
+		le32(rec[0:], 0x06064b50)
+		le64(rec[4:], 44)
+		le16(rec[12:], 45)
+		le16(rec[14:], 45)
+		le64(rec[24:], uint64(count))
+		le64(rec[32:], uint64(count))
+		le64(rec[40:], uint64(cdSize))
+		le64(rec[48:], uint64(cdOff))
+		loc := make([]byte, 20)
+		le32(loc[0:], 0x07064b50)
+		le64(loc[8:], uint64(cdOff+cdSize))
+		le32(loc[16:], 1)
+		b = append(b, rec...)
+		b = append(b, loc...)
+		c16 = 0xffff
+	}
+	e := make([]byte, 22)
+	le32(e[0:], 0x06054b50)
+	le16(e[8:], c16)
+	le16(e[10:], c16)
+	if zip64 {
+		le32(e[12:], 0xffffffff)
+		le32(e[16:], 0xffffffff)
+	} else {
+		le32(e[12:], uint32(cdSize))
+		le32(e[16:], uint32(cdOff))
+	}
+	return append(b, e...)
+}
+
+// emptyRecords is the central directory of n empty records, after one local header.
+func emptyRecords(n int, zip64 bool) []byte {
+	out := localHeader("", 0, 0, 0, 0)
+	start := len(out)
+	cd := cdRecord("", 0, 0, 0, 0, 0)
+	for i := 0; i < n; i++ {
+		out = append(out, cd...)
+	}
+	return append(out, eocd(n, len(out)-start, start, zip64)...)
+}
+
+func allocated(f func()) uint64 {
+	var a, b runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&a)
+	f()
+	runtime.ReadMemStats(&b)
+	return b.TotalAlloc - a.TotalAlloc
+}
+
+// The central directory is looked at before the standard reader parses it: an archive of millions of empty records is refused on
+// its end record, not after the records are in memory.
+func TestTheDirectoryIsBoundedBeforeItIsParsed(t *testing.T) {
+	small := func(string) (int64, bool) { return 50 << 20, true }
+	for name, tc := range map[string]struct {
+		data []byte
+		want error
+	}{
+		"60000 records":                        {emptyRecords(60000, false), ErrTooManyEntries},
+		"zip64 with 5 million records":         {emptyRecords(5_000_000, true), ErrTooManyEntries},
+		"a directory that is too large":        {append(append(localHeader("", 0, 0, 0, 0), make([]byte, 40<<20)...), eocd(10, 40<<20, 30, false)...), ErrDirectory},
+		"a directory outside the file":         {append(localHeader("", 0, 0, 0, 0), eocd(10, 460, 1<<20, false)...), ErrDirectory},
+		"a directory that runs past the file":  {append(localHeader("", 0, 0, 0, 0), eocd(10, 1<<20, 30, false)...), ErrDirectory},
+		"zip64, a directory that is too large": {append(append(localHeader("", 0, 0, 0, 0), make([]byte, 40<<20)...), eocd(10, 40<<20, 30, true)...), ErrDirectory},
+		"no end record":                        {make([]byte, 5000), ErrNotZip},
+	} {
+		var err error
+		alloc := allocated(func() { _, err = Open(tc.data, Limits{}, small) })
+		if !errors.Is(err, tc.want) {
+			t.Errorf("%s: %v, want %v", name, err, tc.want)
+		}
+		if alloc > 4<<20 {
+			t.Errorf("%s: %d bytes allocated to refuse it", name, alloc>>10)
+		}
+	}
+	// the bound is stated: 1000 entries of at most 46 + 1024 + 1024 + 1024 bytes
+	if MaxDirectoryBytes != 1000*(46+3*1024) {
+		t.Errorf("the bound is %d", MaxDirectoryBytes)
+	}
+	// a legitimate archive still opens
+	if _, err := Open(build(t, member{name: "a.txt", data: []byte("x")}), Limits{}, small); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Entries whose data overlap are the way round the total: 200 records over one local header, stored or deflated.
+func TestOverlappingEntriesAreRefused(t *testing.T) {
+	small := func(string) (int64, bool) { return 50 << 20, true }
+	data := bytes.Repeat([]byte("0123456789"), 10000)
+	stored := localHeader("x", 0, crc32.ChecksumIEEE(data), uint32(len(data)), uint32(len(data)))
+	stored = append(stored, data...)
+	var fb bytes.Buffer
+	fw, _ := flate.NewWriter(&fb, flate.BestCompression)
+	zeros := make([]byte, 20<<20)
+	_, _ = fw.Write(zeros)
+	_ = fw.Close()
+	deflated := localHeader("x", 8, crc32.ChecksumIEEE(zeros), uint32(fb.Len()), uint32(len(zeros)))
+	deflated = append(deflated, fb.Bytes()...)
+	for name, tc := range map[string]struct {
+		local        []byte
+		method       uint16
+		crc          uint32
+		comp, uncomp uint32
+	}{
+		"stored":  {stored, 0, crc32.ChecksumIEEE(data), uint32(len(data)), uint32(len(data))},
+		"deflate": {deflated, 8, crc32.ChecksumIEEE(zeros), uint32(fb.Len()), uint32(len(zeros))},
+	} {
+		out := append([]byte(nil), tc.local...)
+		start := len(out)
+		for i := 0; i < 200; i++ {
+			out = append(out, cdRecord(fmt.Sprintf("f%d.txt", i), tc.method, tc.crc, tc.comp, tc.uncomp, 0)...)
+		}
+		out = append(out, eocd(200, len(out)-start, start, false)...)
+		if _, err := Open(out, Limits{}, small); !errors.Is(err, ErrOverlap) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// two entries that follow each other do not overlap
+	if _, err := Open(build(t, member{name: "a.txt", data: []byte("aaaa")}, member{name: "b.txt", data: []byte("bbbb")}), Limits{}, small); err != nil {
+		t.Fatal(err)
+	}
+	// an entry whose data run into the directory are outside the file's data
+	out := localHeader("x", 0, 0, 1000, 1000)
+	out = append(out, make([]byte, 10)...)
+	start := len(out)
+	out = append(out, cdRecord("x.txt", 0, 0, 1000, 1000, 0)...)
+	out = append(out, eocd(1, len(out)-start, start, false)...)
+	if _, err := Open(out, Limits{}, small); !errors.Is(err, ErrOverlap) {
+		t.Errorf("data beyond the file: %v", err)
+	}
+}
+
+// What a failed read yielded counts against the total as well.
+func TestEveryByteTheReaderEmitsIsCounted(t *testing.T) {
+	a := open(t, build(t, member{name: "bomb.txt", data: make([]byte, 8<<20), deflate: true}, member{name: "ok.txt", data: []byte("fine")}))
+	es := a.Entries()
+	_, emitted, err := a.ReadN(es[0], 50<<20)
+	if !errors.Is(err, ErrRatio) || emitted == 0 {
+		t.Fatalf("%d %v", emitted, err)
+	}
+	_, e2, err := a.ReadN(es[1], 50<<20)
+	if err != nil || e2 != 4 || a.Emitted() != emitted+4 {
+		t.Fatalf("%d %v total %d", e2, err, a.Emitted())
+	}
+}
+
+func TestStricterNames(t *testing.T) {
+	for _, bad := range []string{"a\u0085b.md", "a\u202eb.md", "a\u200db.md", "a\u2028b.md", "\ufeffa.md", "a\u00adb.md"} {
+		if got, err := CleanPath(bad); err == nil {
+			t.Errorf("%q accepted as %q", bad, got)
+		}
+	}
+	if got, err := CleanPath("é/café.md"); err != nil || got != "é/café.md" {
+		t.Errorf("a name is normalized to NFC: %q %v", got, err)
+	}
+	a := open(t, build(t, member{name: "é.md", data: []byte("1")}, member{name: "é.md", data: []byte("2")}, member{name: "Readme.md", data: []byte("3")}, member{name: "README.md", data: []byte("4")}))
+	es := a.Entries()
+	if es[0].Err != "" || !strings.Contains(es[1].Err, "duplicate") || es[2].Err != "" || !strings.Contains(es[3].Err, "duplicate") {
+		t.Errorf("normalization twins and case twins: %q %q %q %q", es[0].Err, es[1].Err, es[2].Err, es[3].Err)
 	}
 }

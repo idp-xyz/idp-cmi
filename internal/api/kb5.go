@@ -51,9 +51,9 @@ func memberDocFilter(r *http.Request) (postgres.DocFilter, error) {
 		return f, transport.Fail(http.StatusUnprocessableEntity, "INVALID", "knowledgeBase is me or the name of a knowledge base")
 	}
 	switch f.Status {
-	case "", cmi.StatusActive, cmi.StatusSuperseded, cmi.StatusRevoked, cmi.StatusExpired, cmi.DocumentPending, cmi.DocumentDuplicate:
+	case "", cmi.StatusActive, cmi.StatusSuperseded, cmi.StatusRevoked, cmi.StatusExpired, cmi.DocumentPending, cmi.DocumentDuplicate, "orphaned":
 	default:
-		return f, transport.Fail(http.StatusUnprocessableEntity, "INVALID", "status is active, superseded, revoked, expired, pending or duplicate")
+		return f, transport.Fail(http.StatusUnprocessableEntity, "INVALID", "status is active, superseded, revoked, expired, pending, duplicate or orphaned")
 	}
 	if f.DocType != "" && !cmi.ValidName(f.DocType) {
 		return f, transport.Fail(http.StatusUnprocessableEntity, "INVALID", "docType is a document type name")
@@ -95,23 +95,24 @@ func importDefaults(r *http.Request, form map[string]string) (postgres.ImportDef
 }
 
 // readArchive reads the zip of an import request: the body itself, or the part named file of a multipart body (the form fields that come
-// before it are the defaults). It reads at most the limit.
+// before it are the defaults). The buffer is made once, of the size the request announces (a body of unknown length is read in segments
+// and joined, which is why such a request reserves twice the room): it never grows by doubling, which would hold two or three copies of
+// an archive of 256 MiB at the peak. It reads at most the limit.
 func readArchive(r *http.Request) ([]byte, map[string]string, error) {
 	limit := int64(postgres.ImportZipLimit)
-	body := http.MaxBytesReader(nil, r.Body, limit+1)
+	body := http.MaxBytesReader(nil, r.Body, limit+1<<20)
 	form := map[string]string{}
 	mt, params, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	var src io.Reader = body
 	if mt == "multipart/form-data" {
 		mr := multipart.NewReader(body, params["boundary"])
-		found := false
-		for !found {
+		for {
 			part, err := mr.NextPart()
 			if err != nil {
 				return nil, nil, transport.Fail(http.StatusUnprocessableEntity, "INVALID", "the form has no file part")
 			}
 			if part.FormName() == "file" {
-				src, found = part, true
+				src = part
 				break
 			}
 			if _, ok := importFields[part.FormName()]; ok {
@@ -120,14 +121,64 @@ func readArchive(r *http.Request) ([]byte, map[string]string, error) {
 			}
 		}
 	}
-	data, err := io.ReadAll(io.LimitReader(src, limit+1))
+	data, err := readExact(src, r.ContentLength, limit)
 	if err != nil {
-		return nil, nil, transport.Fail(http.StatusBadRequest, "BAD_REQUEST", "body unreadable: "+err.Error())
-	}
-	if int64(len(data)) > limit {
-		return nil, nil, transport.Fail(http.StatusRequestEntityTooLarge, "TOO_LARGE", "the archive is larger than "+strconv.FormatInt(limit>>20, 10)+" MiB")
+		return nil, nil, err
 	}
 	return data, form, nil
+}
+
+// readExact reads r into one buffer. announced is the length the request said it has (-1 when it did not); a stream that holds more
+// than limit is refused.
+func readExact(r io.Reader, announced, limit int64) ([]byte, error) {
+	tooLarge := transport.Fail(http.StatusRequestEntityTooLarge, "TOO_LARGE", "the archive is larger than "+strconv.FormatInt(limit>>20, 10)+" MiB")
+	bad := func(err error) error {
+		return transport.Fail(http.StatusBadRequest, "BAD_REQUEST", "body unreadable: "+err.Error())
+	}
+	if announced >= 0 {
+		if announced > limit+1<<20 {
+			return nil, tooLarge
+		}
+		buf := make([]byte, 0, announced)
+		for int64(len(buf)) < announced {
+			n, err := r.Read(buf[len(buf):cap(buf)])
+			buf = buf[:len(buf)+n]
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return nil, bad(err)
+			}
+		}
+		if int64(len(buf)) > limit {
+			return nil, tooLarge
+		}
+		return buf, nil
+	}
+	var parts [][]byte
+	var total int64
+	for {
+		seg := make([]byte, 4<<20)
+		n, err := io.ReadFull(r, seg)
+		total += int64(n)
+		if total > limit {
+			return nil, tooLarge
+		}
+		if n > 0 {
+			parts = append(parts, seg[:n])
+		}
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
+			break
+		}
+		if err != nil {
+			return nil, bad(err)
+		}
+	}
+	buf := make([]byte, 0, total)
+	for _, p := range parts {
+		buf = append(buf, p...)
+	}
+	return buf, nil
 }
 
 func (a *API) kb5Routes(mux *http.ServeMux) {
@@ -230,7 +281,7 @@ func (a *API) kb5Routes(mux *http.ServeMux) {
 	}, admin, reader, writer))
 
 	// ---- the import of an archive ----
-	mux.Handle("POST /v1/knowledge/imports", a.transferDeadline(a.role(func(r *http.Request, p authorization.Principal) (int, any, error) {
+	mux.Handle("POST /v1/knowledge/imports", a.importDeadline(a.role(func(r *http.Request, p authorization.Principal) (int, any, error) {
 		base := r.URL.Query().Get("knowledgeBase")
 		if base == "" {
 			return 0, nil, transport.Fail(http.StatusUnprocessableEntity, "INVALID", "knowledgeBase is required: a knowledge base name, or me")
@@ -239,32 +290,34 @@ func (a *API) kb5Routes(mux *http.ServeMux) {
 		if err != nil {
 			return 0, nil, transport.Fail(http.StatusUnprocessableEntity, "INVALID", err.Error())
 		}
-		// order as for an original (D54): who the caller is and what the PDP says, the right to write the base, and only then the body
-		v, err := a.memberView(r, p, pdp.Resource{Kind: "knowledge"}, "knowledge.write")
+		// order as for an original (D54): who the caller is, the right to write the base, and only then the body
+		v, err := a.visibility(r.Context(), p)
 		if err != nil {
 			return 0, nil, err
 		}
-		if err := a.Store.CheckImport(r.Context(), p.Tenant, v, base); err != nil {
+		source, baseSensitivity, err := a.Store.CheckImport(r.Context(), p.Tenant, v, base)
+		if err != nil {
 			return 0, nil, err
 		}
-		release, ok := a.uploads.acquire(p.Tenant+"/"+p.Subject, MaxConcurrentUploads)
+		// an import has its own gate and its own budget: an archive being received never takes the room of an original
+		release, ok := a.importUploads.acquire(p.Tenant+"/"+p.Subject, 1)
 		if !ok {
-			pb := transport.Fail(http.StatusTooManyRequests, "RATE_LIMITED", "too many uploads are in progress for this caller; wait for one to finish")
+			pb := transport.Fail(http.StatusTooManyRequests, "RATE_LIMITED", "an archive of yours is being received; wait for it to finish")
 			pb.RetryAfter = 1
 			return 0, nil, pb
 		}
 		defer release()
-		maxBytes := a.MaxUploadBytesInFlight
+		maxBytes := a.MaxImportBytesInFlight
 		if maxBytes <= 0 {
-			maxBytes = DefaultUploadBytesInFlight
+			maxBytes = DefaultImportBytesInFlight
 		}
-		reserve := int64(postgres.ImportZipLimit)
-		if r.ContentLength > reserve {
+		reserve := 2 * int64(postgres.ImportZipLimit) // a body of unknown length is held in segments and joined
+		if r.ContentLength > int64(postgres.ImportZipLimit)+1<<20 {
 			return 0, nil, transport.Fail(http.StatusRequestEntityTooLarge, "TOO_LARGE", "the archive is larger than the limit")
 		} else if r.ContentLength >= 0 {
 			reserve = max(r.ContentLength, 1)
 		}
-		releaseBytes, ok := a.upBytes.acquire(min(reserve, maxBytes), maxBytes)
+		releaseBytes, ok := a.importBytes.acquire(reserve, maxBytes)
 		if !ok {
 			pb := transport.Fail(http.StatusTooManyRequests, "RATE_LIMITED", "too many archives are being received at once; try again in a moment")
 			pb.RetryAfter = 1
@@ -279,7 +332,17 @@ func (a *API) kb5Routes(mux *http.ServeMux) {
 		if err != nil {
 			return 0, nil, err
 		}
-		id, err := a.Store.CreateImport(r.Context(), p.Tenant, v, base, prefix, def, data)
+		// the PDP decides on what the entries will be - the source of the base, the sensitivity and the business objects of the
+		// request - exactly as for a normal create; the entries take these from the request only, so this decision covers them
+		sens := def.Sensitivity
+		if sens == "" {
+			sens = baseSensitivity
+		}
+		o, err := a.authorize(r, p, "knowledge.write", pdp.Resource{Kind: "knowledge", Source: source, Sensitivity: sens, Entities: def.Entities}, "")
+		if err != nil {
+			return 0, nil, err
+		}
+		id, err := a.Store.CreateImport(r.Context(), p.Tenant, narrow(v, o), base, prefix, def, data)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -290,7 +353,19 @@ func (a *API) kb5Routes(mux *http.ServeMux) {
 		if err != nil {
 			return 0, nil, err
 		}
-		out, err := a.Store.GetImport(r.Context(), p.Tenant, r.PathValue("id"), v)
+		q := r.URL.Query()
+		pg := postgres.ImportPage{Subject: q.Get("subject")}
+		if x := q.Get("after"); x != "" {
+			if pg.After, err = strconv.Atoi(x); err != nil || pg.After < 0 {
+				return 0, nil, transport.Fail(http.StatusUnprocessableEntity, "INVALID", "after is the cursor a page gave (next)")
+			}
+		}
+		if x := q.Get("limit"); x != "" {
+			if pg.Limit, err = strconv.Atoi(x); err != nil || pg.Limit < 0 {
+				return 0, nil, transport.Fail(http.StatusUnprocessableEntity, "INVALID", "limit is a number of entries")
+			}
+		}
+		out, err := a.Store.GetImport(r.Context(), p.Tenant, r.PathValue("id"), v, pg)
 		return 200, out, err
 	}, admin, reader, writer))
 }

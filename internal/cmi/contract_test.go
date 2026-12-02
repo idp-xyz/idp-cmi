@@ -168,7 +168,10 @@ func exampleDocuments() []cmi.Document {
 			Original: &cmi.Original{MediaType: "application/pdf", ByteSize: 48213, SHA256: cmi.ContentSHA256("the original file")}, Aliases: []string{"kb://handbook/old/pickup-copy.pdf"}},
 		{ID: "e1f0a9b8-0000-4000-8000-000000000083", Source: "handbook", URI: "kb://handbook/old/pickup-copy.pdf", Title: "pickup-copy", Version: 1, ContentSHA256: cmi.ContentSHA256("Waiting for the text of pickup-copy"),
 			ByteSize: 35, ChunkCount: 1, Status: cmi.DocumentDuplicate, Sensitivity: cmi.SensitivityInternal, ACL: cmi.ACL{Subjects: []string{}, Roles: []string{}},
-			Revision: 2, CreatedBy: "alice", CreatedAt: at.Add(-30 * time.Minute), KnowledgeBase: "handbook"},
+			Revision: 2, CreatedBy: "alice", CreatedAt: at.Add(-30 * time.Minute), KnowledgeBase: "handbook", DuplicateOf: &cmi.DuplicateOf{DocumentID: "5b6c7d8e-0000-4000-8000-000000000020", URI: "handbook://pickup"}},
+		{ID: "f2a1b0c9-0000-4000-8000-000000000093", Source: "handbook", URI: "kb://handbook/old/rates-copy.pdf", Title: "rates-copy", Version: 1, ContentSHA256: cmi.ContentSHA256("Waiting for the text of rates-copy"),
+			ByteSize: 34, ChunkCount: 1, Status: "orphaned", Sensitivity: cmi.SensitivityInternal, ACL: cmi.ACL{Subjects: []string{}, Roles: []string{}},
+			Revision: 2, CreatedBy: "alice", CreatedAt: at.Add(-20 * time.Minute), KnowledgeBase: "handbook", DuplicateOf: &cmi.DuplicateOf{DocumentID: "5b6c7d8e-0000-4000-8000-000000000021", URI: "kb://handbook/rates.xlsx", Reason: "withdrawn"}},
 		{ID: "c9d8e7f6-0000-4000-8000-000000000081", Source: "handbook", URI: "kb://handbook/rates.xlsx", Title: "Pickup rates", Version: 1, ContentSHA256: cmi.ContentSHA256("placeholder"),
 			ByteSize: 11, ChunkCount: 1, Status: cmi.DocumentPending, Sensitivity: cmi.SensitivityInternal, ACL: cmi.ACL{Subjects: []string{}, Roles: []string{}},
 			Revision: 2, CreatedBy: "alice", CreatedAt: at.Add(-time.Hour), KnowledgeBase: "handbook",
@@ -204,6 +207,7 @@ func exampleImports() []cmi.Import {
 					DuplicateOf: &cmi.DuplicateOf{DocumentID: "d0e9f8a7-0000-4000-8000-000000000082", URI: "kb://handbook/policies/notes.md"}},
 				{Path: "../outside.md", Error: "the path has a .. component"}}},
 		{ID: "c5d4e3f2-0000-4000-8000-000000000087", Status: cmi.ImportFailed, Entries: []cmi.ImportEntry{}, Error: "the archive has more than 1000 entries"},
+		{ID: "d6e5f4a3-0000-4000-8000-000000000094", Status: cmi.ImportRunning, Counts: cmi.ImportCounts{Total: 3, Imported: 3}, Next: "1", Entries: []cmi.ImportEntry{{Path: "a.md", URI: "kb://handbook/a.md", DocumentID: "d0e9f8a7-0000-4000-8000-000000000082"}}},
 	}
 }
 

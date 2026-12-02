@@ -45,11 +45,13 @@ func fail(code, format string, a ...any) error {
 
 // Store is the HOST database.
 type Store struct {
-	Pool      *pgxpool.Pool
-	Now       func() time.Time   // injectable clock (tests)
-	Embedder  embedding.Embedder // optional second retriever (D11); nil = lexical only
-	Log       *slog.Logger       // optional
-	Originals OriginalStore      // knowledge-document files; nil = originals are not accepted
+	// ImportLimits bound the imports in flight (D81).
+	ImportLimits ImportLimits
+	Pool         *pgxpool.Pool
+	Now          func() time.Time   // injectable clock (tests)
+	Embedder     embedding.Embedder // optional second retriever (D11); nil = lexical only
+	Log          *slog.Logger       // optional
+	Originals    OriginalStore      // knowledge-document files; nil = originals are not accepted
 	// TempDir is where a download is verified before it is sent (a writable directory when the root file system is read-only; "" = the OS temp directory).
 	TempDir string
 	// OnEmbedFailure, when set, is told of every embedding failure of a chunk: "permanent" (the text was refused), "transient" or "refused" (the endpoint answered 4xx that is not an input error: a credential or configuration problem).

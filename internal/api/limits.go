@@ -232,3 +232,10 @@ func (a *API) projection() (int, float64, error) {
 	defer cancel()
 	return a.Store.ProjectionTotals(ctx)
 }
+
+// DefaultImportBytesInFlight bounds the bytes of import archives being received at once (D81), separately from the originals'.
+const DefaultImportBytesInFlight = 512 << 20
+
+// DefaultImportTransferTimeout is how long one import upload may take: shorter than an original's, because an archive is held in memory
+// and a slow sender holds its share of the budget the whole time.
+const DefaultImportTransferTimeout = 5 * time.Minute

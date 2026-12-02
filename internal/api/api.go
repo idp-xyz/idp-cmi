@@ -82,11 +82,13 @@ type API struct {
 	// Limits bounds one writer's use of the store (zero values = unlimited).
 	Limits config.Limits
 
-	resolves *observability.CounterVec
-	writes   *observability.CounterVec
-	limiter  rateLimiter
-	uploads  uploadGate
-	upBytes  byteGate
+	resolves      *observability.CounterVec
+	writes        *observability.CounterVec
+	limiter       rateLimiter
+	uploads       uploadGate
+	upBytes       byteGate
+	importUploads uploadGate
+	importBytes   byteGate
 
 	// MaxConcurrentDownloads bounds the downloads of originals at once (0 = DefaultConcurrentDownloads).
 	MaxConcurrentDownloads int
@@ -99,6 +101,8 @@ type API struct {
 	TransferTimeout time.Duration
 
 	// MaxUploadBytesInFlight bounds the bytes of originals being received at once (0 = DefaultUploadBytesInFlight).
+	ImportTransferTimeout  time.Duration // how long an import upload may take (default DefaultImportTransferTimeout)
+	MaxImportBytesInFlight int64         // the budget of the archives being received (separate from the originals')
 	MaxUploadBytesInFlight int64
 }
 
@@ -272,7 +276,7 @@ func (a *API) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.As(err, &pb):
 	case errors.As(err, &se):
-		status := map[string]int{"NOT_FOUND": 404, "CONFLICT": 409, "FORBIDDEN": 403, "INVALID": 422, "GONE": 410, "APPROVAL_REQUIRED": 409, "QUOTA_EXCEEDED": 429, "NOT_CONFIGURED": 503}[se.Code]
+		status := map[string]int{"NOT_FOUND": 404, "CONFLICT": 409, "FORBIDDEN": 403, "INVALID": 422, "GONE": 410, "APPROVAL_REQUIRED": 409, "QUOTA_EXCEEDED": 429, "RATE_LIMITED": 429, "IMPORT_LIMIT": 429, "NOT_CONFIGURED": 503}[se.Code]
 		if status == 0 {
 			status = 500
 		}
@@ -345,6 +349,20 @@ func (a *API) visibility(ctx context.Context, p authorization.Principal) (postgr
 	}
 	return postgres.Visibility{Subject: p.Subject, Roles: p.Roles, Ceiling: ceiling, Client: p.Client, Actor: p.Actor,
 		MayNameMembers: p.Has(authorization.RoleAdmin) || p.Has(authorization.RoleWriter)}, nil
+}
+
+// importDeadline is transferDeadline with the shorter deadline of an import upload.
+func (a *API) importDeadline(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		d := a.ImportTransferTimeout
+		if d <= 0 {
+			d = DefaultImportTransferTimeout
+		}
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(time.Now().Add(d))
+		_ = rc.SetWriteDeadline(time.Now().Add(d))
+		next.ServeHTTP(w, r)
+	})
 }
 
 // transferDeadline gives the routes that move an original their own deadline (TransferTimeout), in place of the server's
