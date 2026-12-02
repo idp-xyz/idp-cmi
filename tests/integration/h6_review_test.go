@@ -22,6 +22,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"idp-cmi/adapters/blob"
+	"idp-cmi/adapters/identity"
 	"idp-cmi/adapters/store/postgres"
 	"idp-cmi/internal/pdp"
 )
@@ -334,6 +335,11 @@ func TestH6MigrationScrubsAndBackfillsLegacyErasures(t *testing.T) {
 			id, tenant, fmt.Sprintf(`{"subject": %q, "reason": "left Acme"}`, subject), status, at)
 		return id
 	}
+	gaveUp := legacy("old-sub-3", "failed", "2026-10-01T10:00:00Z")
+	exec(`UPDATE erasures SET attempts = 5 WHERE id = $1`, gaveUp)
+	retrying := legacy("old-sub-4", "failed", "2026-10-02T10:00:00Z")
+	exec(`UPDATE erasures SET attempts = 2 WHERE id = $1`, retrying)
+	exec(`INSERT INTO audit_events (tenant_id, subject, action, resource_id, detail) VALUES ($1, 'alice', 'pdp.deny', NULL, '{"action": "erasure.request", "purpose": "the member Old Name left", "reason": ""}')`, tenant)
 	pending := legacy("old-sub-1", "pending", "2026-11-01T10:00:00Z")
 	dupe := legacy("old-sub-1", "pending", "2026-11-02T10:00:00Z")
 	verified := legacy("old-sub-2", "verified", "2026-11-03T10:00:00Z")
@@ -363,6 +369,22 @@ func TestH6MigrationScrubsAndBackfillsLegacyErasures(t *testing.T) {
 	}
 	if h := hm(verified); h == nil || *h != postgres.SubjectHMAC(key, "old-sub-2") {
 		t.Fatalf("the verified erasure has no (or a wrong) HMAC: %v", h)
+	}
+	// a legacy erasure that failed for good keeps no subject in the clear and has its HMAC (a later takeover finds its targets); one that
+	// may still be retried keeps it, the purge needs it
+	var plainGaveUp, plainRetrying *string
+	if err := conn.QueryRow(ctx, `SELECT (SELECT subject_plain FROM erasures WHERE id = $1), (SELECT subject_plain FROM erasures WHERE id = $2)`, gaveUp, retrying).Scan(&plainGaveUp, &plainRetrying); err != nil {
+		t.Fatal(err)
+	}
+	if plainGaveUp != nil || plainRetrying == nil || *plainRetrying != "old-sub-4" {
+		t.Fatalf("subject_plain of a failed erasure: gave up %v, retrying %v", plainGaveUp, plainRetrying)
+	}
+	if h := hm(gaveUp); h == nil || *h != postgres.SubjectHMAC(key, "old-sub-3") {
+		t.Fatalf("the erasure that gave up has no HMAC: %v", h)
+	}
+	var denyLeft int
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE action = 'pdp.deny' AND detail::text LIKE '%Old Name%'`).Scan(&denyLeft); err != nil || denyLeft != 0 {
+		t.Fatalf("%d pdp.deny rows keep an erasure reason: %v", denyLeft, err)
 	}
 	var rows, auditLeft int
 	if err := conn.QueryRow(ctx, `SELECT count(*) FROM erasures WHERE row_to_json(erasures)::text LIKE '%Acme%' OR (status = 'verified' AND row_to_json(erasures)::text LIKE '%old-sub-2%')`).Scan(&rows); err != nil || rows != 0 {
@@ -474,4 +496,83 @@ func TestH6ARedactedPackageIsNoLongerTiedToTheMember(t *testing.T) {
 	if err := conn.QueryRow(context.Background(), `SELECT requested_by FROM context_packages WHERE id = $1`, id1).Scan(&by); err != nil || !markers[by] {
 		t.Fatalf("a repeat changed the marker: %s %v", by, err)
 	}
+}
+
+// Erasing an eraser keeps the four-eyes record of the erasures they handled: who asked and who approved is the processing record. Only
+// the rows that are the subject's own deletes (they asked and approved) lose their name.
+func TestH6ErasingAnEraserKeepsTheFourEyesRecordsOfOthers(t *testing.T) {
+	e := h6Env(t)
+	handled := e.purged(map[string]any{"ref": "order:none", "reason": "an erasure eli asked and eva approved"})
+	if handled["requestedBy"] != "eli" || handled["approvedBy"] != "eva" {
+		t.Fatalf("setup: %v", handled)
+	}
+	// eli is erased as a subject, asked by eva and approved by evo
+	er := e.must(201, "POST", "/api/v1/erasures", "eva", map[string]any{"subject": "eli", "reason": "eli left"}, "Idempotency-Key", key())
+	e.must(200, "POST", "/api/v1/erasures/"+er["erasureId"].(string)+"/approve", "evo", nil)
+	if _, err := e.store.Purge(context.Background(), e.tenantA, 5); err != nil {
+		t.Fatal(err)
+	}
+	var by, appr string
+	if err := e.ownerConn().QueryRow(context.Background(), `SELECT requested_by, approved_by FROM erasures WHERE id = $1`, handled["erasureId"]).Scan(&by, &appr); err != nil {
+		t.Fatal(err)
+	}
+	if by != "eli" || appr != "eva" {
+		t.Fatalf("the four-eyes record of an erasure handled by others was changed: %s %s", by, appr)
+	}
+}
+
+func TestH6TheSubjectCannotApproveTheirOwnErasure(t *testing.T) {
+	e := h6Env(t)
+	er := e.must(201, "POST", "/api/v1/erasures", "eva", map[string]any{"subject": "eli", "reason": "eli left"}, "Idempotency-Key", key())
+	e.must(409, "POST", "/api/v1/erasures/"+er["erasureId"].(string)+"/approve", "eli", nil)
+	var status string
+	if err := e.ownerConn().QueryRow(context.Background(), `SELECT status FROM erasures WHERE id = $1`, er["erasureId"]).Scan(&status); err != nil || status != "awaiting_approval" {
+		t.Fatalf("%s %v", status, err)
+	}
+	e.must(200, "POST", "/api/v1/erasures/"+er["erasureId"].(string)+"/approve", "evo", nil)
+}
+
+// HOST names the owner of the deleted thread: a package the member asked for and a package HOST asked for with the member's scope are both
+// tied to no one afterwards; the response says which tenant answered.
+func TestH6HostRedactionWithASubjectUntiesBothKindsOfPackageAndEchoesTheTenant(t *testing.T) {
+	e := h6Env(t)
+	e.must(201, "POST", "/v1/memory/records", "bob", memory("orders", "order:1", "subject", "carol", "Carol collects parcels at the harbour depot.", "internal", e.now))
+	asMember := e.must(200, "POST", "/v1/context/resolve", "carol", map[string]any{"query": "harbour depot parcels", "purpose": "p"})
+	asHost := e.must(200, "POST", "/v1/context/resolve", "hostsvc", map[string]any{"query": "harbour depot parcels", "purpose": "p", "scope": map[string]any{"kind": "subject", "id": "carol"}})
+	st, out := hostRedact(e, "hostsvc", map[string]any{"subject": "carol", "packageIds": []string{asMember["packageId"].(string), asHost["packageId"].(string)}, "runRefs": []string{}})
+	if st != 200 || out["tenant"] != e.tenantA {
+		t.Fatalf("%d %v", st, out)
+	}
+	conn := e.ownerConn()
+	for name, p := range map[string]map[string]any{"member-requested": asMember, "host-requested": asHost} {
+		var by, doc string
+		if err := conn.QueryRow(context.Background(), `SELECT requested_by, document FROM context_packages WHERE id = $1`, p["packageId"]).Scan(&by, &doc); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(by, "deleted-") || strings.Contains(doc, "carol") || strings.Contains(doc, "hostsvc") {
+			t.Fatalf("%s: requested_by %q, document %s", name, by, doc)
+		}
+	}
+	// another member's package that HOST was asked to redact keeps its requester: only the subject's and HOST's own are tied to the marker
+	other := e.must(200, "POST", "/v1/context/resolve", "dan", map[string]any{"query": "parcels", "purpose": "p"})
+	if st, out := hostRedact(e, "hostsvc", map[string]any{"subject": "carol", "packageIds": []string{other["packageId"].(string)}, "runRefs": []string{}}); st != 200 || resultOf(t, out, "packages", "id", other["packageId"].(string))["status"] != "redacted" {
+		t.Fatalf("%d %v", st, out)
+	}
+	var by string
+	if err := conn.QueryRow(context.Background(), `SELECT requested_by FROM context_packages WHERE id = $1`, other["packageId"]).Scan(&by); err != nil || by != "dan" {
+		t.Fatalf("%s %v", by, err)
+	}
+	// the tenant is the token's
+	e.tokens["hostsvcB"], _ = identityToken(e, "hostsvc", e.tenantB, "cmi-host", "cmi-writer")
+	if st, out := hostRedact(e, "hostsvcB", map[string]any{"packageIds": []string{}, "runRefs": []string{"run:1"}}); st != 200 || out["tenant"] != e.tenantB {
+		t.Fatalf("%d %v", st, out)
+	}
+	// a subject must be a string of reasonable size
+	if st, _ := hostRedact(e, "hostsvc", map[string]any{"subject": strings.Repeat("x", 600), "packageIds": []string{}, "runRefs": []string{"run:1"}}); st != 422 {
+		t.Fatalf("%d", st)
+	}
+}
+
+func identityToken(e *env, name, tenant string, roles ...string) (string, error) {
+	return identity.DevToken([]byte(devSecret), profile, name, tenant, roles, time.Hour)
 }

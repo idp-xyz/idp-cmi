@@ -158,6 +158,7 @@ func newEnvOn(t *testing.T, ownerURL, serviceURL string) *env {
 		// and HOST's own service identity
 		"eli":     {tenantA, []string{authorization.RoleEraser}},
 		"eva":     {tenantA, []string{authorization.RoleEraser}},
+		"evo":     {tenantA, []string{authorization.RoleEraser}},
 		"fay":     {tenantB, []string{authorization.RoleEraser}},
 		"hostsvc": {tenantA, []string{authorization.RoleReader, authorization.RoleWriter, authorization.RoleHost}},
 	} {

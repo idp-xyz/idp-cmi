@@ -55,15 +55,23 @@ UPDATE erasures e SET subject_hmac = pg_temp.hmac_hex(k.key, 'subject', e.select
     WHERE selector ? 'subject' AND status <> 'failed' ORDER BY tenant_id, selector ->> 'subject', created_at DESC) latest
   WHERE k.tenant_id = e.tenant_id AND latest.id = e.id;
 
+-- one that failed for good (the attempts are used up: the worker no longer retries it) is given its HMAC as well, whatever else holds the
+-- subject (a failed erasure is outside the unique index), and below keeps no subject in the clear: a later erasure of the subject takes
+-- its targets over
+UPDATE erasures e SET subject_hmac = pg_temp.hmac_hex(k.key, 'subject', e.selector ->> 'subject')
+  FROM tenant_keys k WHERE k.tenant_id = e.tenant_id AND e.selector ? 'subject' AND e.status = 'failed' AND e.attempts >= 5;
+
 -- the reason becomes its digest (also inside the selector), the subject leaves the selector (an unfinished one keeps it as subject_plain
 -- until it is verified)
 UPDATE erasures SET reason_sha256 = encode(sha256(convert_to(reason, 'UTF8')), 'hex'), reason = '',
-  subject_plain = CASE WHEN status <> 'verified' THEN selector ->> 'subject' END,
+  subject_plain = CASE WHEN status <> 'verified' AND NOT (status = 'failed' AND attempts >= 5) THEN selector ->> 'subject' END,
   selector = selector - 'subject' - 'reason', approved_by = requested_by, approved_at = created_at;
 
 -- the reasons the audit kept: of an erasure request (a digest instead) and of a member's delete of their memory (gone)
 UPDATE audit_events SET detail = (detail - 'reason') || jsonb_build_object('reasonSha256', encode(sha256(convert_to(detail ->> 'reason', 'UTF8')), 'hex'))
   WHERE action = 'erasure.request' AND detail -> 'reason' IS NOT NULL;
+-- and the purpose of a denial by the policy point, which was the reason of the erasure request
+UPDATE audit_events SET detail = jsonb_set(detail, '{purpose}', '"erasure"') WHERE action = 'pdp.deny' AND detail ->> 'action' = 'erasure.request' AND detail -> 'purpose' IS NOT NULL;
 UPDATE audit_events SET detail = detail - 'reason' WHERE action = 'memory.revoke_own' AND detail -> 'reason' IS NOT NULL;
 
 ALTER TABLE audit_events FORCE ROW LEVEL SECURITY;

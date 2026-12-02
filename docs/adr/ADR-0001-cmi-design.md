@@ -1055,6 +1055,17 @@ R04、R05 在评测测试（`TestRetrievalOnTheLargeSet`、`TestRetrievalOnTheHe
 | R609 | HOST's redaction replaces the package's requested_by with the marker | `TestH6ARedactedPackageIsNoLongerTiedToTheMember` |
 | R610 | ... and the scopes in it that name the requester | `TestH6ARedactedPackageIsNoLongerTiedToTheMember` |
 | R611 | ... and the requestedBy of the stored document | `TestH6ARedactedPackageIsNoLongerTiedToTheMember` |
+| R612 | a subject erasure scrubs only the records they asked for and approved themselves | `TestH6ErasingAnEraserKeepsTheFourEyesRecordsOfOthers` |
+| R613 | the subject does not approve their own erasure | `TestH6TheSubjectCannotApproveTheirOwnErasure` |
+| R614 | a scope that names the subject HOST sent is replaced | `TestH6HostRedactionWithASubjectUntiesBothKindsOfPackageAndEchoesTheTenant` |
+| R615 | a package HOST asked for itself is tied to the marker when a subject is sent | `TestH6HostRedactionWithASubjectUntiesBothKindsOfPackageAndEchoesTheTenant` |
+| R616 | a package the subject asked for is tied to the marker | `TestH6HostRedactionWithASubjectUntiesBothKindsOfPackageAndEchoesTheTenant` |
+| R617 | another member's package keeps its requester when a subject is sent | `TestH6HostRedactionWithASubjectUntiesBothKindsOfPackageAndEchoesTheTenant` |
+| R618 | the response says which tenant answered | `TestH6HostRedactionWithASubjectUntiesBothKindsOfPackageAndEchoesTheTenant` |
+| R619 | the subject of a HOST request is at most 512 characters | `TestH6HostRedactionWithASubjectUntiesBothKindsOfPackageAndEchoesTheTenant` |
+| R620 | migration: a legacy erasure that failed for good has its HMAC | `TestH6MigrationScrubsAndBackfillsLegacyErasures` |
+| R621 | migration: and keeps no subject in the clear | `TestH6MigrationScrubsAndBackfillsLegacyErasures` |
+| R622 | migration: the denials by the policy point keep no erasure reason | `TestH6MigrationScrubsAndBackfillsLegacyErasures` |
 
 **KB5（D81）：R365 到 R459**，2026-12-02 逐行在隔离的副本里删掉那一处控制、跑对应的测试、看到它失败（`tests/integration/kb5_*_test.go` 与 `internal/kbzip/kbzip_test.go`）；删除是把条件换成恒真或恒假、把语句换成什么也不做，换完要能编译。**两处原来的行被取消**：「已经完成的条目重启后不再做」与「擦除请求人时删他任务的条目」——前者由 `outcomeOf`（已有原件的版本直接得出结果）单独也保证幂等，后者由删任务行时的 `ON DELETE CASCADE` 兜底，各自删掉都不会让任何测试失败，所以不算控制。并发的相同上传那一行（库行的 `FOR UPDATE`）靠竞态失败，用 `-count=8` 跑。没有测试的控制：`dedupe` 里「规范版本没有被擦除」的条件（被擦除的版本同时是 revoked，已被状态条件挡住）、`findOrphan`（重启后找回崩溃前建好的版本，要在两个事务之间杀进程才造得出来）、导入失败的条目撤回它的半份版本。
 
@@ -1149,3 +1160,13 @@ R04、R05 在评测测试（`TestRetrievalOnTheLargeSet`、`TestRetrievalOnTheHe
 ### D82 补记三：HOST 路由脱敏之后包不再属于任何人（2026-12-02，决策人委托维护方决定）
 
 会话删除之后，脱敏的包若仍以 `requested_by` 连着成员，包里的条目 id、标题与章节名就还是"这个人读过这些文档的这些章节"。D57（主体擦除）早已把 `requested_by` 换成标记，HOST 路由现在同样：**包的 `requested_by`、文档里的 `requestedBy`，以及包与各条目 `scope` 里指名请求人的 id，都换成同一个标记 `deleted-<随机 id 的前 8 位>`**，**每一次 HOST 请求一个标记**（随机，不由成员派生，所以不能从标记追到成员；同一次请求里的包共用它）。已经脱敏过的包（标记以 `deleted-` 或 `erased-` 开头）重复调用不再改。**对原请求人的后果**：`GET /v1/context/packages/{id}` 与 `…/verify` 对他是 404（与任何不是他的包一样，这是对的）；HOST 用自己的凭据核验仍是 200；同一成员别的会话的包不受影响。既有测试 `TestH6TheHostRouteRedactsPackagesAndErasesRunMemories` 里"成员读回脱敏的包"改成直接查库并断言 404。删除表 R609 到 R611。
+
+### D82 补记四：第二次复核之后（2026-12-02，决策人委托维护方决定；迁移 0023 未推送，原地修改）
+
+每一条都有先写、先看到失败的测试（`tests/integration/h6_review_test.go`），删除表续到 R622。
+
+1. **擦除一位擦除员，不毁掉他经手的擦除的四眼记录**：主体擦除末尾替换 `requested_by`、`approved_by` 的那句改为**只动 `requested_by = approved_by = 主体` 的行**（那是他自己的"我的记忆"删除）。两个人经手的擦除，两个名字都留着，哪怕其中一个后来被擦除：谁请求、谁批准，正是保留的处理记录。（评审的探针：eli 被擦除之后，他请求、eva 批准的擦除读出来是 `erased-…`。）
+2. **HOST 以自己名义请求、带着成员范围的包**：HOST 路由的请求多一个可选的 `subject`（HOST 传会话的属主）。不带时同补记三（请求人一律换成标记）。**带时**：包与条目 `scope` 里等于该主体的 id 换成标记；`requested_by`（与文档里的 `requestedBy`）在**等于该主体或等于 HOST 自己的服务主体**时换成标记，别的成员请求的包保留它的请求人（只清文本）。已经有标记的包不再改。上限 512 个字符，更长是 422。
+3. **应答回显租户**：HOST 路由的应答多一个顶层 `tenant`（令牌里的租户），HOST 可以据此发现凭据与租户不匹配。契约 1.9.0 内的新增（`HostRedaction` 必有 `tenant`）。
+4. **主体不批准自己的擦除**：批准人等于被擦除的主体是 409（原来只拦请求人是主体）。
+5. **迁移 0023 里的旧擦除**：已经用完次数的失败擦除（`status = 'failed'` 且 `attempts >= 5`）也算出 HMAC，且**不再留着 `subject_plain`**（它不再被重试），以后同一主体的新擦除接手它的目标；还能重试的失败擦除照旧留着原文（清理要用）。旧的 `pdp.deny` 审计行里存着擦除理由的 `purpose` 换成 `erasure`。

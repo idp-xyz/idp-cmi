@@ -350,6 +350,9 @@ func (s *Store) ApproveErasure(ctx context.Context, tenant, id, by string) (*Era
 		if requester == by {
 			return fail("CONFLICT", "an erasure is approved by another eraser than the one who requested it")
 		}
+		if subject != "" && subject == by {
+			return fail("CONFLICT", "the subject of an erasure does not approve it")
+		}
 		var sel ErasureSelector
 		_ = json.Unmarshal(selRaw, &sel)
 		sel.Subject = subject
@@ -1120,12 +1123,9 @@ func (s *Store) scrubSubjectNames(ctx context.Context, tx pgx.Tx, e *Erasure, co
 			return err
 		}
 	}
-	// the kept records of other erasures that name the subject as the one who asked or approved: their own "my memory" deletes (D82). The
-	// requester and approver of this erasure are other people and stay.
-	if err := count(`UPDATE erasures SET requested_by = $2 WHERE requested_by = $1 AND id <> $3`, e.subject, m, e.ID); err != nil {
-		return err
-	}
-	return count(`UPDATE erasures SET approved_by = $2 WHERE approved_by = $1 AND id <> $3`, e.subject, m, e.ID)
+	// the kept records of the subject's own "my memory" deletes, where they asked and approved themselves (D82). An erasure that two
+	// erasers handled keeps both names, also when one of them is the subject here: who asked and who approved is the processing record.
+	return count(`UPDATE erasures SET requested_by = $2, approved_by = $2 WHERE requested_by = $1 AND approved_by = $1 AND id <> $3`, e.subject, m, e.ID)
 }
 
 // SubjectHMAC is the form a subject takes in the kept record of an erasure: HMAC-SHA256 under the tenant's key (D82).

@@ -1208,12 +1208,13 @@
     },
     "HostRedaction": {
       "title": "HostRedaction",
-      "description": "POST /internal/v1/hosts/redactions {packageIds, runRefs} 的应答（1.9.0，H6、D82）：只有 HOST 的服务身份（角色 cmi-host）能调用。packages：redacted（提问与用途已清、摘要已换成脱敏后文档的摘要，重复调用同样回答）或 not_found（本租户没有这个包）；runRefs：erased（引用为 run:<id> 的 records 条记忆已真正擦除，文本与向量都清了）或 none（没有记忆带这个引用，或早已擦除）。每个列表至多 1000 项，格式不对是 422。",
+      "description": "POST /internal/v1/hosts/redactions {subject?, packageIds, runRefs} 的应答（subject 可选：HOST 删除的会话的属主；带上时，CMI 把包里指名该主体的范围、以及请求人是该主体或 HOST 自己的包的 requested_by 换成标记）（1.9.0，H6、D82）：只有 HOST 的服务身份（角色 cmi-host）能调用。packages：redacted（提问与用途已清、摘要已换成脱敏后文档的摘要，重复调用同样回答）或 not_found（本租户没有这个包）；runRefs：erased（引用为 run:<id> 的 records 条记忆已真正擦除，文本与向量都清了）或 none（没有记忆带这个引用，或早已擦除）。每个列表至多 1000 项，格式不对是 422。",
       "x-idp-telos-owner": "idp.telos.cmi",
       "type": "object",
       "additionalProperties": false,
-      "required": ["packages", "runRefs"],
+      "required": ["tenant", "packages", "runRefs"],
       "properties": {
+        "tenant": {"type": "string", "minLength": 1, "description": "调用者令牌里的租户（1.9.0 内的新增）：HOST 据此发现凭据与租户不匹配"},
         "packages": {"type": "array", "maxItems": 1000, "items": {"type": "object", "additionalProperties": false, "required": ["id", "status"], "properties": {"id": {"type": "string", "minLength": 1}, "status": {"enum": ["redacted", "not_found"]}}}},
         "runRefs": {"type": "array", "maxItems": 1000, "items": {"type": "object", "additionalProperties": false, "required": ["ref", "status", "records"], "properties": {"ref": {"type": "string", "pattern": "^run:"}, "status": {"enum": ["erased", "none"]}, "records": {"type": "integer", "minimum": 0}, "erasureId": {"type": "string", "minLength": 1}}}}
       }

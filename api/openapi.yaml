@@ -275,8 +275,8 @@ paths:
         HOST only (role cmi-host, the service identity of idp-host; an administrator or a writer is 403; contract 1.9.0, ADR-0001 D82). packageIds: the packages lose their question and purpose
         and their digest is replaced; runRefs (run:<id>): the memories with that provenance reference are erased for real (text, vectors, search terms, entity references, copies in packages).
         At most 1000 of each; a malformed id or ref is 422. One result per id (contract HostRedaction); idempotent.
-      requestBody: {required: true, content: {application/json: {schema: {type: object, properties: {packageIds: {type: array, maxItems: 1000, items: {type: string, format: uuid}}, runRefs: {type: array, maxItems: 1000, items: {type: string, pattern: '^run:'}}}}}}}
-      responses: {'200': {description: 'HostRedaction: packages [{id, status redacted|not_found}], runRefs [{ref, status erased|none, records}]'}, '403': {$ref: '#/components/responses/Problem'}, '422': {$ref: '#/components/responses/Problem'}}
+      requestBody: {required: true, content: {application/json: {schema: {type: object, properties: {subject: {type: string, maxLength: 512, description: 'optional: the owner of the deleted thread; a package whose requester is that subject or HOST itself is tied to a marker and the scopes naming the subject are replaced'}, packageIds: {type: array, maxItems: 1000, items: {type: string, format: uuid}}, runRefs: {type: array, maxItems: 1000, items: {type: string, pattern: '^run:'}}}}}}}
+      responses: {'200': {description: 'HostRedaction: tenant (the token''s), packages [{id, status redacted|not_found}], runRefs [{ref, status erased|none, records}]'}, '403': {$ref: '#/components/responses/Problem'}, '422': {$ref: '#/components/responses/Problem'}}
   /api/v1/evaluations:
     post:
       summary: Run the governance suite on this tenant's real data path and store the evidence (ADR-0001 D17) - pollution, source priority, revocation propagation, freshness, sensitivity and ACL

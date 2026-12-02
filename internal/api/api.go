@@ -865,6 +865,7 @@ func (a *API) Handler() http.Handler {
 	// ---- HOST only (H6, D82) ----
 	mux.Handle("POST /internal/v1/hosts/redactions", a.strictRole(func(r *http.Request, p authorization.Principal) (int, any, error) {
 		var in struct {
+			Subject    string   `json:"subject"` // optional: the owner of the deleted thread (HOST sends it)
 			PackageIDs []string `json:"packageIds"`
 			RunRefs    []string `json:"runRefs"`
 		}
@@ -874,7 +875,10 @@ func (a *API) Handler() http.Handler {
 		if err := postgres.ValidateHostRedactions(in.PackageIDs, in.RunRefs); err != nil {
 			return 0, nil, transport.Fail(http.StatusUnprocessableEntity, "INVALID", err.Error())
 		}
-		out, err := a.Store.HostRedactions(r.Context(), p.Tenant, p.Subject, in.PackageIDs, in.RunRefs)
+		if len(in.Subject) > 512 {
+			return 0, nil, transport.Fail(http.StatusUnprocessableEntity, "INVALID", "subject is at most 512 characters")
+		}
+		out, err := a.Store.HostRedactions(r.Context(), p.Tenant, p.Subject, in.Subject, in.PackageIDs, in.RunRefs)
 		return 200, out, err
 	}, authorization.RoleHost))
 	mux.Handle("POST /api/v1/evaluations", a.role(func(r *http.Request, p authorization.Principal) (int, any, error) {
