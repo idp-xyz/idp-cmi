@@ -32,12 +32,14 @@ func TestSubjectErasureCoversThePersonalBase(t *testing.T) {
 		t.Fatalf("setup: %v %v", ownedDoc["owner"], mem.Keys())
 	}
 
-	er := e.erased(map[string]any{"subject": "bob", "reason": "left the company"})
-	// a document that reaches the base after the request is under the erasure too
+	er := e.must(201, "POST", "/api/v1/erasures", "eli", map[string]any{"subject": "bob", "reason": "left the company"}, "Idempotency-Key", key())
+	// a document that reaches the base after the request (and before the approval, which is when it takes effect) is under the erasure too;
+	// after the approval the base takes no write (H6, D82: TestH6PersonalWritesAreBarredWhileTheErasureRunsWithAStableCode)
 	late := e.must(201, "POST", "/v1/knowledge/documents", "bob", kbDoc("member-notes", "kb://me/late", "", "erasequartz arrived late"))
 	if st, _, _ := e.callBytes(http.MethodPut, "/v1/knowledge/documents/"+late["documentId"].(string)+"/original", "bob", "application/pdf", []byte("%PDF late")); st != 200 {
 		t.Fatal(st)
 	}
+	e.must(200, "POST", "/api/v1/erasures/"+er["erasureId"].(string)+"/approve", "eva", nil)
 	if _, err := e.store.Purge(context.Background(), e.tenantA, 5); err != nil {
 		t.Fatal(err)
 	}

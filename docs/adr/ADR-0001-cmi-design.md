@@ -1029,6 +1029,28 @@ R04、R05 在评测测试（`TestRetrievalOnTheLargeSet`、`TestRetrievalOnTheHe
 | R583 | the subject is not kept in the clear once verified | `TestH6ErasureIsIdempotentAndNeedsASecondEraser` |
 | R584 | the selector kept with the erasure does not name the subject | `TestH6ErasureIsIdempotentAndNeedsASecondEraser` |
 | R585 | the reason is kept as a digest only | `TestH6ErasureIsIdempotentAndNeedsASecondEraser` |
+| R586 | a create into the personal base of a subject under erasure is refused | `TestH6PersonalWritesAreBarredWhileTheErasureRunsWithAStableCode` |
+| R587 | an original into such a base is refused | `TestH6PersonalWritesAreBarredWhileTheErasureRunsWithAStableCode` |
+| R588 | an import into such a base is refused | `TestH6PersonalWritesAreBarredWhileTheErasureRunsWithAStableCode` |
+| R589 | the refusal has the stable code SUBJECT_ERASING and is a 409 | `TestH6PersonalWritesAreBarredWhileTheErasureRunsWithAStableCode` |
+| R590 | a subject erasure does not verify while a personal base still names the subject | `TestH6AnErasureDoesNotVerifyOverPersonalContentThatCameLate` |
+| R591 | a failed erasure bars nothing but the purge looks again | `TestH6AnErasureDoesNotVerifyOverPersonalContentThatCameLate` |
+| R592 | a failed erasure, its attempts used up, no longer holds the subject's name | `TestH6AFailedErasureIsReplacedByANewRequestAndRetriesWaitTheirBackoff` |
+| R593 | a failed erasure does not hold the subject (the unique index) | `TestH6AFailedErasureIsReplacedByANewRequestAndRetriesWaitTheirBackoff` |
+| R594 | a failed erasure waits its backoff | `TestH6AFailedErasureIsReplacedByANewRequestAndRetriesWaitTheirBackoff` |
+| R595 | a new erasure of the subject takes over what a failed one left | `TestH6AFailedErasureIsReplacedByANewRequestAndRetriesWaitTheirBackoff` |
+| R596 | HOST's redaction clears what a find sought | `TestH6RedactionClearsWhatAFindSought` |
+| R597 | a subject's erasure clears what a find sought | `TestH6RedactionClearsWhatAFindSought` |
+| R598 | run:<id> covers the refs under run:<id>/ | `TestH6HostRunRefsCoverTheFactsUnderTheRunAndNotAnotherRun` |
+| R599 | run:<id> is an exact prefix: run:12 is not run:123 | `TestH6HostRunRefsCoverTheFactsUnderTheRunAndNotAnotherRun` |
+| R600 | a subject erasure takes the subject out of the requester of their own deletes | `TestH6ASubjectErasureAlsoRemovesTheirOwnDeletesFromTheKeptRecords` |
+| R601 | ... and out of the approver | `TestH6ASubjectErasureAlsoRemovesTheirOwnDeletesFromTheKeptRecords` |
+| R602 | the erasure reason is not sent to the PDP | `TestH6TheErasureReasonDoesNotReachThePDPOrItsAudit` |
+| R603 | a subject erasure removes the subject's own free text from their audit rows | `TestH6ASubjectErasureScrubsTheFreeTextOfTheirAuditRows` |
+| R604 | migration: a legacy subject erasure is given its HMAC | `TestH6MigrationScrubsAndBackfillsLegacyErasures` |
+| R605 | migration: of two legacy erasures of a subject only one holds the HMAC | `TestH6MigrationScrubsAndBackfillsLegacyErasures` |
+| R606 | migration: the audit keeps no reason of an erasure request | `TestH6MigrationScrubsAndBackfillsLegacyErasures` |
+| R607 | migration: the audit keeps no reason of a member's delete | `TestH6MigrationScrubsAndBackfillsLegacyErasures` |
 
 **KB5（D81）：R365 到 R459**，2026-12-02 逐行在隔离的副本里删掉那一处控制、跑对应的测试、看到它失败（`tests/integration/kb5_*_test.go` 与 `internal/kbzip/kbzip_test.go`）；删除是把条件换成恒真或恒假、把语句换成什么也不做，换完要能编译。**两处原来的行被取消**：「已经完成的条目重启后不再做」与「擦除请求人时删他任务的条目」——前者由 `outcomeOf`（已有原件的版本直接得出结果）单独也保证幂等，后者由删任务行时的 `ON DELETE CASCADE` 兜底，各自删掉都不会让任何测试失败，所以不算控制。并发的相同上传那一行（库行的 `FOR UPDATE`）靠竞态失败，用 `-count=8` 跑。没有测试的控制：`dedupe` 里「规范版本没有被擦除」的条件（被擦除的版本同时是 revoked，已被状态条件挡住）、`findOrphan`（重启后找回崩溃前建好的版本，要在两个事务之间杀进程才造得出来）、导入失败的条目撤回它的半份版本。
 
@@ -1101,3 +1123,16 @@ R04、R05 在评测测试（`TestRetrievalOnTheLargeSet`、`TestRetrievalOnTheHe
 ### 删除表（H6，D82；每一行都在隔离的副本里删掉那一处控制、跑对应的测试、看到它失败；2026-12-02）
 
 **H6（D82）：R544 到 R585**，2026-12-02 逐行在隔离的副本里删掉那一处控制（换成恒真、恒假或什么也不做，换完要能编译）、跑对应的测试、看到它失败（`tests/integration/h6_erasure_test.go`，R567 在既有的 `knowledge_read*_test.go` 里）。**没有单独一行的控制**：① 租户隔离（别的租户的擦除与包是 404、HOST 路由在别的租户里是 `not_found`）是行级安全，没有可删的"一处"，由 `TestH6ErasureIsIdempotentAndNeedsASecondEraser` 与 `TestH6TheHostRouteRedactsPackagesAndErasesRunMemories` 的跨租户断言验证；② 清理末尾"还有没纳入的记忆就整个重来"的复查：要写入事务跨过整个清理才造得出来，没有测试（补选那一行 R557 是测试的）；③ `scrubSubjectNames` 里的连接器、整合、评估、策略、别名、转换、导入、知识文档与知识库的"谁做的"和 ACL、管理者各句：场景里造不出这些行（个人库的文档与库由 D57 的既有语句清，与这几句重叠），只由"扫描所有表"的测试在有数据时兜底；④ 迁移里旧擦除行的改写与列权限：迁移测试没有旧擦除行的夹具。
+
+### D82 补记：独立评审之后（2026-12-02，决策人委托维护方决定；迁移 0023 未推送，原地修改）
+
+独立评审用探针复现了四处缺陷并提出几处小问题；下面每一条都有先写、先看到失败的测试（`tests/integration/h6_review_test.go`），删除表续到 R607（每一行都在隔离的副本里跑过，R586 到 R607）。
+
+1. **擦除不能在主体的个人内容还活着时 `verified`**。个人库的写入（建文档、存原件、导入）与记忆写入一样，在主体的擦除进行中（`pending`、`running`）被拒绝，**同一个 409，错误码 `SUBJECT_ERASING`**（HOST 按它匹配；记忆写入也改用这个码，原来是 `CONFLICT`）。**失败的擦除不拦写入**（它可能要等运维），所以复查是第二道：`verified` 之前再数一遍——作用域是该主体而没有擦除 id 的记忆、仍然以该主体为范围的个人库（内容域会把库改名，所以改名之后还指着主体的库一定是后来建的）；有就把各域全部重来（内容域会再认领、再验证）。评审的场景（删原件失败 → `failed` → 成员上传 → 存储恢复）现在以 `verified` 结束，且后来的那篇笔记的文本已经清掉。既有的 `TestSubjectErasureCoversThePersonalBase` 里"屏障之后到的文档"改成"请求之后、批准之前到的"（批准才生效，那时选中它）；批准之后上传是 409。**存原件那一条**屏障之前先过 `findForOriginal`，所以一份已经被擦除隐藏的文档会先得到 404，那一行只在屏障没抓到它的竞态里起作用，测试里用"不经批准把状态改成 pending"造出来。
+2. **找（find）的原话不在脱敏之后留下**：找到的条目里 `excerpt[offset:offset+length]` 就是原话，所以 HOST 路由与 D57 的主体擦除都把 `match: exact`（或带 `hits`）的条目的 `excerpt` 换成 `[erased]`、去掉 `hits` 与 `hitCount`。**读（read）与解析（resolve）的摘录不动**：读的摘录是被读位置的文档文本，能读这份文档的人本来就能再读到，没有"找的原话"那样的东西，提问与用途已经清掉。
+3. **事实**：HOST 写事实的出处是 `run:<id>/fact/<key>`；HOST 路由的 `run:<id>` 现在匹配 `run:<id>` 与 `run:<id>/` 之下的所有引用，**前缀按斜杠截止**，所以 `run:12` 不会带走 `run:123`、`run:123/...`。
+4. **失败的擦除不能卡死主体**：唯一索引、写入屏障都不算 `failed`；主体的下一次请求是一条新的擦除，批准时**接手**同一主体的失败擦除留下的记忆与文档（它们的 `erasure_id` 还指着旧的），做完旧的没做完的事（比如删原件）。重试带**退避**（`Store.RetryBackoff`，服务里是 30 秒乘已试次数），次数用完（缺省 5 次）才是真正的失败：这时 `subject_plain` 清掉（它不再被重试，不该再留着主体的名字）。**运维接下来怎么做**：看 `GET /api/v1/erasures/{id}` 的 `domains` 里哪个域 `failed`、`error` 是什么，处理底层原因（多半是原件存储），然后让擦除员再对同一主体发一次 `POST /api/v1/erasures`（新建，201），另一位批准，它会接手并做完；旧的那条留着作记录。
+5. **成员用过"我的记忆删除"之后，自己的主体擦除不再留着他的名字**：`EraseNow` 记的请求人与批准人就是他；主体擦除把**别的**擦除记录里等于主体的 `requested_by`、`approved_by` 换成标记，本次擦除自己的请求人与批准人是别人，不动。
+6. **小项**：迁移 0023 把审计里旧的 `erasure.request` 的理由换成摘要、`memory.revoke_own` 的理由去掉；没做完的旧主体擦除（以及已完成的）在迁移里算出 HMAC（纯 SQL 的 HMAC，不需要扩展；同一主体有两条时只有最新的一条没失败的持有，满足唯一索引），所以它们也有屏障与唯一性；擦除的理由不再作为 `purpose` 送给 PDP（固定是 `erasure`，`pdp.deny` 审计里不再存理由）；主体擦除还清他自己在 CMI 审计里写的自由文字（`memory.share`、`memory.transition`、`knowledge.revoke`、`memory.revoke`、`memory.revoke_own` 的 `reason`）。
+
+**没有单独一行的控制**：迁移里给旧擦除建 `tenant_keys` 的那句（没有它，HMAC 的那一行就是红的，所以由 R604 一并覆盖）。

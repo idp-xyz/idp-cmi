@@ -289,7 +289,7 @@ func (a *API) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.As(err, &pb):
 	case errors.As(err, &se):
-		status := map[string]int{"NOT_FOUND": 404, "CONFLICT": 409, "FORBIDDEN": 403, "INVALID": 422, "GONE": 410, "APPROVAL_REQUIRED": 409, "QUOTA_EXCEEDED": 429, "RATE_LIMITED": 429, "TEXT_MISMATCH": 422, "IMPORT_LIMIT": 429, "NOT_CONFIGURED": 503}[se.Code]
+		status := map[string]int{"NOT_FOUND": 404, "CONFLICT": 409, "FORBIDDEN": 403, "INVALID": 422, "GONE": 410, "APPROVAL_REQUIRED": 409, "QUOTA_EXCEEDED": 429, "RATE_LIMITED": 429, "TEXT_MISMATCH": 422, "IMPORT_LIMIT": 429, "NOT_CONFIGURED": 503, "SUBJECT_ERASING": 409}[se.Code]
 		if status == 0 {
 			status = 500
 		}
@@ -837,7 +837,7 @@ func (a *API) Handler() http.Handler {
 		if in.Subject != "" && in.Subject == p.Subject {
 			return 0, nil, transport.Fail(http.StatusConflict, "CONFLICT", "an eraser cannot erase themselves: another eraser asks")
 		}
-		if _, err := a.authorize(r, p, "erasure.request", pdp.Resource{Kind: "erasure", Source: in.Ref}, in.Reason); err != nil {
+		if _, err := a.authorize(r, p, "erasure.request", pdp.Resource{Kind: "erasure", Source: in.Ref}, "erasure"); err != nil { // the reason may name people: it is not sent to the PDP nor kept in the deny audit
 			return 0, nil, err
 		}
 		out, created, err := a.Store.RequestErasure(r.Context(), p.Tenant, in, p.Subject, key)

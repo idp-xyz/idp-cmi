@@ -64,6 +64,9 @@ type Store struct {
 	// conversion that commits between the two statements of a read would (D77).
 	OnChunkContents func()
 
+	// RetryBackoff is how long a failed erasure waits before its next attempt, times the attempts made so far (zero = no wait; D82).
+	RetryBackoff time.Duration
+
 	vec vectorState
 
 	waitMu  sync.Mutex

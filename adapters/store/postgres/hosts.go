@@ -60,7 +60,7 @@ func ValidateHostRedactions(packageIDs, runRefs []string) error {
 
 // HostRedactions is what HOST asks when a session is deleted (ADR-0001 D82, H6 section 6.1): the packages the session's runs
 // resolved lose their question and purpose and their digest (the unsalted digest would let anyone confirm a guessed question), and
-// the memories the runs wrote (provenance ref run:<id>) are erased for real, text and vectors. The packages are those of the member
+// the memories the runs wrote (provenance ref run:<id>, and the facts under it, run:<id>/...: an exact prefix, so run:12 is not run:123) are erased for real, text and vectors. The packages are those of the member
 // or of HOST itself, found by the ids HOST collected from its run events; the ids are unguessable and the tenant is the caller's.
 // Idempotent: a repeat answers the same, and erases nothing twice.
 func (s *Store) HostRedactions(ctx context.Context, tenant, host string, packageIDs, runRefs []string) (*HostRedaction, error) {
@@ -83,7 +83,7 @@ func (s *Store) HostRedactions(ctx context.Context, tenant, host string, package
 	for _, ref := range unique(runRefs) {
 		var ids []string
 		if err := s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
-			rows, err := tx.Query(ctx, `SELECT id::text FROM memory_records WHERE prov_ref = $1 AND erasure_id IS NULL`, ref)
+			rows, err := tx.Query(ctx, `SELECT id::text FROM memory_records WHERE (prov_ref = $1 OR (left(prov_ref, length($1) + 1) = $1 || '/')) AND erasure_id IS NULL`, ref)
 			if err != nil {
 				return err
 			}
@@ -153,13 +153,14 @@ func (s *Store) redactPackageText(ctx context.Context, tenant, id string) (bool,
 		if err := json.Unmarshal([]byte(docRaw), &doc); err != nil {
 			return err
 		}
-		if doc["query"] == Erased && (doc["purpose"] == nil || doc["purpose"] == Erased) {
+		if doc["query"] == Erased && (doc["purpose"] == nil || doc["purpose"] == Erased) && !hasSought(doc) {
 			return nil // already done: the same answer, nothing to write
 		}
 		doc["query"] = Erased
 		if _, ok := doc["purpose"]; ok {
 			doc["purpose"] = Erased
 		}
+		eraseSought(doc)
 		raw, err := canonical.Canonical(doc)
 		if err != nil {
 			return err
@@ -172,4 +173,32 @@ func (s *Store) redactPackageText(ctx context.Context, tenant, id string) (bool,
 		return err
 	})
 	return found, err
+}
+
+// hasSought says an item of the package still carries what a find looked for.
+func hasSought(doc map[string]any) bool {
+	items, _ := doc["items"].([]any)
+	for _, it := range items {
+		if m, ok := it.(map[string]any); ok && (m["match"] == "exact" || m["hits"] != nil || m["hitCount"] != nil) && m["excerpt"] != Erased {
+			return true
+		}
+	}
+	return false
+}
+
+// eraseSought removes from the items of a find the window of text around each hit and where in it the hits are: the text sought is
+// excerpt[offset : offset+length], so keeping either keeps the question (D82). The excerpts of a read or a resolve stay: they are
+// text of the document or the memory at the place that was read, which whoever may read the document can still read, and what was
+// asked for (the query, the purpose) is gone.
+func eraseSought(doc map[string]any) {
+	items, _ := doc["items"].([]any)
+	for _, it := range items {
+		m, ok := it.(map[string]any)
+		if !ok || !(m["match"] == "exact" || m["hits"] != nil || m["hitCount"] != nil) {
+			continue
+		}
+		m["excerpt"] = Erased
+		delete(m, "hits")
+		delete(m, "hitCount")
+	}
 }

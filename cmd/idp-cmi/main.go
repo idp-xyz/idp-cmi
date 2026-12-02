@@ -250,6 +250,7 @@ func serve(log *slog.Logger) error {
 		return err
 	}
 	defer store.Close()
+	store.RetryBackoff = 30 * time.Second // a failed erasure waits 30 s times its attempts before the worker tries it again (D82)
 	if originals, err := knowledgeOriginals(); err != nil {
 		return err
 	} else if originals != nil {

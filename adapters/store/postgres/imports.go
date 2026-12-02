@@ -232,6 +232,11 @@ func (s *Store) CreateImport(ctx context.Context, tenant string, v Visibility, b
 			return err
 		}
 		baseName = b.Name
+		if b.ScopeKind == cmi.ScopeSubject { // D82
+			if err := barSubject(ctx, tx, b.ScopeID); err != nil {
+				return err
+			}
+		}
 		var dbTenant string
 		if err := tx.QueryRow(ctx, `SELECT current_tenant()::text`).Scan(&dbTenant); err != nil {
 			return err

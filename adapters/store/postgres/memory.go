@@ -148,10 +148,8 @@ func (s *Store) insertMemory(ctx context.Context, tx pgx.Tx, tenant string, in c
 		return nil, fail("CONFLICT", "source %s is not registered", in.Provenance.Source)
 	}
 	if in.Scope.Kind == cmi.ScopeSubject { // D82: nothing is written about a subject whose erasure is under way
-		if under, err := subjectUnderErasure(ctx, tx, in.Scope.ID); err != nil {
+		if err := barSubject(ctx, tx, in.Scope.ID); err != nil {
 			return nil, err
-		} else if under {
-			return nil, fail("CONFLICT", "the subject is being erased: no memory is written into their scope")
 		}
 	}
 	policy, err := policyOf(ctx, tx, tenant)

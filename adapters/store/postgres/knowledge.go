@@ -275,6 +275,11 @@ func (s *Store) createDocument(ctx context.Context, tenant string, in cmi.Docume
 		if b.Status != cmi.KnowledgeBaseActive {
 			return fail("CONFLICT", "knowledge base %s is archived", b.Name)
 		}
+		if b.ScopeKind == cmi.ScopeSubject { // D82: nothing is written into the personal base of a subject whose erasure is under way
+			if err := barSubject(ctx, tx, b.ScopeID); err != nil {
+				return err
+			}
+		}
 		if b.SourceID != src.ID {
 			return fail("INVALID", "document source %s is not the knowledge base's source", src.Name)
 		}

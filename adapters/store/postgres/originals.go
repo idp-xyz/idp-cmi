@@ -259,6 +259,15 @@ func (s *Store) putOriginal(ctx context.Context, tenant, id string, v Visibility
 		if err := tx.QueryRow(ctx, `SELECT status, text_source FROM knowledge_documents WHERE id = $1`, target.id).Scan(&status, &source); err != nil {
 			return err
 		}
+		var baseKind, baseScope string // D82: no original is stored into the personal base of a subject whose erasure is under way
+		if err := tx.QueryRow(ctx, `SELECT kb.scope_kind, kb.scope_id FROM knowledge_documents d JOIN knowledge_bases kb ON kb.id = d.knowledge_base_id WHERE d.id = $1`, target.id).Scan(&baseKind, &baseScope); err != nil {
+			return err
+		}
+		if baseKind == cmi.ScopeSubject {
+			if err := barSubject(ctx, tx, baseScope); err != nil {
+				return err
+			}
+		}
 		if status == "duplicate" {
 			return fail("CONFLICT", "version %s is a duplicate of another document of the base and takes no original; write a new version", target.id)
 		}

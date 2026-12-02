@@ -149,16 +149,29 @@ func hmacHex(key []byte, label, value string) string {
 	return hex.EncodeToString(m.Sum(nil))
 }
 
-// SubjectUnderErasure reports whether an approved erasure of the subject is not yet verified (D82): memory is not written into
-// such a subject's scope. A tenant that has never made an erasure has no key and no erasure.
+// subjectUnderErasure reports whether an approved erasure of the subject is running (pending or running, D82): nothing is written into
+// such a subject's scope or personal knowledge base. A tenant that has never made an erasure has no key and no erasure.
 func subjectUnderErasure(ctx context.Context, tx pgx.Tx, subject string) (bool, error) {
 	key, err := tenantKey(ctx, tx, "", false)
 	if err != nil || key == nil {
 		return false, err
 	}
 	var under bool
-	err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM erasures WHERE subject_hmac = $1 AND status IN ('pending', 'running', 'failed'))`, hmacHex(key, "subject", subject)).Scan(&under)
+	err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM erasures WHERE subject_hmac = $1 AND status IN ('pending', 'running'))`, hmacHex(key, "subject", subject)).Scan(&under)
 	return under, err
+}
+
+// barSubject refuses a write about a subject whose erasure is under way: the error code SUBJECT_ERASING (409) is the one HOST matches on.
+// A failed erasure bars nothing (it may wait for an operator): the purge looks again before it verifies.
+func barSubject(ctx context.Context, tx pgx.Tx, subject string) error {
+	under, err := subjectUnderErasure(ctx, tx, subject)
+	if err != nil {
+		return err
+	}
+	if under {
+		return fail("SUBJECT_ERASING", "the subject is being erased: nothing is written about them or into their scope")
+	}
+	return nil
 }
 
 // selectTargets finds the records and documents a selector matches now, in the caller's transaction (RLS binds the tenant).
@@ -347,6 +360,35 @@ func (s *Store) ApproveErasure(ctx context.Context, tenant, id, by string) (*Era
 		if err := setBarrier(ctx, tx, id, by, recordIDs, documentIDs); err != nil {
 			return err
 		}
+		if subject != "" {
+			// an earlier erasure of this subject that failed for good left its targets under its barrier, and its originals may still be
+			// in the store: this one takes them over, so that it finishes what that one did not (D82)
+			for _, q := range []struct {
+				sql string
+				dst *[]string
+			}{
+				{`SELECT m.id::text FROM memory_records m JOIN erasures f ON f.id = m.erasure_id WHERE f.status = 'failed' AND f.id <> $1 AND f.subject_hmac = (SELECT subject_hmac FROM erasures WHERE id = $1)`, &recordIDs},
+				{`SELECT d.id::text FROM knowledge_documents d JOIN erasures f ON f.id = d.erasure_id WHERE f.status = 'failed' AND f.id <> $1 AND f.subject_hmac = (SELECT subject_hmac FROM erasures WHERE id = $1)`, &documentIDs},
+			} {
+				rows, err := tx.Query(ctx, q.sql, id)
+				if err != nil {
+					return err
+				}
+				for rows.Next() {
+					var x string
+					if err := rows.Scan(&x); err != nil {
+						rows.Close()
+						return err
+					}
+					*q.dst = append(*q.dst, x)
+				}
+				rows.Close()
+				if err := rows.Err(); err != nil {
+					return err
+				}
+			}
+			recordIDs, documentIDs = unique(recordIDs), unique(documentIDs)
+		}
 		if _, err := tx.Exec(ctx, `UPDATE erasures SET status = 'pending', approved_by = $2, approved_at = now(), record_ids = $3::uuid[], document_ids = $4::uuid[], updated_at = now() WHERE id = $1`,
 			id, by, orEmpty(recordIDs), orEmpty(documentIDs)); err != nil {
 			return err
@@ -402,7 +444,7 @@ func (s *Store) EraseNow(ctx context.Context, tenant string, sel ErasureSelector
 
 // PurgeErasure runs the purge of one erasure now.
 func (s *Store) PurgeErasure(ctx context.Context, tenant, id string) error {
-	return s.purgeOne(ctx, tenant, id)
+	return s.purgeOne(ctx, tenant, id, 5)
 }
 
 // retireProjectionEvents marks as processed, with the reason erased, every unprocessed projection event of the records and documents
@@ -488,7 +530,8 @@ func (s *Store) PurgeAll(ctx context.Context, maxAttempts int) (int, error) {
 func (s *Store) Purge(ctx context.Context, tenant string, maxAttempts int) (int, error) {
 	var ids []string
 	err := s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT id::text FROM erasures WHERE status IN ('pending', 'running', 'failed') AND attempts < $1 ORDER BY created_at LIMIT 20`, maxAttempts)
+		rows, err := tx.Query(ctx, `SELECT id::text FROM erasures WHERE status IN ('pending', 'running', 'failed') AND attempts < $1
+			AND (status <> 'failed' OR updated_at <= now() - ($2::bigint * attempts * interval '1 microsecond')) ORDER BY created_at LIMIT 20`, maxAttempts, s.RetryBackoff.Microseconds())
 		if err != nil {
 			return err
 		}
@@ -506,14 +549,14 @@ func (s *Store) Purge(ctx context.Context, tenant string, maxAttempts int) (int,
 		return 0, err
 	}
 	for _, id := range ids {
-		if err := s.purgeOne(ctx, tenant, id); err != nil {
+		if err := s.purgeOne(ctx, tenant, id, maxAttempts); err != nil {
 			return 0, err
 		}
 	}
 	return len(ids), nil
 }
 
-func (s *Store) purgeOne(ctx context.Context, tenant, id string) error {
+func (s *Store) purgeOne(ctx context.Context, tenant, id string, maxAttempts int) error {
 	e, err := s.GetErasure(ctx, tenant, id)
 	if err != nil {
 		return err
@@ -564,10 +607,12 @@ func (s *Store) purgeOne(ctx context.Context, tenant, id string) error {
 	s.noteNotWaiting(id)
 	return s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
 		if status == "verified" && e.subject != "" {
-			// a memory of the subject that was written while the purge ran (a write that began before the barrier and ended after
-			// it) is under no erasure yet: "verified" means none is left, so the domains run again over it (D82)
+			// "verified" means none of the subject's content is left. A memory or a personal document that came while the purge ran (a write
+			// that began before the barrier, or one a failed erasure let through), or a personal base that still names the subject, is under
+			// no erasure yet: the domains run again over it (D82)
 			var stray int
-			if err := tx.QueryRow(ctx, `SELECT count(*) FROM memory_records WHERE scope_kind = 'subject' AND scope_id = $1 AND erasure_id IS NULL`, e.subject).Scan(&stray); err != nil {
+			if err := tx.QueryRow(ctx, `SELECT (SELECT count(*) FROM memory_records WHERE scope_kind = 'subject' AND scope_id = $1 AND erasure_id IS NULL)
+				+ (SELECT count(*) FROM knowledge_bases WHERE scope_kind = 'subject' AND scope_id = $1)`, e.subject).Scan(&stray); err != nil {
 				return err
 			}
 			if stray > 0 {
@@ -575,7 +620,9 @@ func (s *Store) purgeOne(ctx context.Context, tenant, id string) error {
 				return err
 			}
 		}
-		if _, err := tx.Exec(ctx, `UPDATE erasures SET status = $2, subject_plain = CASE WHEN $2 = 'verified' THEN NULL ELSE subject_plain END, updated_at = now() WHERE id = $1`, id, status); err != nil {
+		// failed for good (the attempts are used up): it holds the subject's name no longer, and the next request for the subject is a new erasure
+		final := status == "failed" && e.Attempts+1 >= maxAttempts
+		if _, err := tx.Exec(ctx, `UPDATE erasures SET status = $2, subject_plain = CASE WHEN $2 = 'verified' OR $3 THEN NULL ELSE subject_plain END, updated_at = now() WHERE id = $1`, id, status, final); err != nil {
 			return err
 		}
 		return Audit(ctx, tx, tenant, "idp-cmi/erasure", "erasure."+status, id, map[string]any{"records": len(e.RecordIDs), "documents": len(e.DocumentIDs)})
@@ -741,7 +788,10 @@ func (s *Store) purgeDomain(ctx context.Context, tenant, domain string, e *Erasu
 				append(append([]string{}, e.RecordIDs...), e.DocumentIDs...), e.ID); err != nil {
 				return err
 			}
-			if e.subject != "" { // and the subject column names the marker, not the person (D82)
+			if e.subject != "" { // the subject's own words (the reason of a share, a transition, a withdrawal) go, and the subject column names the marker, not the person (D82)
+				if err := count(`UPDATE audit_events SET detail = detail - 'reason' WHERE subject = $1 AND detail->'reason' IS NOT NULL AND action IN ('memory.share', 'memory.transition', 'knowledge.revoke', 'memory.revoke', 'memory.revoke_own')`, e.subject); err != nil {
+					return err
+				}
 				if err := count(`UPDATE audit_events SET subject = $2 WHERE subject = $1`, e.subject, e.marker()); err != nil {
 					return err
 				}
@@ -849,6 +899,7 @@ func (s *Store) redactSubjectPackages(ctx context.Context, tx pgx.Tx, e *Erasure
 		if _, ok := doc["purpose"]; ok {
 			doc["purpose"] = Erased
 		}
+		eraseSought(doc) // D82: what a find looked for is in its excerpts and hits
 		rescope(doc)
 		items, _ := doc["items"].([]any)
 		for _, it := range items {
@@ -1068,5 +1119,13 @@ func (s *Store) scrubSubjectNames(ctx context.Context, tx pgx.Tx, e *Erasure, co
 			return err
 		}
 	}
-	return nil
+	// the kept records of other erasures that name the subject as the one who asked or approved: their own "my memory" deletes (D82). The
+	// requester and approver of this erasure are other people and stay.
+	if err := count(`UPDATE erasures SET requested_by = $2 WHERE requested_by = $1 AND id <> $3`, e.subject, m, e.ID); err != nil {
+		return err
+	}
+	return count(`UPDATE erasures SET approved_by = $2 WHERE approved_by = $1 AND id <> $3`, e.subject, m, e.ID)
 }
+
+// SubjectHMAC is the form a subject takes in the kept record of an erasure: HMAC-SHA256 under the tenant's key (D82).
+func SubjectHMAC(key []byte, subject string) string { return hmacHex(key, "subject", subject) }
