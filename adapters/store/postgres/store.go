@@ -54,8 +54,10 @@ type Store struct {
 	TempDir string
 	// OnEmbedFailure, when set, is told of every embedding failure of a chunk: "permanent" (the text was refused), "transient" or "refused" (the endpoint answered 4xx that is not an input error: a credential or configuration problem).
 	OnEmbedFailure func(kind string)
-	Knowledge      KnowledgeSettings  // the operator's knowledge-base settings (config file section knowledge)
-	Conversion     ConversionSettings // the conversion of originals into text (D61 to D70)
+	// ClaimLease is how long a projection pass owns the events it claimed (D80); zero means DefaultClaimLease. It must cover one embedding pass.
+	ClaimLease time.Duration
+	Knowledge  KnowledgeSettings  // the operator's knowledge-base settings (config file section knowledge)
+	Conversion ConversionSettings // the conversion of originals into text (D61 to D70)
 	// OnChunkContents, when set, runs before a read fetches the text of chunks: the tests change the document there, as a
 	// conversion that commits between the two statements of a read would (D77).
 	OnChunkContents func()

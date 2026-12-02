@@ -2,6 +2,8 @@ package postgres
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -65,10 +67,24 @@ func (s *Store) ProjectionLag(ctx context.Context, tenant string) (float64, erro
 	return lag, err
 }
 
-// Project works up to limit pending events across tenants (D26): it embeds the rows the events name
-// and writes the vectors only where the row is still at the event's version and still active; older
-// events, deleted rows and non-active rows are marked processed without a write. Without an embedder
-// nothing is processed and the backlog stays visible.
+// DefaultClaimLease is how long a projection pass owns the events it claimed when the store's ClaimLease is not set.
+const DefaultClaimLease = 10 * time.Minute
+
+type projEvent struct {
+	id             int64
+	kind, objectID string
+	seq, version   int
+	action         string
+	text           string
+}
+
+// Project works up to limit pending events across tenants (D26, D80) in three steps, none of which holds a database transaction
+// across the embedder: (1) in a short transaction it claims the events (a lease and a token), finishes at once those that need no
+// embedding (the row is gone, erased, no longer active, a newer version, above the tenant's ceiling, or the event is a delete), and
+// reads the text of the rest; (2) it embeds, outside any transaction; (3) in a second short transaction it writes each vector only
+// where the row still is what was embedded (same version or revision, same text, not erased, still active) and marks the event
+// processed only if the claim is still its own and the event was not retired meanwhile. Without an embedder nothing is processed
+// and the backlog stays visible. A claim whose lease has run out (a worker that died) is taken again by a later pass.
 func (s *Store) Project(ctx context.Context, limit int) (int, error) {
 	if s.Embedder == nil {
 		return 0, nil
@@ -77,26 +93,26 @@ func (s *Store) Project(ctx context.Context, limit int) (int, error) {
 		limit = 100
 	}
 	model := s.Embedder.Model()
-	n := 0
+	lease := s.ClaimLease
+	if lease <= 0 {
+		lease = DefaultClaimLease
+	}
+	token := NewUUID()
+	done := 0
+	var toEmbed []*projEvent
+	// step 1: claim
 	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SELECT set_config('app.role', 'embedder', true)`); err != nil {
 			return err
 		}
-		type ev struct {
-			id             int64
-			kind, objectID string
-			seq, version   int
-			action         string
-			text           string
-			apply          bool
-		}
-		rows, err := tx.Query(ctx, `SELECT id, kind, object_id::text, seq, version, action FROM projection_events WHERE processed_at IS NULL ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED`, limit)
+		rows, err := tx.Query(ctx, `SELECT id, kind, object_id::text, seq, version, action FROM projection_events
+			WHERE processed_at IS NULL AND (claimed_until IS NULL OR claimed_until < now()) ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED`, limit)
 		if err != nil {
 			return err
 		}
-		var events []*ev
+		var events []*projEvent
 		for rows.Next() {
-			e := &ev{}
+			e := &projEvent{}
 			if err := rows.Scan(&e.id, &e.kind, &e.objectID, &e.seq, &e.version, &e.action); err != nil {
 				rows.Close()
 				return err
@@ -107,90 +123,31 @@ func (s *Store) Project(ctx context.Context, limit int) (int, error) {
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		if len(events) == 0 {
-			return nil
-		}
-		// what each event still applies to
-		var texts []string
-		var toEmbed []*ev
-		for _, e := range events {
-			if e.action != "upsert" {
-				continue
-			}
-			var text string
-			var current int
-			var active bool
-			var err error
-			// D29: content above the tenant's external-model ceiling is never embedded; the event is done
-			ceiling := sensitivityRankSQL("coalesce(tp.external_model_ceiling, 'internal')")
-			if e.kind == "memory" {
-				err = tx.QueryRow(ctx, `SELECT m.content, m.version, m.status = 'active' AND m.erasure_id IS NULL AND `+sensitivityRankSQL("m.sensitivity")+` <= `+ceiling+`
-					FROM memory_records m LEFT JOIN tenant_policies tp ON tp.tenant_id = m.tenant_id WHERE m.id = $1`, e.objectID).Scan(&text, &current, &active)
-			} else {
-				err = tx.QueryRow(ctx, `SELECT c.index_text, d.revision, d.status IN ('active', 'superseded') AND (c.embed_error IS NULL OR c.embed_error_model IS DISTINCT FROM $3) AND d.erasure_id IS NULL AND `+sensitivityRankSQL("d.sensitivity")+` <= `+ceiling+`
-					FROM knowledge_chunks c JOIN knowledge_documents d ON d.id = c.document_id LEFT JOIN tenant_policies tp ON tp.tenant_id = d.tenant_id WHERE c.document_id = $1 AND c.seq = $2`, e.objectID, e.seq, model).Scan(&text, &current, &active)
-			}
-			if err != nil || !active || current != e.version {
-				continue // gone, superseded by a newer version, or no longer active: nothing to project
-			}
-			e.apply = true
-			e.text = text
-			texts = append(texts, text)
-			toEmbed = append(toEmbed, e)
-		}
-		vecs := make([][]float32, len(toEmbed))
-		fails := make([]embedFail, len(toEmbed))
-		if len(texts) > 0 {
-			// memory texts go in one call: a failure there is the endpoint's. Chunks go through embedEach, so
-			// one chunk the embedder cannot take does not keep every other event pending.
-			var memIdx, chunkIdx []int
-			var memTexts, chunkTexts []string
-			for i, e := range toEmbed {
-				if e.kind == "memory" {
-					memIdx, memTexts = append(memIdx, i), append(memTexts, texts[i])
-				} else {
-					chunkIdx, chunkTexts = append(chunkIdx, i), append(chunkTexts, cutUTF8(texts[i], cmi.MaxIndexTextBytes))
-				}
-			}
-			var err error
-			if len(memTexts) > 0 {
-				var mv [][]float32
-				if mv, err = s.Embedder.Embed(ctx, memTexts); err == nil {
-					for j, i := range memIdx {
-						vecs[i] = mv[j]
-					}
-				}
-			}
-			if err == nil && len(chunkTexts) > 0 {
-				var cv [][]float32
-				var cr []embedFail
-				if cv, cr, err = s.embedEach(ctx, chunkTexts); err == nil {
-					for j, i := range chunkIdx {
-						vecs[i], fails[i] = cv[j], cr[j]
-					}
-				}
-			}
-			if err != nil {
-				// leave the events pending; count the attempt so a dead endpoint is visible
-				ids := make([]int64, 0, len(events))
-				for _, e := range events {
-					ids = append(ids, e.id)
-				}
-				_, _ = tx.Exec(ctx, `UPDATE projection_events SET attempts = attempts + 1 WHERE id = ANY($1::bigint[])`, ids)
-				return err
-			}
-		}
 		b := &pgx.Batch{}
-		for i, e := range toEmbed {
-			if e.kind == "memory" {
-				b.Queue(`UPDATE memory_records SET embedding = $2, embedding_model = $3 WHERE id = $1 AND version = $4`, e.objectID, vecs[i], model, e.version)
-			} else if vecs[i] == nil { // a chunk the embedder did not take: recorded, its event is done, the backfill retries a transient one
-				s.queueChunkEmbedding(b, e.objectID, e.seq, nil, fails[i], model, nil)
-			} else {
-				b.Queue(`UPDATE knowledge_chunks c SET embedding = $3, embedding_model = $4, embed_error = NULL, embed_error_model = NULL, embed_attempts = 0, embed_retry_at = NULL FROM knowledge_documents d WHERE c.document_id = $1 AND c.seq = $2 AND d.id = c.document_id AND d.revision = $5`, e.objectID, e.seq, vecs[i], model, e.version)
-			}
-		}
+		var claimed []int64
 		for _, e := range events {
+			if e.action == "upsert" {
+				var text string
+				var current int
+				var active bool
+				var err error
+				// D29: content above the tenant's external-model ceiling is never embedded; the event is done
+				ceiling := sensitivityRankSQL("coalesce(tp.external_model_ceiling, 'internal')")
+				if e.kind == "memory" {
+					err = tx.QueryRow(ctx, `SELECT m.content, m.version, m.status = 'active' AND m.erasure_id IS NULL AND `+sensitivityRankSQL("m.sensitivity")+` <= `+ceiling+`
+						FROM memory_records m LEFT JOIN tenant_policies tp ON tp.tenant_id = m.tenant_id WHERE m.id = $1`, e.objectID).Scan(&text, &current, &active)
+				} else {
+					err = tx.QueryRow(ctx, `SELECT c.index_text, d.revision, d.status IN ('active', 'superseded') AND (c.embed_error IS NULL OR c.embed_error_model IS DISTINCT FROM $3) AND d.erasure_id IS NULL AND `+sensitivityRankSQL("d.sensitivity")+` <= `+ceiling+`
+						FROM knowledge_chunks c JOIN knowledge_documents d ON d.id = c.document_id LEFT JOIN tenant_policies tp ON tp.tenant_id = d.tenant_id WHERE c.document_id = $1 AND c.seq = $2`, e.objectID, e.seq, model).Scan(&text, &current, &active)
+				}
+				if err == nil && active && current == e.version {
+					e.text = text
+					toEmbed = append(toEmbed, e)
+					claimed = append(claimed, e.id)
+					continue
+				}
+				// gone, superseded by a newer version, or no longer active: nothing to project, the event is done
+			}
 			if e.action == "delete" {
 				if e.kind == "memory" {
 					b.Queue(`UPDATE memory_records SET embedding = NULL WHERE id = $1 AND status <> 'active'`, e.objectID)
@@ -199,12 +156,92 @@ func (s *Store) Project(ctx context.Context, limit int) (int, error) {
 				}
 			}
 			b.Queue(`UPDATE projection_events SET processed_at = now(), attempts = attempts + 1 WHERE id = $1`, e.id)
+			done++
 		}
-		if err := tx.SendBatch(ctx, b).Close(); err != nil {
+		if len(claimed) > 0 {
+			b.Queue(`UPDATE projection_events SET claimed_until = now() + $2::interval, claim_token = $3 WHERE id = ANY($1::bigint[])`, claimed, fmt.Sprintf("%d seconds", int(lease.Seconds())), token)
+		}
+		return tx.SendBatch(ctx, b).Close()
+	})
+	if err != nil || len(toEmbed) == 0 {
+		return done, err
+	}
+	release := func() { // the claim goes back, the attempt is counted so a dead endpoint is visible
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		ids := make([]int64, len(toEmbed))
+		for i, e := range toEmbed {
+			ids[i] = e.id
+		}
+		_ = pgx.BeginFunc(rctx, s.Pool, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(rctx, `SELECT set_config('app.role', 'embedder', true)`); err != nil {
+				return err
+			}
+			_, err := tx.Exec(rctx, `UPDATE projection_events SET attempts = attempts + 1, claimed_until = NULL, claim_token = NULL WHERE id = ANY($1::bigint[]) AND claim_token = $2 AND processed_at IS NULL`, ids, token)
+			return err
+		})
+	}
+	// step 2: embed, with no transaction and no connection held. Memory texts go in one call: a failure there is the endpoint's.
+	// Chunks go through embedEach, so one chunk the embedder cannot take does not keep every other event pending.
+	vecs := make([][]float32, len(toEmbed))
+	fails := make([]embedFail, len(toEmbed))
+	var memIdx, chunkIdx []int
+	var memTexts, chunkTexts []string
+	for i, e := range toEmbed {
+		if e.kind == "memory" {
+			memIdx, memTexts = append(memIdx, i), append(memTexts, e.text)
+		} else {
+			chunkIdx, chunkTexts = append(chunkIdx, i), append(chunkTexts, cutUTF8(e.text, cmi.MaxIndexTextBytes))
+		}
+	}
+	if len(memTexts) > 0 {
+		mv, err := s.Embedder.Embed(ctx, memTexts)
+		if err == nil && len(mv) != len(memTexts) {
+			err = errors.New("the embedder returned the wrong number of vectors")
+		}
+		if err != nil {
+			release()
+			return done, err
+		}
+		for j, i := range memIdx {
+			vecs[i] = mv[j]
+		}
+	}
+	if len(chunkTexts) > 0 {
+		cv, cr, err := s.embedEach(ctx, chunkTexts)
+		if err != nil {
+			release()
+			return done, err
+		}
+		for j, i := range chunkIdx {
+			vecs[i], fails[i] = cv[j], cr[j]
+		}
+	}
+	// step 3: write, under the guards
+	err = pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT set_config('app.role', 'embedder', true)`); err != nil {
 			return err
 		}
-		n = len(events)
-		return nil
+		b := &pgx.Batch{}
+		for i, e := range toEmbed {
+			if e.kind == "memory" {
+				b.Queue(`UPDATE memory_records SET embedding = $2, embedding_model = $3 WHERE id = $1 AND version = $4 AND erasure_id IS NULL AND status = 'active'`, e.objectID, vecs[i], model, e.version)
+			} else if vecs[i] == nil { // a chunk the embedder did not take: recorded, its event is done, the backfill retries a transient one
+				text := e.text
+				s.queueChunkEmbedding(b, e.objectID, e.seq, nil, fails[i], model, &text)
+			} else {
+				b.Queue(`UPDATE knowledge_chunks c SET embedding = $3, embedding_model = $4, embed_error = NULL, embed_error_model = NULL, embed_attempts = 0, embed_retry_at = NULL
+					FROM knowledge_documents d WHERE c.document_id = $1 AND c.seq = $2 AND d.id = c.document_id AND d.revision = $5 AND c.index_text = $6
+					AND d.erasure_id IS NULL AND d.status IN ('active', 'superseded')`, e.objectID, e.seq, vecs[i], model, e.version, e.text)
+			}
+			// an event an erasure retired meanwhile keeps its reason; one another worker re-claimed after the lease ran out is theirs
+			b.Queue(`UPDATE projection_events SET processed_at = now(), attempts = attempts + 1 WHERE id = $1 AND processed_at IS NULL AND claim_token = $2`, e.id, token)
+		}
+		return tx.SendBatch(ctx, b).Close()
 	})
-	return n, err
+	if err != nil {
+		release()
+		return done, err
+	}
+	return done + len(toEmbed), nil
 }

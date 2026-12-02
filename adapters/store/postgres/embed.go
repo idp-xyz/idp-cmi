@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
@@ -40,18 +41,18 @@ func (s *Store) BackfillEmbeddings(ctx context.Context, limit int) (int, error) 
 		limit = 100
 	}
 	model := s.Embedder.Model()
-	n := 0
+	type row struct {
+		id      string
+		seq     int
+		text    string
+		version int // memory rows: the version the text was read at
+	}
+	var mem, chunks []row
+	// step 1: read, in a short transaction (D80)
 	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SELECT set_config('app.role', 'embedder', true)`); err != nil {
 			return err
 		}
-		type row struct {
-			id      string
-			seq     int
-			text    string
-			version int // memory rows: the version the text was read at
-		}
-		var mem, chunks []row
 		ceiling := sensitivityRankSQL("coalesce(tp.external_model_ceiling, 'internal')")
 		rows, err := tx.Query(ctx, `SELECT m.id::text, m.content, m.version FROM memory_records m LEFT JOIN tenant_policies tp ON tp.tenant_id = m.tenant_id
 			WHERE m.status = 'active' AND m.erasure_id IS NULL AND (m.embedding IS NULL OR m.embedding_model IS DISTINCT FROM $1) AND `+sensitivityRankSQL("m.sensitivity")+` <= `+ceiling+` ORDER BY m.created_at LIMIT $2`, model, limit)
@@ -84,48 +85,56 @@ func (s *Store) BackfillEmbeddings(ctx context.Context, limit int) (int, error) 
 			chunks = append(chunks, r)
 		}
 		rows.Close()
-		if err := rows.Err(); err != nil {
-			return err
+		return rows.Err()
+	})
+	if err != nil || len(mem)+len(chunks) == 0 {
+		return 0, err
+	}
+	// step 2: embed, with no transaction and no connection held
+	var memVecs, chunkVecs [][]float32
+	var chunkFails []embedFail
+	if len(mem) > 0 {
+		texts := make([]string, len(mem))
+		for i, r := range mem {
+			texts[i] = r.text
 		}
-		if len(mem)+len(chunks) == 0 {
-			return nil
+		if memVecs, err = s.Embedder.Embed(ctx, texts); err != nil {
+			return 0, err
+		}
+		if len(memVecs) != len(mem) {
+			return 0, errors.New("the embedder returned the wrong number of vectors")
+		}
+	}
+	if len(chunks) > 0 { // a chunk the embedder cannot take is skipped with its reason, and the others go on
+		texts := make([]string, len(chunks))
+		for i, r := range chunks {
+			texts[i] = cutUTF8(r.text, cmi.MaxIndexTextBytes) // rows written before the bound existed
+		}
+		if chunkVecs, chunkFails, err = s.embedEach(ctx, texts); err != nil {
+			return 0, err
+		}
+	}
+	// step 3: write, in a short transaction, each row only if it still is what was embedded
+	err = pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT set_config('app.role', 'embedder', true)`); err != nil {
+			return err
 		}
 		b := &pgx.Batch{}
-		if len(mem) > 0 {
-			texts := make([]string, len(mem))
-			for i, r := range mem {
-				texts[i] = r.text
-			}
-			vecs, err := s.Embedder.Embed(ctx, texts)
-			if err != nil {
-				return err
-			}
-			for i, r := range mem {
-				// guarded by the version read and by the erasure barrier: the projection runs beside this loop (D79) and a row that moved on
-				// while the embedder worked is the projection's, not a stale vector's
-				b.Queue(`UPDATE memory_records SET embedding = $2, embedding_model = $3 WHERE id = $1 AND version = $4 AND erasure_id IS NULL`, r.id, vecs[i], model, r.version)
-			}
+		for i, r := range mem {
+			// guarded by the version read and by the erasure barrier: the projection runs beside this loop (D79) and a row that moved on
+			// while the embedder worked is the projection's, not a stale vector's
+			b.Queue(`UPDATE memory_records SET embedding = $2, embedding_model = $3 WHERE id = $1 AND version = $4 AND erasure_id IS NULL AND status = 'active'`, r.id, memVecs[i], model, r.version)
 		}
-		if len(chunks) > 0 { // a chunk the embedder cannot take is skipped with its reason, and the others go on
-			texts := make([]string, len(chunks))
-			for i, r := range chunks {
-				texts[i] = cutUTF8(r.text, cmi.MaxIndexTextBytes) // rows written before the bound existed
-			}
-			vecs, fails, err := s.embedEach(ctx, texts)
-			if err != nil {
-				return err
-			}
-			for i, r := range chunks {
-				s.queueChunkEmbedding(b, r.id, r.seq, vecs[i], fails[i], model, &r.text)
-			}
+		for i, r := range chunks {
+			text := r.text
+			s.queueChunkEmbedding(b, r.id, r.seq, chunkVecs[i], chunkFails[i], model, &text)
 		}
-		if err := tx.SendBatch(ctx, b).Close(); err != nil {
-			return err
-		}
-		n = len(mem) + len(chunks)
-		return nil
+		return tx.SendBatch(ctx, b).Close()
 	})
-	return n, err
+	if err != nil {
+		return 0, err
+	}
+	return len(mem) + len(chunks), nil
 }
 
 // queueChunkEmbedding queues what an embedding attempt of one chunk leaves: the vector (clearing any earlier failure), a
@@ -136,7 +145,8 @@ func (s *Store) queueChunkEmbedding(b *pgx.Batch, doc string, seq int, vec []flo
 	// no vector of this model is there yet; otherwise the projection owns the row now. The projection passes nil (it read the row in its own transaction)
 	guard, args := "", func(a ...any) []any { return a }
 	if ifText != nil {
-		guard = ` AND index_text = $%d AND (embedding IS NULL OR embedding_model IS DISTINCT FROM $%d)`
+		guard = ` AND index_text = $%d AND (embedding IS NULL OR embedding_model IS DISTINCT FROM $%d)
+			AND EXISTS (SELECT 1 FROM knowledge_documents d WHERE d.id = knowledge_chunks.document_id AND d.erasure_id IS NULL AND d.status IN ('active', 'superseded'))`
 		args = func(a ...any) []any { return append(a, *ifText, model) }
 	}
 	with := func(q string, n int) string { // n: how many parameters q has
