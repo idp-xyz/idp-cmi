@@ -1051,6 +1051,7 @@ R04、R05 在评测测试（`TestRetrievalOnTheLargeSet`、`TestRetrievalOnTheHe
 | R605 | migration: of two legacy erasures of a subject only one holds the HMAC | `TestH6MigrationScrubsAndBackfillsLegacyErasures` |
 | R606 | migration: the audit keeps no reason of an erasure request | `TestH6MigrationScrubsAndBackfillsLegacyErasures` |
 | R607 | migration: the audit keeps no reason of a member's delete | `TestH6MigrationScrubsAndBackfillsLegacyErasures` |
+| R608 | a redacted package loses the excerpts of every item, not only of a find's | `TestH6ARedactedPackageHoldsNoExcerptOfAnyKind` |
 
 **KB5（D81）：R365 到 R459**，2026-12-02 逐行在隔离的副本里删掉那一处控制、跑对应的测试、看到它失败（`tests/integration/kb5_*_test.go` 与 `internal/kbzip/kbzip_test.go`）；删除是把条件换成恒真或恒假、把语句换成什么也不做，换完要能编译。**两处原来的行被取消**：「已经完成的条目重启后不再做」与「擦除请求人时删他任务的条目」——前者由 `outcomeOf`（已有原件的版本直接得出结果）单独也保证幂等，后者由删任务行时的 `ON DELETE CASCADE` 兜底，各自删掉都不会让任何测试失败，所以不算控制。并发的相同上传那一行（库行的 `FOR UPDATE`）靠竞态失败，用 `-count=8` 跑。没有测试的控制：`dedupe` 里「规范版本没有被擦除」的条件（被擦除的版本同时是 revoked，已被状态条件挡住）、`findOrphan`（重启后找回崩溃前建好的版本，要在两个事务之间杀进程才造得出来）、导入失败的条目撤回它的半份版本。
 
@@ -1136,3 +1137,7 @@ R04、R05 在评测测试（`TestRetrievalOnTheLargeSet`、`TestRetrievalOnTheHe
 6. **小项**：迁移 0023 把审计里旧的 `erasure.request` 的理由换成摘要、`memory.revoke_own` 的理由去掉；没做完的旧主体擦除（以及已完成的）在迁移里算出 HMAC（纯 SQL 的 HMAC，不需要扩展；同一主体有两条时只有最新的一条没失败的持有，满足唯一索引），所以它们也有屏障与唯一性；擦除的理由不再作为 `purpose` 送给 PDP（固定是 `erasure`，`pdp.deny` 审计里不再存理由）；主体擦除还清他自己在 CMI 审计里写的自由文字（`memory.share`、`memory.transition`、`knowledge.revoke`、`memory.revoke`、`memory.revoke_own` 的 `reason`）。
 
 **没有单独一行的控制**：迁移里给旧擦除建 `tenant_keys` 的那句（没有它，HMAC 的那一行就是红的，所以由 R604 一并覆盖）。
+
+### D82 补记二：脱敏的包不留任何摘录（2026-12-02，决策人委托维护方决定；改了补记第 2 条的取舍）
+
+补记第 2 条留着读（read）与解析（resolve）的摘录，理由是"能读文档的人本来就读得到"。这个理由不够：会话删除或同事被擦除之后，成员本人还在，包还以 `requested_by` 连着他，包里的摘录记着**他读了哪些文档的哪些段落**，这是关于他的行为数据，只是少了提问。**改为：每一个被脱敏的包——HOST 路由、主体擦除、条目擦除（D20）——所有条目的 `excerpt` 都换成 `[erased]`，`hits` 与 `hitCount` 去掉**，只留 id、`ref`、计数等包的结构，摘要照旧换成脱敏后文档的摘要；脱敏的包只是"返回过哪些条目 id"的索引，不是文本。新增测试：读的包与解析的包各经 HOST 路由与主体擦除脱敏，包里没有摘录的文字，条目 id 仍在 `item_refs` 里；删除表 R608。条目的 `title`、`locator` 里的章节名等其余字段不动（本决定只清摘录）。

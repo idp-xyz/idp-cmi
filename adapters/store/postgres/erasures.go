@@ -1019,6 +1019,7 @@ func (s *Store) redactPackages(ctx context.Context, tx pgx.Tx, e *Erasure, n *in
 		if p.consulted {
 			doc["query"] = Erased
 		}
+		eraseSought(doc) // D82: a redacted package holds no excerpt of any item
 		raw, err := canonical.Canonical(doc)
 		if err != nil {
 			return err

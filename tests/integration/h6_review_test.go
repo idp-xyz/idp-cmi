@@ -383,3 +383,49 @@ func TestH6MigrationScrubsAndBackfillsLegacyErasures(t *testing.T) {
 		t.Fatalf("%d %v", st, out)
 	}
 }
+
+// A redacted package is an index of the item ids that came back, not text: the member still exists after a deleted conversation or an erased
+// colleague's packages, and the passages they read are data about them (ADR-0001 D82, the supplement's change to item 2).
+func TestH6ARedactedPackageHoldsNoExcerptOfAnyKind(t *testing.T) {
+	e := h6Env(t)
+	kbSources(e)
+	d := e.must(201, "POST", "/api/v1/knowledge/documents", "alice", kbDoc("handbook", "handbook://depot", "", "The harbour depot closes at 17:30 sharp on weekdays. Parcels wait nine days."))
+	e.must(201, "POST", "/v1/memory/records", "bob", memory("orders", "order:1", "subject", "carol", "Carol collects parcels at the harbour depot, gate ZULU-77.", "internal", e.now))
+	mk := func(who string) (read, resolve map[string]any) {
+		read = e.must(200, "POST", "/v1/context/read", who, map[string]any{"documentId": d["documentId"], "purpose": "p"})
+		resolve = e.must(200, "POST", "/v1/context/resolve", who, map[string]any{"query": "harbour depot parcels", "purpose": "p"})
+		if len(items(read)) == 0 || len(items(resolve)) == 0 {
+			t.Fatalf("setup: %v %v", items(read), items(resolve))
+		}
+		return
+	}
+	conn := e.ownerConn()
+	holdsText := func(id string) bool {
+		var n int
+		if err := conn.QueryRow(context.Background(), `SELECT count(*) FROM context_packages WHERE id = $1 AND (document LIKE '%17:30%' OR document LIKE '%harbour%' OR document LIKE '%ZULU-77%' OR document LIKE '%nine days%' OR document LIKE '%"hits"%')`, id).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n > 0
+	}
+	cr, cs := mk("carol")
+	dr, ds := mk("dan")
+	// the items are still there, as ids
+	if st, out := hostRedact(e, "hostsvc", map[string]any{"packageIds": []string{cr["packageId"].(string), cs["packageId"].(string)}, "runRefs": []string{}}); st != 200 {
+		t.Fatalf("%d %v", st, out)
+	}
+	for _, p := range []map[string]any{cr, cs} {
+		if holdsText(p["packageId"].(string)) {
+			t.Fatalf("HOST's redaction keeps text of a %v package", p["package"].(map[string]any)["purpose"])
+		}
+		var refs string
+		if err := conn.QueryRow(context.Background(), `SELECT item_refs::text FROM context_packages WHERE id = $1`, p["packageId"]).Scan(&refs); err != nil || refs == "[]" {
+			t.Fatalf("the item ids are gone: %s %v", refs, err)
+		}
+	}
+	e.purged(map[string]any{"subject": "dan", "reason": "left"})
+	for _, p := range []map[string]any{dr, ds} {
+		if holdsText(p["packageId"].(string)) {
+			t.Fatal("a subject's erasure keeps text of a read or resolve package")
+		}
+	}
+}

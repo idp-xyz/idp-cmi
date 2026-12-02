@@ -175,29 +175,31 @@ func (s *Store) redactPackageText(ctx context.Context, tenant, id string) (bool,
 	return found, err
 }
 
-// hasSought says an item of the package still carries what a find looked for.
+// hasSought says an item of the package still carries an excerpt.
 func hasSought(doc map[string]any) bool {
 	items, _ := doc["items"].([]any)
 	for _, it := range items {
-		if m, ok := it.(map[string]any); ok && (m["match"] == "exact" || m["hits"] != nil || m["hitCount"] != nil) && m["excerpt"] != Erased {
+		if m, ok := it.(map[string]any); ok && (m["excerpt"] != nil && m["excerpt"] != Erased || m["hits"] != nil || m["hitCount"] != nil) {
 			return true
 		}
 	}
 	return false
 }
 
-// eraseSought removes from the items of a find the window of text around each hit and where in it the hits are: the text sought is
-// excerpt[offset : offset+length], so keeping either keeps the question (D82). The excerpts of a read or a resolve stay: they are
-// text of the document or the memory at the place that was read, which whoever may read the document can still read, and what was
-// asked for (the query, the purpose) is gone.
+// eraseSought leaves a redacted package an index of the item ids that came back, not text (D82): every item loses its excerpt, and the
+// hits and their count. For a find the excerpt and hits are the sought text (excerpt[offset:offset+length]); for a read or a resolve they
+// are the passages the member looked at, and the member is still there after a deleted conversation or an erased colleague, still linked
+// to the package by requested_by: which passages of which documents they read is data about them. The ids, refs and counts stay.
 func eraseSought(doc map[string]any) {
 	items, _ := doc["items"].([]any)
 	for _, it := range items {
 		m, ok := it.(map[string]any)
-		if !ok || !(m["match"] == "exact" || m["hits"] != nil || m["hitCount"] != nil) {
+		if !ok {
 			continue
 		}
-		m["excerpt"] = Erased
+		if _, has := m["excerpt"]; has {
+			m["excerpt"] = Erased
+		}
 		delete(m, "hits")
 		delete(m, "hitCount")
 	}
