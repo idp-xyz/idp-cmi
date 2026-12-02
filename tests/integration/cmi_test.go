@@ -91,6 +91,31 @@ var profile = identity.Profile{Issuer: "idp-cmi-it", Audience: "idp-cmi", Tenant
 
 const devSecret = "integration-test-secret-at-least-32-bytes-long"
 
+// leakProbe is one place plaintext could stay after an erasure and the statement that finds it.
+type leakProbe struct{ table, column, sql string }
+
+// erasureLeakProbes finds the erased text itself: the whole secret ("9981-ZULU", a four-digit number is not a secret: it turns up in
+// random identifiers and scores, which made the first form of this check fail about once in fifty runs), the word that is the secret's
+// lexeme in a search vector, and the title. Every probe names the row, the column and the times there are.
+func erasureLeakProbes(secret, lexeme, title string) []leakProbe {
+	like := "'%" + secret + "%'"
+	lex := "'%" + lexeme + "%'"
+	t := "'%" + title + "%'"
+	snippet := func(col string) string {
+		return " ...' || substr(" + col + ", greatest(strpos(" + col + ", '" + secret + "') - 30, 1), 70) || '..."
+	}
+	return []leakProbe{
+		{"memory_records", "content", `SELECT id::text, 'content', created_at::text, 'erasure_id=' || coalesce(erasure_id::text, 'NULL') || ' status=' || status || ' version=' || version FROM memory_records WHERE content LIKE ` + like},
+		{"memory_records", "structured", `SELECT id::text, 'structured', created_at::text, 'erasure_id=' || coalesce(erasure_id::text, 'NULL') || ' status=' || status FROM memory_records WHERE structured::text LIKE ` + like},
+		{"memory_records", "search", `SELECT id::text, 'search', created_at::text, 'erasure_id=' || coalesce(erasure_id::text, 'NULL') || ' status=' || status FROM memory_records WHERE search::text LIKE ` + lex},
+		{"knowledge_chunks", "content", `SELECT document_id::text || '#' || seq, 'content', '', 'embedding_model=' || coalesce(embedding_model, 'NULL') FROM knowledge_chunks WHERE content LIKE ` + like},
+		{"knowledge_chunks", "search", `SELECT document_id::text || '#' || seq, 'search', '', 'embedding_model=' || coalesce(embedding_model, 'NULL') FROM knowledge_chunks WHERE search::text LIKE ` + lex},
+		{"knowledge_documents", "title", `SELECT id::text, 'title', created_at::text, 'erasure_id=' || coalesce(erasure_id::text, 'NULL') || ' status=' || status || ' revision=' || revision FROM knowledge_documents WHERE title LIKE ` + t},
+		{"context_packages", "document", `SELECT id::text, 'document', created_at::text, 'requested_by=' || requested_by || ' expires_at=' || expires_at::text || '` + snippet("document") + `' FROM context_packages WHERE document LIKE ` + like},
+		{"audit_events", "detail", `SELECT id::text, 'detail', at::text, 'action=' || action || ' resource_id=' || coalesce(resource_id, 'NULL') || ' subject=' || subject || '` + snippet("detail::text") + `' FROM audit_events WHERE detail::text LIKE ` + like},
+	}
+}
+
 func newEnv(t *testing.T) *env {
 	t.Helper()
 	ownerURL, serviceURL := scratchDB(t)
@@ -836,7 +861,7 @@ func TestCMIEndToEnd(t *testing.T) {
 		if got := e.must(200, "GET", "/api/v1/knowledge/documents/"+doc["documentId"].(string), "alice", nil); got["title"] != "[erased]" || got["status"] != "revoked" {
 			t.Fatalf("%v", got)
 		}
-		if its := items(e.must(200, "POST", "/v1/context/resolve", "alice", map[string]any{"query": "private gate code customer"})); strings.Contains(fmt.Sprint(its), "9981") {
+		if its := items(e.must(200, "POST", "/v1/context/resolve", "alice", map[string]any{"query": "private gate code customer"})); strings.Contains(fmt.Sprint(its), "9981-ZULU") {
 			t.Fatalf("erased content still resolves: %v", its)
 		}
 		if got := e.must(200, "GET", "/v1/context/packages/"+pkg["packageId"].(string), "carol", nil); got["stale"] != true || got["redacted"] != false {
@@ -857,7 +882,7 @@ func TestCMIEndToEnd(t *testing.T) {
 				t.Fatalf("%s: %v", d, dm)
 			}
 		}
-		if p2 := e.must(200, "GET", "/v1/context/packages/"+pkg["packageId"].(string), "carol", nil); p2["redacted"] != true || strings.Contains(fmt.Sprint(p2["package"]), "9981") {
+		if p2 := e.must(200, "GET", "/v1/context/packages/"+pkg["packageId"].(string), "carol", nil); p2["redacted"] != true || strings.Contains(fmt.Sprint(p2["package"]), "9981-ZULU") {
 			t.Fatalf("%v", p2)
 		}
 		if ev := e.must(200, "GET", "/v1/entities/customer/carol-7001", "alice", nil); len(ev["records"].([]any))+len(ev["documents"].([]any)) != 0 {
@@ -865,16 +890,7 @@ func TestCMIEndToEnd(t *testing.T) {
 		}
 		// nothing in the database still carries the plaintext (the service role's own view); a leak names the table, the row, the column
 		// and the times there are, so that the writer can be found
-		leakProbes := []struct{ table, column, sql string }{
-			{"memory_records", "content", `SELECT id::text, 'content', created_at::text, 'erasure_id=' || coalesce(erasure_id::text, 'NULL') || ' status=' || status || ' version=' || version FROM memory_records WHERE content LIKE '%9981%'`},
-			{"memory_records", "structured", `SELECT id::text, 'structured', created_at::text, 'erasure_id=' || coalesce(erasure_id::text, 'NULL') || ' status=' || status FROM memory_records WHERE structured::text LIKE '%9981%'`},
-			{"memory_records", "search", `SELECT id::text, 'search', created_at::text, 'erasure_id=' || coalesce(erasure_id::text, 'NULL') || ' status=' || status FROM memory_records WHERE search::text LIKE '%9981%'`},
-			{"knowledge_chunks", "content", `SELECT document_id::text || '#' || seq, 'content', '', 'embedding_model=' || coalesce(embedding_model, 'NULL') FROM knowledge_chunks WHERE content LIKE '%9981%'`},
-			{"knowledge_chunks", "search", `SELECT document_id::text || '#' || seq, 'search', '', 'embedding_model=' || coalesce(embedding_model, 'NULL') FROM knowledge_chunks WHERE search::text LIKE '%9981%'`},
-			{"knowledge_documents", "title", `SELECT id::text, 'title', created_at::text, 'erasure_id=' || coalesce(erasure_id::text, 'NULL') || ' status=' || status || ' revision=' || revision FROM knowledge_documents WHERE title LIKE '%Gate 7001%'`},
-			{"context_packages", "document", `SELECT id::text, 'document', created_at::text, 'requested_by=' || requested_by || ' expires_at=' || expires_at::text FROM context_packages WHERE document LIKE '%9981%'`},
-			{"audit_events", "detail", `SELECT id::text, 'detail', at::text, 'action=' || action || ' resource_id=' || coalesce(resource_id, 'NULL') || ' subject=' || subject FROM audit_events WHERE detail::text LIKE '%9981%'`},
-		}
+		leakProbes := erasureLeakProbes("9981-ZULU", "zulu", "Gate 7001")
 		var leaked []string
 		if err := e.store.InTenant(context.Background(), e.tenantA, func(tx pgx.Tx) error {
 			for _, p := range leakProbes {
@@ -1438,4 +1454,43 @@ func TestCMIEndToEnd(t *testing.T) {
 			t.Fatalf("policy leaked across tenants: %v", pol)
 		}
 	})
+}
+
+// The erasure check looks for the secret, not for four digits: a package whose random identifier happens to hold "9981" is no leak.
+func TestTheErasureProbesAreNotFooledByARandomIdentifier(t *testing.T) {
+	e := newEnv(t)
+	kbSources(e)
+	ownerExec(t, e.ownerURL, `INSERT INTO context_packages (id, tenant_id, requested_by, digest, document, item_refs, expires_at)
+		VALUES ('5cd0b194-22df-4cdc-9981-362c65fe4a36', $1, 'carol', 'sha256:x', '{"packageId":"5cd0b194-22df-4cdc-9981-362c65fe4a36","score":0.99812}', '[]', now() + interval '1 hour')`, e.tenantA)
+	run := func(probes []leakProbe) (n int) {
+		if err := e.store.InTenant(context.Background(), e.tenantA, func(tx pgx.Tx) error {
+			for _, p := range probes {
+				rows, err := tx.Query(context.Background(), p.sql)
+				if err != nil {
+					return err
+				}
+				for rows.Next() {
+					n++
+				}
+				rows.Close()
+				if err := rows.Err(); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if n := run(erasureLeakProbes("9981", "9981", "nothing-like-this")); n != 1 {
+		t.Fatalf("the four digits alone are found in a package that holds none of the secret: %d", n)
+	}
+	if n := run(erasureLeakProbes("9981-ZULU", "zulu", "Gate 7001")); n != 0 {
+		t.Fatalf("the secret is not in that package: %d", n)
+	}
+	ownerExec(t, e.ownerURL, `UPDATE context_packages SET document = '{"excerpt":"the code is 9981-ZULU"}'`)
+	if n := run(erasureLeakProbes("9981-ZULU", "zulu", "Gate 7001")); n != 1 {
+		t.Fatalf("the secret is found where it is: %d", n)
+	}
 }
