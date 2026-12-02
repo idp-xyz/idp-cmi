@@ -863,19 +863,44 @@ func TestCMIEndToEnd(t *testing.T) {
 		if ev := e.must(200, "GET", "/v1/entities/customer/carol-7001", "alice", nil); len(ev["records"].([]any))+len(ev["documents"].([]any)) != 0 {
 			t.Fatalf("%v", ev)
 		}
-		// nothing in the database still carries the plaintext (the service role's own view)
-		var leaks int
+		// nothing in the database still carries the plaintext (the service role's own view); a leak names the table, the row, the column
+		// and the times there are, so that the writer can be found
+		leakProbes := []struct{ table, column, sql string }{
+			{"memory_records", "content", `SELECT id::text, 'content', created_at::text, 'erasure_id=' || coalesce(erasure_id::text, 'NULL') || ' status=' || status || ' version=' || version FROM memory_records WHERE content LIKE '%9981%'`},
+			{"memory_records", "structured", `SELECT id::text, 'structured', created_at::text, 'erasure_id=' || coalesce(erasure_id::text, 'NULL') || ' status=' || status FROM memory_records WHERE structured::text LIKE '%9981%'`},
+			{"memory_records", "search", `SELECT id::text, 'search', created_at::text, 'erasure_id=' || coalesce(erasure_id::text, 'NULL') || ' status=' || status FROM memory_records WHERE search::text LIKE '%9981%'`},
+			{"knowledge_chunks", "content", `SELECT document_id::text || '#' || seq, 'content', '', 'embedding_model=' || coalesce(embedding_model, 'NULL') FROM knowledge_chunks WHERE content LIKE '%9981%'`},
+			{"knowledge_chunks", "search", `SELECT document_id::text || '#' || seq, 'search', '', 'embedding_model=' || coalesce(embedding_model, 'NULL') FROM knowledge_chunks WHERE search::text LIKE '%9981%'`},
+			{"knowledge_documents", "title", `SELECT id::text, 'title', created_at::text, 'erasure_id=' || coalesce(erasure_id::text, 'NULL') || ' status=' || status || ' revision=' || revision FROM knowledge_documents WHERE title LIKE '%Gate 7001%'`},
+			{"context_packages", "document", `SELECT id::text, 'document', created_at::text, 'requested_by=' || requested_by || ' expires_at=' || expires_at::text FROM context_packages WHERE document LIKE '%9981%'`},
+			{"audit_events", "detail", `SELECT id::text, 'detail', at::text, 'action=' || action || ' resource_id=' || coalesce(resource_id, 'NULL') || ' subject=' || subject FROM audit_events WHERE detail::text LIKE '%9981%'`},
+		}
+		var leaked []string
 		if err := e.store.InTenant(context.Background(), e.tenantA, func(tx pgx.Tx) error {
-			return tx.QueryRow(context.Background(), `SELECT (SELECT count(*) FROM memory_records WHERE content LIKE '%9981%' OR structured::text LIKE '%9981%' OR search::text LIKE '%9981%')
-				+ (SELECT count(*) FROM knowledge_chunks WHERE content LIKE '%9981%' OR search::text LIKE '%9981%')
-				+ (SELECT count(*) FROM knowledge_documents WHERE title LIKE '%Gate 7001%')
-				+ (SELECT count(*) FROM context_packages WHERE document LIKE '%9981%')
-				+ (SELECT count(*) FROM audit_events WHERE detail::text LIKE '%9981%')`).Scan(&leaks)
+			for _, p := range leakProbes {
+				rows, err := tx.Query(context.Background(), p.sql)
+				if err != nil {
+					return err
+				}
+				for rows.Next() {
+					var id, col, at, extra string
+					if err := rows.Scan(&id, &col, &at, &extra); err != nil {
+						rows.Close()
+						return err
+					}
+					leaked = append(leaked, fmt.Sprintf("%s.%s id=%s created/at=%s %s", p.table, col, id, at, extra))
+				}
+				rows.Close()
+				if err := rows.Err(); err != nil {
+					return err
+				}
+			}
+			return nil
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if leaks != 0 {
-			t.Fatalf("%d rows still carry the erased plaintext", leaks)
+		if len(leaked) != 0 {
+			t.Fatalf("%d rows still carry the erased plaintext (erasure %v, purge done at %v, test clock %s):\n  %s", len(leaked), er["erasureId"], got["updatedAt"], time.Now().Format(time.RFC3339Nano), strings.Join(leaked, "\n  "))
 		}
 		if n := len(e.must(200, "GET", "/api/v1/erasures", "erin", nil)["erasures"].([]any)); n != 0 {
 			t.Fatalf("erasures leaked: %d", n)
