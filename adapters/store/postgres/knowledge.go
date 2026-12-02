@@ -81,9 +81,9 @@ var docCols = `d.id::text, s.name, d.uri, CASE WHEN d.erasure_id IS NULL THEN d.
 	"coalesce(d.original_media_type, ''), coalesce(d.original_byte_size, 0), coalesce(d.original_sha256, ''), " + ingestSQL + ", " + aliasesSQL + ", " + dupInfoSQL
 
 // readerSees is the visibility of the document row r for the reader the transaction was bound to (bindView: app.v_subject, app.v_roles,
-// app.v_rank): the ceiling and the ACL of D7. A statement that was not bound (an administrator's list) sees everything.
+// app.v_rank): the ceiling and the ACL of D7. A statement that was not bound sees nothing (it fails closed).
 func readerSees(r string) string {
-	return `(nullif(current_setting('app.v_rank', true), '') IS NULL OR (
+	return `(nullif(current_setting('app.v_rank', true), '') IS NOT NULL AND (
 		(CASE ` + r + `.sensitivity WHEN 'public' THEN 0 WHEN 'internal' THEN 1 WHEN 'confidential' THEN 2 ELSE 3 END) <= nullif(current_setting('app.v_rank', true), '')::int
 		AND ((cardinality(` + r + `.acl_subjects) = 0 AND cardinality(` + r + `.acl_roles) = 0) OR current_setting('app.v_subject', true) = ANY(` + r + `.acl_subjects)
 			OR ` + r + `.acl_roles && string_to_array(coalesce(current_setting('app.v_roles', true), ''), E'\x1f'))))`
@@ -378,6 +378,9 @@ func (s *Store) resolveBase(ctx context.Context, tx pgx.Tx, tenant string, src *
 func (s *Store) GetDocument(ctx context.Context, tenant, id string, v Visibility) (*cmi.Document, error) {
 	var out *cmi.Document
 	err := s.InTenant(ctx, tenant, func(tx pgx.Tx) (err error) {
+		if err := bindView(ctx, tx, v); err != nil {
+			return err
+		}
 		out, err = scanDoc(tx.QueryRow(ctx, `SELECT `+docCols+` FROM knowledge_documents d JOIN sources s ON s.id = d.source_id WHERE d.id = $1`, id))
 		if err != nil {
 			return err
@@ -423,6 +426,9 @@ func (s *Store) ListDocuments(ctx context.Context, tenant string, v Visibility, 
 	}
 	out := []cmi.Document{}
 	err := s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
+		if err := bindView(ctx, tx, v); err != nil {
+			return err
+		}
 		if base != "" {
 			if err := auditPersonalBase(ctx, tx, tenant, v, base, "list"); err != nil {
 				return err
@@ -612,9 +618,22 @@ func (s *Store) ListMemberDocuments(ctx context.Context, tenant string, v Visibi
 // cannot read, or in a base the caller cannot write, is not found. A stale If-Match is a conflict, as on the
 // administrator's route.
 func (s *Store) RevokeMemberDocument(ctx context.Context, tenant, id, reason string, v Visibility, ifMatch int) (*cmi.Document, error) {
+	return s.revokeMember(ctx, tenant, id, reason, v, ifMatch, nil)
+}
+
+// RevokeMemberDocumentFenced is RevokeMemberDocument for what an import entry made: it withdraws only while the job is still the
+// worker's and the entry has no outcome (ErrLeaseLost otherwise).
+func (s *Store) RevokeMemberDocumentFenced(ctx context.Context, tenant, id, reason string, v Visibility, f *LeaseFence) (*cmi.Document, error) {
+	return s.revokeMember(ctx, tenant, id, reason, v, 0, f)
+}
+
+func (s *Store) revokeMember(ctx context.Context, tenant, id, reason string, v Visibility, ifMatch int, fence *LeaseFence) (*cmi.Document, error) {
 	var out *cmi.Document
 	err := s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
 		if err := bindView(ctx, tx, v); err != nil {
+			return err
+		}
+		if err := fence.holds(ctx, tx); err != nil {
 			return err
 		}
 		var name string

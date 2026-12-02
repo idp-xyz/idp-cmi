@@ -234,8 +234,37 @@ func (a *API) projection() (int, float64, error) {
 }
 
 // DefaultImportBytesInFlight bounds the bytes of import archives being received at once (D81), separately from the originals'.
-const DefaultImportBytesInFlight = 512 << 20
+const DefaultImportBytesInFlight = 256 << 20
 
 // DefaultImportTransferTimeout is how long one import upload may take: shorter than an original's, because an archive is held in memory
 // and a slow sender holds its share of the budget the whole time.
 const DefaultImportTransferTimeout = 5 * time.Minute
+
+// tenantByteGate is a byteGate that also holds one tenant to half of it (per replica): a tenant that fills its half does not keep
+// another from importing.
+type tenantByteGate struct {
+	mu     sync.Mutex
+	used   int64
+	tenant map[string]int64
+}
+
+func (g *tenantByteGate) acquire(tenant string, n, max int64) (release func(), ok bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.tenant == nil {
+		g.tenant = map[string]int64{}
+	}
+	if g.used+n > max || g.tenant[tenant]+n > max/2 {
+		return nil, false
+	}
+	g.used += n
+	g.tenant[tenant] += n
+	return func() {
+		g.mu.Lock()
+		g.used -= n
+		if g.tenant[tenant] -= n; g.tenant[tenant] <= 0 {
+			delete(g.tenant, tenant)
+		}
+		g.mu.Unlock()
+	}, true
+}

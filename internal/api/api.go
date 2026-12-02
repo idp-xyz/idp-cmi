@@ -88,7 +88,7 @@ type API struct {
 	uploads       uploadGate
 	upBytes       byteGate
 	importUploads uploadGate
-	importBytes   byteGate
+	importBytes   tenantByteGate
 
 	// MaxConcurrentDownloads bounds the downloads of originals at once (0 = DefaultConcurrentDownloads).
 	MaxConcurrentDownloads int

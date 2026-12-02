@@ -957,12 +957,34 @@ R04、R05 在评测测试（`TestRetrievalOnTheLargeSet`、`TestRetrievalOnTheHe
 | R511 | a PDF or Office file for a version on a service that converts nothing is refused (503) | `TestASingleMarkdownUploadDedupesLikeAnImportEntry` |
 | R512 | a text file that is not the supplied text is a 422 `TEXT_MISMATCH` | `TestTheOriginalMustBeTheSuppliedText` / `TestAPendingVersionIsNotGivenAnOriginalThatIsNeverConverted` |
 | R513 | the text file has to equal the supplied text byte for byte | `TestTheOriginalMustBeTheSuppliedText` |
+| R514 | the walk takes no more entries than are allowed | `TestTheDirectoryIsBoundedBeforeItIsParsed` |
+| R515 | the directory is no larger than the bound | `TestTheDirectoryIsBoundedBeforeItIsParsed` |
+| R516 | a base offset is taken only when no header is where the end record says | `TestALyingEndRecordCostsNothing` |
+| R517 | the directory ends exactly where the end record begins | `TestALyingEndRecordCostsNothing` |
+| R518 | the walk has to end at the end of the directory | `TestALyingEndRecordCostsNothing` |
+| R519 | the ZIP64 choice is archive/zip's | `TestAnArchiveWithDataInFrontOfItStillOpens` |
+| R520 | an entry is found from the base offset | `TestAnArchiveWithDataInFrontOfItStillOpens` |
+| R521 | a drive letter is refused | `TestDriveLettersLongPathsAndSurrogatesAreRefused` / `TestImportEntryURIsMatchTheWorkspaceVectors` |
+| R522 | a worker that lost its lease writes no original | `TestALapsedLeaseNeitherWritesNorRevokesAFinishedEntry` |
+| R523 | a worker that lost its lease withdraws nothing | `TestALapsedLeaseNeitherWritesNorRevokesAFinishedEntry` |
+| R524 | the sweeper spares an object younger than an hour | `TestTheSweeperSparesAYoungObjectAndOneWhoseRowAppearedAfterTheListing` |
+| R525 | the sweeper looks for a row once more before it deletes | `TestTheSweeperSparesAYoungObjectAndOneWhoseRowAppearedAfterTheListing` |
+| R526 | a job holds twice its archive | `TestAJobHoldsTwiceItsArchive` |
+| R527 | a job that can never fit the budget fails clearly | `TestAJobThatCanNeverFitTheBudgetFailsClearly` |
+| R528 | the import limits are answered before the body is read | `TestImportLimitsAreAnsweredBeforeTheBodyIsRead` |
+| R529 | an import request needs a length | `TestAnImportRequestWithoutALengthIs411` |
+| R530 | one tenant holds at most half of the import gate | `TestATenantHoldsAtMostHalfTheImportGate` |
+| R531 | a job may run 2 hours and 5 minutes an entry | `TestAJobMayRunTwoHoursAndFiveMinutesAnEntry` |
+| R532 | a version that holds an original never becomes an alias itself | `TestADocumentWithAnOriginalNeverBecomesAnAliasItself` |
+| R533 | a statement not bound to a reader shows no alias names | `TestTheAliasListSurvivesBindingAndIsClosedWithout` |
+| R534 | the answer of an original is bound to its reader | `TestTheAliasListSurvivesBindingAndIsClosedWithout` |
+| R535 | the administrator's document read is bound to the administrator | `TestTheAliasListSurvivesBindingAndIsClosedWithout` |
 
 **KB5（D81）：R365 到 R459**，2026-12-02 逐行在隔离的副本里删掉那一处控制、跑对应的测试、看到它失败（`tests/integration/kb5_*_test.go` 与 `internal/kbzip/kbzip_test.go`）；删除是把条件换成恒真或恒假、把语句换成什么也不做，换完要能编译。**两处原来的行被取消**：「已经完成的条目重启后不再做」与「擦除请求人时删他任务的条目」——前者由 `outcomeOf`（已有原件的版本直接得出结果）单独也保证幂等，后者由删任务行时的 `ON DELETE CASCADE` 兜底，各自删掉都不会让任何测试失败，所以不算控制。并发的相同上传那一行（库行的 `FOR UPDATE`）靠竞态失败，用 `-count=8` 跑。没有测试的控制：`dedupe` 里「规范版本没有被擦除」的条件（被擦除的版本同时是 revoked，已被状态条件挡住）、`findOrphan`（重启后找回崩溃前建好的版本，要在两个事务之间杀进程才造得出来）、导入失败的条目撤回它的半份版本。
 
 ### D81 补记：独立安全评审之后（2026-12-02，决策人委托维护方决定；`kb5` 的第二轮，迁移 0022 未推送、原地修改）
 
-独立评审用探针量出、复现了三处必须修的缺陷和一批应修的缺陷；下面每一条都有先写、先看到失败的测试（`internal/kbzip/kbzip_test.go`、`internal/api/kb5_read_test.go`、`adapters/store/postgres/uri_vectors_test.go`、`tests/integration/kb5_review_test.go`），删除表续到 R513（每一行都在隔离的副本里跑过）。
+独立评审用探针量出、复现了三处必须修的缺陷和一批应修的缺陷；下面每一条都有先写、先看到失败的测试（`internal/kbzip/kbzip_test.go`、`internal/api/kb5_read_test.go`、`adapters/store/postgres/uri_vectors_test.go`、`tests/integration/kb5_review_test.go`），删除表续到 R535（每一行都在隔离的副本里跑过）。
 
 **必须修**：
 1. **经中央目录的内存耗尽**：`kbzip.Open` 在标准库解析目录之前自己读结束记录（以及 ZIP64 的定位记录与记录），**条目数 > 1000、目录大于 `MaxDirectoryBytes`＝1000×(46＋3×1024)＝3 166 000 字节（每条：固定 46 字节，名字、额外字段、注释各按 1024 字节算）、目录的偏移与大小落在文件之外**，都在分配任何东西之前拒收（测试量到拒收一个 6 万条的包分配不到 4 MiB）。压缩包读进**恰好大小**的缓冲（`S3.Get` 按 `Content-Length`，`readArchive` 按请求的长度；没有长度的请求体分段读再合成一个，按两倍预留），不再用会翻倍增长的 `io.ReadAll`。导入工作线程的内存有自己的**字节预算**（`ByteBudget`，缺省 512 MiB，`IDP_CMI_IMPORT_MEMORY_BYTES`）：包的大小加两份一个条目（2×50 MiB）；放不下就把任务放回队列、不花一次尝试。导入上传的预算也与原件的分开（`IDP_CMI_IMPORT_UPLOAD_BYTES`，缺省 512 MiB）。条目的原件用 `BytesBody` 直接存，不再多拷一份。**实测**（`TestMeasureImportPeakHeap`，`KB5_MEASURE=1`）：一个 250 MiB 的合法包（5 个 50 MiB 的 PDF），工作线程在包之外多占的堆峰值缺省 GOGC 下约 500 MiB，设了内存限额时约 400 MiB（测试里的对象存储把包的副本留在进程里，生产里没有这一份，已扣除）。**建议**：开了导入的进程 `GOMEMLIMIT` ＝ 服务自己的稳态堆 ＋ 640 MiB；在 1 GiB 的 pod 里设 `GOMEMLIMIT=900MiB`，并把 `IDP_CMI_IMPORT_UPLOAD_BYTES` 压到 268435456（一个包）。最坏情形（同时在收两个包、在做一个包、在收原件）是 512＋356＋256 MiB，所以 pod 的限额要在 1.5 GiB 以上，或者把这两个预算压低。
@@ -974,6 +996,17 @@ R04、R05 在评测测试（`TestRetrievalOnTheLargeSet`、`TestRetrievalOnTheHe
 **一致性决定（决策人委托维护方决定，2026-12-02）**：单个 Markdown 与文本文件、文件夹上传、zip 导入要有同样的行为，所以直接创建 `POST /v1/knowledge/documents` 接受 `awaitsOriginal: true` 加上调用者给的 `text`（用于 `text/markdown`、`text/plain`）：版本以 pending 等着，带着这份文本（已建索引、不被检索，按导入条目的同一条路径：`PutOriginalOrDuplicate`），随后 `PUT …/original` 要么按同样的规则去重（读得到的规范版本、ACL 与敏感级别相同），要么带着这份文本生效。**原件的字节必须与 `text` 完全一致，否则 422，`error.code` 是 `TEXT_MISMATCH`，版本仍等着**；等 PDF 或 Office 原件的版本在没有配转换的服务上收到这类文件是 503。`awaitsOriginal` 不再要求服务配了转换（那只对 PDF 与 Office 文件有意义，在存原件时判）。配额按导入条目的同一种算法（pending 版本带着文本与原件算在内，成为别名时归还）。**取代的旧行为**：等 PDF 文本的版本收到 Markdown 或纯文本现在是 422 `TEXT_MISMATCH`（原来是 409），其他类型仍是 409。
 
 **小问题**：负责人（库的所有者）可以处理自己个人库上的报错；条目名拒绝 C1 控制字符、格式与双向字符、行与段分隔符、空段与 `.` 段，规范化为 NFC，同一个包里规范化后相同或只差大小写的名字后到的被拒（与 Workspace 的 `tests/vectors/kb-uri-vectors.json` 逐条对过：后来 Workspace 把反斜杠挪到拒绝的一类、向量成了 44 条，对 44 条全部一致、没有例外）；优雅停机把任务放回队列、不花一次尝试；**任务带着请求时的权限运行，这是接受的**（CMI 没有实时的角色可问），开始运行时再核对一次库的写权限；失败的条目保留它的 `documentId`，擦除覆盖它的路径；每个报错人每小时至多 20 个报错（`RATE_LIMITED`，429）；补了缺的测试（总量与撒谎的头、目录大小先于解析、去重与 ACL 和敏感级别、别的租户的管理员读导入是 404）。**没有单独一行的控制**：去重里"规范版本读得到"的谓词（ACL 与敏感级别都相同、又在同一个库里，读得到就几乎是推论，剩下的只有 PDP 排除来源的情形，要 PDP 的配置才造得出来，它是纵深防御，与"敏感级别与 ACL 相同"各自独立）、状态里把还没结束的上传置失败（主体擦除按擦除者的行删任务与对象，不看状态）、`pg_advisory_xact_lock` 对限额检查的串行（要并发的请求才造得出来）、撤回"只撤本次尝试建的版本"（要重启后接手一个失败的条目才造得出来）、条目分页 `limit` 的 1000 上限。
+
+### D81 补记二：第二次复核之后（2026-12-02，决策人委托维护方决定；`kb5` 的第三轮）
+
+复核确认了上一轮的大部分，剩下一处必须修的和一批应修的；每一条先写测试、先看到失败（`internal/kbzip/kbzip_test.go`、`internal/api/kb5_read_test.go`、`adapters/store/postgres/uri_vectors_test.go`、`tests/integration/kb5_review_test.go`），删除表续到 R535。
+
+**必须修：撒谎的结束记录。** 结束记录说条目数 1、目录大小 46，而后面有 580 万条记录时，标准库的 `zip.NewReader` 仍从目录开头一直解析到解析失败，分配了 1.5 GiB。**不再用 `zip.NewReader` 列条目**：`kbzip.listDirectory` 自己走目录——ZIP64 的选择与基准偏移照搬 `archive/zip`（包括它把目录大小与 `0xffff` 比较的触发条件，和"只有在结束记录指的地方找不到头时才采用大于零的基准偏移"，所以前面带着数据的自解压包照样能读），最多解析 1000 条、至多结束记录给的条数、至多它给的字节，目录必须正好在结束记录（或 ZIP64 结束记录）之前结束，走完之后位置必须等于目录的末尾；条目的本地头与数据区由 `locate` 逐条验证（重叠与落在目录之后的拒收），原始字节直接切片，不再 `OpenRaw`。每一处分配都以已验证的数量为界。**实测**：580 万条记录（267 MB）的包，撒谎的计数、零计数、ZIP64 变体、`0xffff` 触发，拒收只分配 2 到 3 KiB。
+
+**应修：** (1) **过期的租约不再撤回已完成的导入**：`PutOriginalFenced` 与 `RevokeMemberDocumentFenced` 在**写入的同一个事务里**核对任务的租约（`state`、`lease_owner`、`lease_until`）与条目还没有结果（`FOR SHARE` 锁住任务行），丢了租约的工作线程既不写原件也不撤回版本；测试里慢的那次 Put 成功与失败两种情形（`BeforePut` 钩子）。(2) **清扫器不删活的压缩包**：对象年龄（`ListObjects` 给的写入时间，S3、Gate、Mem 都有）不到 1 小时的不删，**每次删除之前再查一次有没有行指着它**（行是在列对象之前读的）；两种情形各有测试。(3) **内存的算法**：一个任务从 `ByteBudget` 里取 **2×压缩包＋100 MiB**（实测 250 MiB 的包让堆多出约 500 MiB，约 2 倍；100 MiB 是正在处理的一个条目最多 50 MiB 与存储层在途的一份拷贝，加目录的记录）；预算缺省 512 MiB（`IDP_CMI_IMPORT_MEMORY_BYTES`），所以缺省能收的最大压缩包是 (512−100)/2＝206 MiB；**预算小于一个任务的需要时任务带着"import memory budget too small"失败，不再循环**；暂时被别的任务占着则放回队列、不花尝试。导入上传的预算缺省 256 MiB（`IDP_CMI_IMPORT_UPLOAD_BYTES`）。**配额大小**：平台把 CMI 的 pod 设成 1.5 GiB、`GOMEMLIMIT=1300MiB`。最坏的并发是在收一个包（256）、在做一个任务（预算上限 512）、在收原件（原件的闸门缺省 256），合计 1024 MiB，加上服务自己的稳态堆（约 250 MiB 以内）与垃圾回收的余量，**在这些缺省下装得下**；代价是缺省下单租户只能占闸门的一半，所以一个租户一次最多收 128 MiB 的包（要收满 256 MiB 的包，把导入上传预算设到 512 MiB 以上、导入内存预算设到 612 MiB 以上，pod 相应加大）。(4) **导入闸门不再先到先得**：`IMPORT_LIMIT`（每人、每租户的个数与暂存字节）在读请求体**之前**回答（`CheckImport` 带着宣告的大小）；导入请求必须带 `Content-Length`（没有是 411 `LENGTH_REQUIRED`，所以不再为分块请求体按两倍预留）；**一个租户至多占导入闸门的一半**（`tenantByteGate`，每个副本），一个租户占满自己的一半，另一个租户仍然可以导入。
+
+**小问题：** 别名列表的可见性在事务**没有绑定读者时什么也不显示**（原来是显示全部），`PutOriginalOrDuplicate` 第二个事务里的两处 `scanDoc` 与管理员的读文档、列文档都先绑定；**别名链**：已经带着原件的版本不会再变成别的文档的别名（去重要求这一版还没有原件），所以不会出现指着一个 duplicate 的别名；一个任务的时限是 **2 小时加每个条目 5 分钟**（`ImportWall`，原来固定 30 分钟），一个 1000×50 MiB 的合法导入不被截断；路径规则：拒绝盘符（`^[A-Za-z]:`）、超过 1024 字节的路径、不是合法 UTF-8 的名字与孤立代理项（JSON 里的 `\ud800` 在 Go 字符串里成了 U+FFFD，测试里把它换成 zip 里它会是的字节 `ED A0 80`，再要求被拒）；与 Workspace 共用的向量现在是 55 条，`TestImportEntryURIsMatchTheWorkspaceVectors` 全部通过、没有例外（旧的 `a:b$c.pdf` 已改名 `ab:c$d.pdf`）；`tests/integration/zz_debug_test.go` 改名为 `kb5_measure_test.go`。**没有单独一行的控制**：围栏里"条目还没有结果"与 `lease_until` 两项（要同一个工作线程重新认领才造得出来）、ZIP64 记录的签名检查、本地头签名检查。
+
 
 
 评审之后（2026-11-26）：R226、R227 改成「生效起点」的规则（原来是 `pending` 状态的判断），原 R271（擦除换掉找的原话）与原 R272（擦除换掉读点名的章节）合并成 R271，改成按 `consulted` 换掉 `query`（原来按条目里有没有 `hits` 与 `query` 的写法猜），R272 改成没有条目的包也被改写；R275 起是评审后新增的控制。**第二轮（D77）**：删掉了三行不再存在的控制（触发器在 active 变 pending 时清 `in_force_since`、回填里「等文本时被撤回的是 `NULL`」的两条，D77 把它们改了），接缝的「空串与空格都试」换成「硬切才用空串」的两行，R275 之后的编号因此重排，新增 `cut_after`、`awaitsOriginal`、409、PDP 拒绝答 404、取块钉住修订号、标记重查、`consulted` 记点名的 id 等行，到 R318。**第三轮（D77 ⑧ 起）**：接缝的连接改成三值（`cut_after` 可为 `NULL`）后，「硬切」「接缝用一个空格」「硬切用空串」三行的写法改了，另加「切口前、后是空白不标」「不知道的接缝两种都试」「回填记 `NULL`」「转换提交时记原件摘要」「只从文本来自的原件再转换」「关掉转换时也拒绝另一份原件」「读正文之前先拒绝」「读的修订号冲突重试一次」几行，到 R327。**D78**：点名成员（R328 到 R330）与 `sources` 过滤（R331 到 R334）的七行；原来「写入服务与管理员可以按 id 点名成员的库」的两行（R235、R236）改成「要请求点名才行」。**D78 第二次补**：文档元数据与原件点名（R335 到 R341）、包的管理员读与核验记审计（R342 到 R344）、对别人个人库的读只在成功后审计一次（R345，R237 改成「按这个函数记」）。**D79**：投影事件的退役与两个循环（R346 到 R357）；**D80**：认领、租约、写入守卫与不跨事务嵌入（R358 到 R364）。「嵌入期间不持有事务」本身（`TestNoTransactionIsHeldWhileTheEmbedderWorks`，查 `pg_stat_activity`）没有单独一行：它是整个三步结构，没有一处可删。写入守卫里「文档未被擦除、仍 active」「记忆未被擦除、仍 active」也没有单独一行：擦除会同时把修订号、版本加一，修订号与版本的守卫已经拦住，把这两个条件删掉所有测试照过（试过），它们是对不加一的状态变化的第二道防线；块的回填写入没有读修订号，所以它的同类条件有行（R364）。迁移 0020 里「把已排队、对象早已擦除的事件退役」的回填没有单独一行（没有测试覆盖，只在空库上跑过迁移）。R346 到 R364 逐行跑过。

@@ -290,12 +290,16 @@ func (a *API) kb5Routes(mux *http.ServeMux) {
 		if err != nil {
 			return 0, nil, transport.Fail(http.StatusUnprocessableEntity, "INVALID", err.Error())
 		}
+		// a length is required: the budget is reserved for exactly that many bytes, and the limits are answered before the body is read
+		if r.ContentLength < 0 {
+			return 0, nil, transport.Fail(http.StatusLengthRequired, "LENGTH_REQUIRED", "send a Content-Length: the archive is reserved room by its size")
+		}
 		// order as for an original (D54): who the caller is, the right to write the base, and only then the body
 		v, err := a.visibility(r.Context(), p)
 		if err != nil {
 			return 0, nil, err
 		}
-		source, baseSensitivity, err := a.Store.CheckImport(r.Context(), p.Tenant, v, base)
+		source, baseSensitivity, err := a.Store.CheckImport(r.Context(), p.Tenant, v, base, r.ContentLength)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -311,13 +315,11 @@ func (a *API) kb5Routes(mux *http.ServeMux) {
 		if maxBytes <= 0 {
 			maxBytes = DefaultImportBytesInFlight
 		}
-		reserve := 2 * int64(postgres.ImportZipLimit) // a body of unknown length is held in segments and joined
 		if r.ContentLength > int64(postgres.ImportZipLimit)+1<<20 {
 			return 0, nil, transport.Fail(http.StatusRequestEntityTooLarge, "TOO_LARGE", "the archive is larger than the limit")
-		} else if r.ContentLength >= 0 {
-			reserve = max(r.ContentLength, 1)
 		}
-		releaseBytes, ok := a.importBytes.acquire(reserve, maxBytes)
+		reserve := max(r.ContentLength, 1)
+		releaseBytes, ok := a.importBytes.acquire(p.Tenant, reserve, maxBytes)
 		if !ok {
 			pb := transport.Fail(http.StatusTooManyRequests, "RATE_LIMITED", "too many archives are being received at once; try again in a moment")
 			pb.RetryAfter = 1

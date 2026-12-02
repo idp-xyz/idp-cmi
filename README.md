@@ -92,7 +92,7 @@ PDF、Word、PowerPoint、Excel 的原件存进对象存储之后，由一个**�
 - **复核到期与负责人**：两条文档列表增 `reviewOverdue=true` 与 `owner=me`。**大纲**：`GET /v1/knowledge/documents/{id}/outline`，与读取同一条可见性。
 - **契约 `idp.telos.cmi` 1.8.0**（只做新增）：`KnowledgeDocument` 增 `aliases`、`status` 增 `duplicate`，新定义 `KnowledgeReport`、`KnowledgeImport`、`DocumentOutline`、`OriginalDuplicate`。**迁移 0022**：`duplicate` 状态、`knowledge_aliases`、`knowledge_reports`、`knowledge_imports` 与 `knowledge_import_entries`（都有行级安全）。升级时迁移自动做，不需要停机；配了原件存储时导入工作线程随服务启动，没有新配置。**行为变化**：同一个库里相同的原件字节只入一份。另有三项：个人库的直接创建（`kb://me/…`）不写 `source` 时取个人库的来源或租户里第一个 `user` 来源；成员路由 `GET /v1/knowledge/bases`（库加 `canWrite`、`canManage`）；成员文档列表增 `knowledgeBase`（`me` 或库名）、`status`、`docType` 过滤。
 
-**独立安全评审之后的补充（ADR-0001 D81 补记）**：压缩包的中央目录在解析前先按结束记录校验（条目数、目录大小、偏移），重叠的条目、总量绕过、过长与带格式字符的名字都被拒；去重只对着调用者读得到、ACL 与敏感级别完全相同的文档，已生效的版本从不变成别名，别名在规范文档消失后显示为 `orphaned`；导入有自己的闸门、内存预算（`IDP_CMI_IMPORT_UPLOAD_BYTES`、`IDP_CMI_IMPORT_MEMORY_BYTES`）、数量限制（每人 3、每租户 10、暂存 1 GiB）、30 分钟的时限、分页的状态（`?after=`、`limit`，游标 `next`）、清扫器；开了导入的进程建议 `GOMEMLIMIT` ＝ 服务的稳态堆 ＋ 640 MiB（实测数字见 D81 补记）。
+**独立安全评审之后的补充（ADR-0001 D81 补记）**：压缩包的中央目录在解析前先按结束记录校验（条目数、目录大小、偏移），重叠的条目、总量绕过、过长与带格式字符的名字都被拒；去重只对着调用者读得到、ACL 与敏感级别完全相同的文档，已生效的版本从不变成别名，别名在规范文档消失后显示为 `orphaned`；导入有自己的闸门、内存预算（`IDP_CMI_IMPORT_UPLOAD_BYTES`、`IDP_CMI_IMPORT_MEMORY_BYTES`）、数量限制（每人 3、每租户 10、暂存 1 GiB）、30 分钟的时限、分页的状态（`?after=`、`limit`，游标 `next`）、清扫器；导入的内存：一个任务取 2×压缩包＋100 MiB，预算缺省 512 MiB（`IDP_CMI_IMPORT_MEMORY_BYTES`），导入上传预算缺省 256 MiB（`IDP_CMI_IMPORT_UPLOAD_BYTES`），一个租户至多占一半，导入请求必须带 `Content-Length`；**pod 1.5 GiB、`GOMEMLIMIT=1300MiB`，在这些缺省下最坏的并发（收一个包 256、做一个任务 512、收原件 256）装得下**（服务自己的稳态堆要在 250 MiB 以内）；缺省能收的最大压缩包：单租户 128 MiB，任务 206 MiB（实测数字见 D81 补记二）。
 
 ## 许可证
 

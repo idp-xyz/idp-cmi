@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"idp-cmi/adapters/store/postgres"
 	"idp-cmi/internal/kbzip"
 )
 
@@ -50,6 +51,7 @@ func TestMeasureImportPeakHeap(t *testing.T) {
 		t.Skip("KB5_MEASURE is not set")
 	}
 	c := newConv(t)
+	c.e.host.MaxImportBytesInFlight = 700 << 20 // one tenant may hold half of the gate
 	st := &sink{keep: map[string][]byte{}}
 	c.e.store.Originals = st
 	var ms []zmember
@@ -94,6 +96,7 @@ func TestMeasureImportPeakHeap(t *testing.T) {
 		}
 	}()
 	im := newImporter(c.e, kbzip.Limits{}, nil)
+	im.w.Budget = postgres.NewByteBudget(700 << 20) // a job of 250 MiB takes 2 x 250 + 100
 	im.tick(t)
 	close(stop)
 	<-done

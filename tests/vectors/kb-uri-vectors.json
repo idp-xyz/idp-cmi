@@ -1,5 +1,5 @@
 {
- "description": "Shared vectors for the uri of a knowledge document made from a file's relative path (kb://me/<path>). Each segment is percent-encoded exactly as Go's url.PathEscape does (unreserved A-Za-z0-9 -_.~ and $&+=:@ stay, every other UTF-8 byte is %XX in upper case; space is %20, not +), after the path is normalized to NFC; nothing is trimmed or stripped. A path with a C0/C1 control character, a bidirectional or other format (Cf) character, a line or paragraph separator (U+2028, U+2029), a backslash (a zip written on Windows uses it as a separator), an empty segment, '.' or '..', or a leading '/' is REFUSED (the same names idp-cmi refuses for a zip entry). `inputIsNotNFC` marks a path whose expected uri is that of its NFC form. Used by apps/web/test/knowledge.test.ts and internal/workspace/uri_vectors_test.go; idp-cmi can assert the same list.",
+ "description": "Shared vectors for the uri of a knowledge document made from a file's relative path (kb://me/<path>). Each segment is percent-encoded exactly as Go's url.PathEscape does (unreserved A-Za-z0-9 -_.~ and $&+=:@ stay, every other UTF-8 byte is %XX in upper case; space is %20, not +), after the path is normalized to NFC; nothing is trimmed or stripped. A path with a C0/C1 control character, a bidirectional or other format (Cf) character, a line or paragraph separator (U+2028, U+2029), a backslash (a zip written on Windows uses it as a separator), a drive letter in the first segment (`C:`), a path longer than 1024 bytes in UTF-8, a lone UTF-16 surrogate (written in JSON as \\\\ud800; a surrogate pair is an ordinary character), an empty segment, '.' or '..', or a leading '/' is REFUSED (the same names idp-cmi refuses for a zip entry). `inputIsNotNFC` marks a path whose expected uri is that of its NFC form. Used by apps/web/test/knowledge.test.ts and internal/workspace/uri_vectors_test.go; idp-cmi can assert the same list.",
  "vectors": [
   {
    "name": "a plain name",
@@ -73,8 +73,8 @@
   },
   {
    "name": "colon and dollar",
-   "path": "a:b$c.pdf",
-   "uri": "kb://me/a:b$c.pdf"
+   "path": "ab:c$d.pdf",
+   "uri": "kb://me/ab:c$d.pdf"
   },
   {
    "name": "brackets, quotes, bang, star",
@@ -222,6 +222,61 @@
    "name": "a paragraph separator (U+2029)",
    "path": "a\u2029b.pdf",
    "refused": true
+  },
+  {
+   "name": "a drive letter (C:/)",
+   "path": "C:/a.pdf",
+   "refused": true
+  },
+  {
+   "name": "a drive letter without a slash (c:x)",
+   "path": "c:x",
+   "refused": true
+  },
+  {
+   "name": "a drive letter in the first folder name",
+   "path": "d:/dir/a.pdf",
+   "refused": true
+  },
+  {
+   "name": "a path of 1025 bytes in UTF-8",
+   "path": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.pdf",
+   "refused": true
+  },
+  {
+   "name": "a path of 1026 bytes (342 three-byte characters)",
+   "path": "\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0",
+   "refused": true
+  },
+  {
+   "name": "a path of exactly 1024 bytes in UTF-8",
+   "path": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.pdf",
+   "uri": "kb://me/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.pdf"
+  },
+  {
+   "name": "a path of exactly 1024 bytes of three-byte characters and one more",
+   "path": "\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0\u8fd0a",
+   "uri": "kb://me/%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90%E8%BF%90a"
+  },
+  {
+   "name": "a lone high surrogate (JSON \\ud800)",
+   "path": "a\ud800b.pdf",
+   "refused": true
+  },
+  {
+   "name": "a lone low surrogate (JSON \\udc00)",
+   "path": "a\udc00b.pdf",
+   "refused": true
+  },
+  {
+   "name": "a high surrogate at the end",
+   "path": "dir/a.pdf\ud83d",
+   "refused": true
+  },
+  {
+   "name": "a surrogate pair is one character (an emoji)",
+   "path": "dir/\ud83d\ude00x.pdf",
+   "uri": "kb://me/dir/%F0%9F%98%80x.pdf"
   }
  ]
 }

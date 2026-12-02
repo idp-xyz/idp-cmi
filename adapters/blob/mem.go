@@ -5,12 +5,41 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Mem is an in-process object store for tests.
 type Mem struct {
 	mu   sync.Mutex
 	objs map[string][]byte
+	at   map[string]time.Time
+	// OnList, for tests, runs when a listing begins.
+	OnList func()
+}
+
+// Backdate makes the object look as old as d.
+func (m *Mem) Backdate(key string, d time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.at == nil {
+		m.at = map[string]time.Time{}
+	}
+	m.at[key] = time.Now().Add(-d)
+}
+
+// ListObjects is ListKeys with the time each object was written.
+func (m *Mem) ListObjects(ctx context.Context, prefix string) ([]Object, error) {
+	if m.OnList != nil {
+		m.OnList()
+	}
+	keys, _ := m.ListKeys(ctx, prefix)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []Object
+	for _, k := range keys {
+		out = append(out, Object{Key: k, Size: int64(len(m.objs[k])), LastModified: m.at[k]})
+	}
+	return out, nil
 }
 
 // Put stores a copy of data.
@@ -21,6 +50,10 @@ func (m *Mem) Put(_ context.Context, key string, data []byte) error {
 		m.objs = map[string][]byte{}
 	}
 	m.objs[key] = append([]byte(nil), data...)
+	if m.at == nil {
+		m.at = map[string]time.Time{}
+	}
+	m.at[key] = time.Now()
 	return nil
 }
 

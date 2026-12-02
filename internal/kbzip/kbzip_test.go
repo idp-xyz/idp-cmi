@@ -295,13 +295,14 @@ func TestTheDirectoryIsBoundedBeforeItIsParsed(t *testing.T) {
 		data []byte
 		want error
 	}{
-		"60000 records":                        {emptyRecords(60000, false), ErrTooManyEntries},
-		"zip64 with 5 million records":         {emptyRecords(5_000_000, true), ErrTooManyEntries},
-		"a directory that is too large":        {append(append(localHeader("", 0, 0, 0, 0), make([]byte, 40<<20)...), eocd(10, 40<<20, 30, false)...), ErrDirectory},
-		"a directory outside the file":         {append(localHeader("", 0, 0, 0, 0), eocd(10, 460, 1<<20, false)...), ErrDirectory},
-		"a directory that runs past the file":  {append(localHeader("", 0, 0, 0, 0), eocd(10, 1<<20, 30, false)...), ErrDirectory},
-		"zip64, a directory that is too large": {append(append(localHeader("", 0, 0, 0, 0), make([]byte, 40<<20)...), eocd(10, 40<<20, 30, true)...), ErrDirectory},
-		"no end record":                        {make([]byte, 5000), ErrNotZip},
+		"60000 records":                                         {emptyRecords(60000, false), ErrTooManyEntries},
+		"zip64 with 5 million records":                          {emptyRecords(5_000_000, true), ErrTooManyEntries},
+		"a directory that is too large":                         {append(append(localHeader("", 0, 0, 0, 0), make([]byte, 40<<20)...), eocd(10, 40<<20, 30, false)...), ErrDirectory},
+		"a directory outside the file":                          {append(localHeader("", 0, 0, 0, 0), eocd(10, 460, 1<<20, false)...), ErrDirectory},
+		"a directory that runs past the file":                   {append(localHeader("", 0, 0, 0, 0), eocd(10, 1<<20, 30, false)...), ErrDirectory},
+		"zip64, a directory that is too large":                  {append(append(localHeader("", 0, 0, 0, 0), make([]byte, 40<<20)...), eocd(10, 40<<20, 30, true)...), ErrDirectory},
+		"1000 entries whose names make the directory too large": {bigNames(), ErrDirectory},
+		"no end record":                                         {make([]byte, 5000), ErrNotZip},
 	} {
 		var err error
 		alloc := allocated(func() { _, err = Open(tc.data, Limits{}, small) })
@@ -397,4 +398,119 @@ func TestStricterNames(t *testing.T) {
 	if es[0].Err != "" || !strings.Contains(es[1].Err, "duplicate") || es[2].Err != "" || !strings.Contains(es[3].Err, "duplicate") {
 		t.Errorf("normalization twins and case twins: %q %q %q %q", es[0].Err, es[1].Err, es[2].Err, es[3].Err)
 	}
+}
+
+// The end record may lie: the standard reader goes on parsing headers from the start of the directory until one fails, whatever the end
+// record says, so the directory is walked here, by the count and the size that were checked, and has to end exactly at the end record.
+func TestALyingEndRecordCostsNothing(t *testing.T) {
+	small := func(string) (int64, bool) { return 50 << 20, true }
+	records := 200000 // 9 MB of empty headers; the review's probe had 5.8 million (KB5_MEASURE=1 uses that)
+	if os.Getenv("KB5_MEASURE") != "" {
+		records = 5_800_000
+	}
+	build := func(count, size int, zip64 bool) []byte {
+		out := localHeader("", 0, 0, 0, 0)
+		start := len(out)
+		cd := cdRecord("", 0, 0, 0, 0, 0)
+		for i := 0; i < records; i++ {
+			out = append(out, cd...)
+		}
+		return append(out, eocd(count, size, start, zip64)...)
+	}
+	for name, data := range map[string][]byte{
+		"count 1, size 46":           build(1, 46, false),
+		"count 0, size 0":            build(0, 0, false),
+		"zip64, count 1, size 46":    build(1, 46, true),
+		"zip64, count 0, size 0":     build(0, 0, true),
+		"the true count and size":    build(records, records*46, false),
+		"size 0xffff (Go's trigger)": build(1, 0xffff, false),
+	} {
+		var err error
+		alloc := allocated(func() { _, err = Open(data, Limits{}, small) })
+		if err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+		t.Logf("%s: %d records, %d KiB allocated", name, records, alloc>>10)
+		if alloc > 8<<20 {
+			t.Errorf("%s: %d MiB allocated to refuse it", name, alloc>>20)
+		}
+	}
+	// the directory holds more than the entries counted
+	two := build2(t)
+	if _, err := Open(two.more, Limits{}, small); !errors.Is(err, ErrDirectory) {
+		t.Errorf("more headers than counted: %v", err)
+	}
+	if a, err := Open(two.honest, Limits{}, small); err != nil || len(a.Entries()) != 2 {
+		t.Errorf("an honest archive: %v", err)
+	}
+}
+
+type twoEntries struct{ honest, more []byte }
+
+// build2 is an archive of two entries, and the same with an end record that counts one and says the size of one.
+func build2(t *testing.T) twoEntries {
+	t.Helper()
+	honest := build(t, member{name: "a.txt", data: []byte("aaaa")}, member{name: "b.txt", data: []byte("bbbb")})
+	i := bytes.LastIndex(honest, []byte("PK\x05\x06"))
+	more := append([]byte(nil), honest...)
+	binary.LittleEndian.PutUint16(more[i+8:], 1)
+	binary.LittleEndian.PutUint16(more[i+10:], 1) // one counted, but the directory is the size of two
+	return twoEntries{honest, more}
+}
+
+// An archive with data in front of it (a self-extracting one) is read as the standard reader reads it: the offsets are relative to where
+// the archive begins.
+func TestAnArchiveWithDataInFrontOfItStillOpens(t *testing.T) {
+	small := func(string) (int64, bool) { return 50 << 20, true }
+	honest := build(t, member{name: "a.txt", data: []byte("hello")}, member{name: "dir/b.txt", data: bytes.Repeat([]byte("xy"), 500), deflate: true})
+	for name, prefix := range map[string][]byte{"a stub": bytes.Repeat([]byte("MZ stub "), 130), "nothing": nil, "one byte": {0}} {
+		a, err := Open(append(append([]byte(nil), prefix...), honest...), Limits{}, small)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		es := a.Entries()
+		if len(es) != 2 {
+			t.Fatalf("%s: %d entries", name, len(es))
+		}
+		if b, err := a.Read(es[0], 1<<20); err != nil || string(b) != "hello" {
+			t.Fatalf("%s: %q %v", name, b, err)
+		}
+		if b, err := a.Read(es[1], 1<<20); err != nil || len(b) != 1000 {
+			t.Fatalf("%s: %d %v", name, len(b), err)
+		}
+	}
+	// and the ZIP64 form of an honest archive: a directory that is found through the locator
+	z := localHeader("a.txt", 0, crc32.ChecksumIEEE([]byte("hello")), 5, 5)
+	z = append(z, "hello"...)
+	start := len(z)
+	z = append(z, cdRecord("a.txt", 0, crc32.ChecksumIEEE([]byte("hello")), 5, 5, 0)...)
+	z = append(z, eocd(1, len(z)-start, start, true)...)
+	a, err := Open(z, Limits{}, small)
+	if err != nil || len(a.Entries()) != 1 {
+		t.Fatalf("zip64: %v", err)
+	}
+	if b, err := a.Read(a.Entries()[0], 1<<20); err != nil || string(b) != "hello" {
+		t.Fatalf("zip64 read: %q %v", b, err)
+	}
+}
+
+func TestDriveLettersLongPathsAndSurrogatesAreRefused(t *testing.T) {
+	for _, bad := range []string{"C:/x.pdf", "c:y.pdf", "Z:", strings.Repeat("a", 1025) + ".pdf", "a/" + strings.Repeat("b/", 600) + "c.pdf", "a\xed\xa0\x80b.pdf"} {
+		if got, err := CleanPath(bad); err == nil {
+			t.Errorf("%q accepted as %q", bad[:min(len(bad), 20)], got)
+		}
+	}
+	if got, err := CleanPath("ab:c$d.pdf"); err != nil || got != "ab:c$d.pdf" {
+		t.Errorf("a colon after the first character is a character: %q %v", got, err)
+	}
+}
+
+// bigNames is an honest-looking archive of 1000 entries whose names are 4000 bytes each: more than the directory bound allows.
+func bigNames() []byte {
+	out := localHeader("", 0, 0, 0, 0)
+	start := len(out)
+	for i := 0; i < 1000; i++ {
+		out = append(out, cdRecord(strings.Repeat("a", 4000), 0, 0, 0, 0, 0)...)
+	}
+	return append(out, eocd(1000, len(out)-start, start, false)...)
 }

@@ -3,6 +3,7 @@ package integration
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -344,9 +345,10 @@ func TestTheWorkerHoldsItsArchiveAndEntriesUnderABudget(t *testing.T) {
 	c := newConv(t)
 	_, id, _ := startImport(c.e, "bob", "knowledgeBase=me", zipOf(t, zmember{name: "x.md", data: bytes.Repeat([]byte("word "), 4000)}))
 	im := newImporter(c.e, kbzip.Limits{}, nil)
-	im.w.Budget = postgres.NewByteBudget(1000)
+	im.w.Budget = postgres.NewByteBudget(1 << 30)
+	im.w.Budget.TryTake(1<<30 - 1000) // the room is taken by another job for the moment
 	if im.tick(t) != 0 {
-		t.Fatal("a job that does not fit the budget is left queued")
+		t.Fatal("a job that does not fit the budget now is left queued")
 	}
 	if _, imp := getImport(c.e, "bob", id); imp["status"] != "running" || len(importEntries(imp)) != 0 {
 		t.Fatalf("%v", imp)
@@ -355,7 +357,7 @@ func TestTheWorkerHoldsItsArchiveAndEntriesUnderABudget(t *testing.T) {
 	if err := ownerQuery(t, c.e.ownerURL, `SELECT attempts FROM knowledge_imports WHERE id = $1`, &attempts, id); err != nil || attempts != 0 {
 		t.Fatalf("waiting for room spends no attempt: %d %v", attempts, err)
 	}
-	im.w.Budget = postgres.NewByteBudget(1 << 30)
+	im.w.Budget.Give(1<<30 - 1000)
 	if im.tick(t) != 1 {
 		t.Fatal("it runs once there is room")
 	}
@@ -477,8 +479,12 @@ func TestAnArchiveWithoutALiveRowIsSweptAndSoIsAFailedDelete(t *testing.T) {
 	if err := c.mem.Put(ctx, orphan, []byte("PK")); err != nil {
 		t.Fatal(err)
 	}
+	c.mem.Backdate(orphan, 2*time.Hour) // objects younger than an hour are not the sweeper's
 	_, stuck, _ := startImport(e, "bob", "knowledgeBase=me", zipOf(t, zmember{name: "x.md", data: md("# X\ntext\n")}))
 	ownerExec(t, e.ownerURL, `UPDATE knowledge_imports SET state = 'uploading', created_at = now() - interval '2 hours' WHERE id = $1`, stuck)
+	for _, k := range c.mem.Keys() {
+		c.mem.Backdate(k, 2*time.Hour)
+	}
 	if n, err := e.store.SweepImports(ctx); err != nil || n < 2 {
 		t.Fatalf("swept %d %v", n, err)
 	}
@@ -502,6 +508,9 @@ func TestAnArchiveWithoutALiveRowIsSweptAndSoIsAFailedDelete(t *testing.T) {
 		t.Fatalf("%v", imp)
 	}
 	fl.deleteErr.Store(nil)
+	for _, k := range c.mem.Keys() {
+		c.mem.Backdate(k, 2*time.Hour)
+	}
 	if _, err := e.store.SweepImports(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -723,5 +732,223 @@ func TestErasingTheRequesterAlsoTakesAnUnfinishedUploadsObject(t *testing.T) {
 	var rows int
 	if err := ownerQuery(t, c.e.ownerURL, `SELECT count(*) FROM knowledge_imports`, &rows); err != nil || rows != 0 || len(c.mem.Keys()) != 0 {
 		t.Fatalf("%d rows, objects %v, %v", rows, c.mem.Keys(), err)
+	}
+}
+
+// ---- the second review of KB5 ----
+
+// A worker whose lease lapsed while its Put was slow does not revoke the version another worker has finished.
+func TestALapsedLeaseNeitherWritesNorRevokesAFinishedEntry(t *testing.T) {
+	for _, failPut := range []bool{true, false} {
+		t.Run(fmt.Sprint("the slow Put fails: ", failPut), func(t *testing.T) { lapsedLease(t, failPut) })
+	}
+}
+
+func lapsedLease(t *testing.T, failPut bool) {
+	c := newConv(t)
+	fl := &flaky{Mem: c.mem}
+	c.e.store.Originals = fl
+	_, id, _ := startImport(c.e, "bob", "knowledgeBase=me", zipOf(t, zmember{name: "a.md", data: md("# A\nZqxFenced text\n")}))
+	slow := newImporter(c.e, kbzip.Limits{}, nil)
+	slow.w.Owner = "slow"
+	var once sync.Once
+	slow.w.BeforePut = func(string, int) {
+		once.Do(func() {
+			ownerExec(t, c.e.ownerURL, `UPDATE knowledge_imports SET lease_until = now() - interval '1 second'`)
+			fast := newImporter(c.e, kbzip.Limits{}, nil)
+			fast.w.Owner = "fast"
+			if fast.tick(t) != 1 {
+				t.Error("the second worker takes the job")
+			}
+			if failPut {
+				fl.putErr.Store(fail(errors.New("the store went down"))) // the slow Put now fails: it would withdraw what it made
+			}
+		})
+	}
+	slow.tick(t)
+	fl.putErr.Store(nil)
+	_, imp := getImport(c.e, "bob", id)
+	en := importEntries(imp)["a.md"]
+	if en != nil && en["documentId"] != nil {
+		if n := auditCount(c.e, "knowledge.original", en["documentId"].(string)); n != 1 {
+			t.Fatalf("the original of the entry was written %d times", n)
+		}
+	}
+	if imp["status"] != "done" || en == nil || en["documentId"] == nil {
+		t.Fatalf("%v", imp)
+	}
+	var active, revoked int
+	if err := ownerScan(t, c.e.ownerURL, `SELECT count(*) FILTER (WHERE status = 'active'), count(*) FILTER (WHERE status = 'revoked') FROM knowledge_documents`, []any{&active, &revoked}); err != nil || revoked != 0 || active < 1 {
+		t.Fatalf("the finished version stays: %d active, %d revoked, %v", active, revoked, err)
+	}
+	if len(c.hits("bob", "ZqxFenced")) != 1 {
+		t.Fatal("the text is searchable")
+	}
+}
+
+// ---- the sweeper never deletes a live archive ----
+
+func TestTheSweeperSparesAYoungObjectAndOneWhoseRowAppearedAfterTheListing(t *testing.T) {
+	c := newConv(t)
+	e := c.e
+	ctx := context.Background()
+	young := "kb-import/" + e.tenantA + "/00000000-0000-4000-8000-0000000000bb"
+	if err := c.mem.Put(ctx, young, []byte("PK")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.store.SweepImports(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !c.mem.Has(young) {
+		t.Fatal("an object younger than an hour may be an upload that is being made")
+	}
+	// the listing is slow: an import is made (its row, then its object) after the sweeper has read the rows and before it lists
+	var id string
+	c.mem.OnList = func() {
+		c.mem.OnList = nil
+		_, id, _ = startImport(e, "bob", "knowledgeBase=me", zipOf(t, zmember{name: "x.md", data: md("# X\ntext\n")}))
+		for _, k := range c.mem.Keys() {
+			c.mem.Backdate(k, 2*time.Hour) // even an old-looking object is not deleted when a row names it now
+		}
+	}
+	if _, err := e.store.SweepImports(ctx); err != nil {
+		t.Fatal(err)
+	}
+	runImports(t, e)
+	if _, imp := getImport(e, "bob", id); imp["status"] != "done" {
+		t.Fatalf("the archive of a live job was swept: %v", imp)
+	}
+}
+
+// ---- the memory budget ----
+
+func TestAJobThatCanNeverFitTheBudgetFailsClearly(t *testing.T) {
+	c := newConv(t)
+	_, id, _ := startImport(c.e, "bob", "knowledgeBase=me", zipOf(t, zmember{name: "x.md", data: bytes.Repeat([]byte("word "), 4000)}))
+	im := newImporter(c.e, kbzip.Limits{}, nil)
+	im.w.Budget = postgres.NewByteBudget(1000) // less than the job needs, empty as it is
+	if im.tick(t) != 1 {
+		t.Fatal("the job is ended, not left to loop")
+	}
+	_, imp := getImport(c.e, "bob", id)
+	if imp["status"] != "failed" || !strings.Contains(fmt.Sprint(imp["error"]), "import memory budget too small") {
+		t.Fatalf("%v", imp)
+	}
+	if im.tick(t) != 0 {
+		t.Fatal("nothing is left")
+	}
+}
+
+// ---- the gate: the limits before the body, and a length ----
+
+func TestImportLimitsAreAnsweredBeforeTheBodyIsRead(t *testing.T) {
+	c := newConv(t)
+	e := c.e
+	one := zipOf(t, zmember{name: "x.md", data: md("# X\ntext\n")})
+	for i := 0; i < 3; i++ {
+		startImport(e, "bob", "knowledgeBase=me", one)
+	}
+	bob := postgres.Visibility{Subject: "bob", Roles: []string{"cmi-writer"}, Ceiling: "restricted"}
+	_, _, err := e.store.CheckImport(context.Background(), e.tenantA, bob, "me", int64(len(one)))
+	var se *postgres.Error
+	if !errors.As(err, &se) || se.Code != "IMPORT_LIMIT" {
+		t.Fatalf("the request is refused on its limits alone: %v", err)
+	}
+	e.store.ImportLimits.StagingBytes = 10
+	_, _, err = e.store.CheckImport(context.Background(), e.tenantA, postgres.Visibility{Subject: "carol", Roles: []string{"cmi-reader"}, Ceiling: "internal"}, "me", 100)
+	if !errors.As(err, &se) || se.Code != "IMPORT_LIMIT" {
+		t.Fatalf("an announced size above the staging cap: %v", err)
+	}
+}
+
+func TestAnImportRequestWithoutALengthIs411(t *testing.T) {
+	c := newConv(t)
+	pr, pw := io.Pipe()
+	go func() { _, _ = pw.Write(zipOf(t, zmember{name: "x.md", data: md("# X\n")})); _ = pw.Close() }()
+	req, _ := http.NewRequest(http.MethodPost, c.e.api.URL+"/v1/knowledge/imports?knowledgeBase=me", pr) // a pipe: no Content-Length
+	req.Header.Set("Authorization", "Bearer "+c.e.tokens["bob"])
+	req.Header.Set("Content-Type", "application/zip")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 411 {
+		t.Fatalf("%d", resp.StatusCode)
+	}
+}
+
+// ---- the alias chain, the unbound reader, the wall ----
+
+// A document that already holds an original does not become the duplicate of another: no alias is left pointing at a duplicate.
+func TestADocumentWithAnOriginalNeverBecomesAnAliasItself(t *testing.T) {
+	c := newConv(t)
+	for _, n := range []string{"CHAINX"} {
+		c.tag(n)
+	}
+	e := c.e
+	// E holds the bytes, with another sensitivity, so C does not become its alias
+	eDoc := kbDoc("member-notes", "kb://me/e.pdf", "", "placeholder")
+	eDoc["awaitsOriginal"] = true
+	eDoc["sensitivity"] = "confidential"
+	ee := e.must(201, "POST", "/v1/knowledge/documents", "bob", eDoc)["documentId"].(string)
+	c.putRaw("bob", ee, mediaPDF, "%PDF-1.4 CHAINX")
+	cc := c.stub("bob", "c.pdf", "placeholder")
+	if st, out := c.putRaw("bob", cc, mediaPDF, "%PDF-1.4 CHAINX"); st != 200 || duplicateOf(out) != nil {
+		t.Fatalf("%d %v", st, out)
+	}
+	a := c.stub("bob", "a.pdf", "placeholder")
+	if st, out := c.putRaw("bob", a, mediaPDF, "%PDF-1.4 CHAINX"); st != 200 || duplicateOf(out)["documentId"] != cc {
+		t.Fatalf("an alias of C: %d %v", st, out)
+	}
+	ownerExec(t, e.ownerURL, `UPDATE knowledge_documents SET sensitivity = 'internal' WHERE id = $1`, ee)
+	if st, out := c.putRaw("bob", cc, mediaPDF, "%PDF-1.4 CHAINX"); st != 200 || duplicateOf(out) != nil || out["status"] == "duplicate" {
+		t.Fatalf("C holds an original already and stays what it is: %d %v", st, out)
+	}
+	var chained int
+	if err := ownerQuery(t, e.ownerURL, `SELECT count(*) FROM knowledge_aliases x JOIN knowledge_documents d ON d.id = x.document_id WHERE d.status = 'duplicate'`, &chained); err != nil || chained != 0 {
+		t.Fatalf("an alias points at a duplicate: %d %v", chained, err)
+	}
+}
+
+// The statements that return a document are bound to the reader, and a statement that is not shows no alias names (fail closed).
+func TestTheAliasListSurvivesBindingAndIsClosedWithout(t *testing.T) {
+	c := newConv(t)
+	c.tag("BINDX")
+	a := c.stub("bob", "a.pdf", "placeholder")
+	c.putRaw("bob", a, mediaPDF, "%PDF-1.4 BINDX")
+	b := c.stub("bob", "b.pdf", "placeholder")
+	c.putRaw("bob", b, mediaPDF, "%PDF-1.4 BINDX")
+	// storing the same original again returns the document: its alias names are in the answer
+	if st, out := c.putRaw("bob", a, mediaPDF, "%PDF-1.4 BINDX"); st != 200 || len(aliasesOf(out)) != 1 {
+		t.Fatalf("%d %v", st, out)
+	}
+	// a statement that is not bound to a reader shows no alias names: the administrator's withdrawal returns the document without them
+	var first string
+	if err := ownerQuery(t, c.e.ownerURL, `SELECT id::text FROM knowledge_documents WHERE uri LIKE '%/a.pdf'`, &first); err != nil {
+		t.Fatal(err)
+	}
+	// and the administrator's own routes bind too
+	var bobDoc string
+	if err := ownerQuery(t, c.e.ownerURL, `SELECT id::text FROM knowledge_documents WHERE uri LIKE '%/a.pdf'`, &bobDoc); err != nil {
+		t.Fatal(err)
+	}
+	if got := aliasesOf(c.e.must(200, "GET", "/api/v1/knowledge/documents/"+bobDoc+"?subject=bob", "alice", nil)); len(got) != 1 {
+		t.Fatalf("the administrator's view: %v", got)
+	}
+	if got := aliasesOf(c.e.must(200, "DELETE", "/api/v1/knowledge/documents/"+first, "alice", nil)); len(got) != 0 {
+		t.Fatalf("an unbound statement fails closed: %v", got)
+	}
+}
+
+func TestAJobMayRunTwoHoursAndFiveMinutesAnEntry(t *testing.T) {
+	if got := postgres.ImportWall(0, 10); got != 2*time.Hour+50*time.Minute {
+		t.Fatalf("%s", got)
+	}
+	if got := postgres.ImportWall(0, 1000); got != 2*time.Hour+1000*5*time.Minute {
+		t.Fatalf("%s", got)
+	}
+	if got := postgres.ImportWall(time.Minute, 1000); got != time.Minute {
+		t.Fatalf("%s", got)
 	}
 }

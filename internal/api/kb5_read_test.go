@@ -35,3 +35,28 @@ func TestAnArchiveIsReadIntoOneBufferOfItsSize(t *testing.T) {
 		t.Fatal("an announced length above the limit")
 	}
 }
+
+// One tenant may hold at most half of the import gate: the other tenant can still import.
+func TestATenantHoldsAtMostHalfTheImportGate(t *testing.T) {
+	var g tenantByteGate
+	const max = 10000
+	relA, ok := g.acquire("a", 5000, max)
+	if !ok {
+		t.Fatal("half of the gate")
+	}
+	if _, ok := g.acquire("a", 1, max); ok {
+		t.Fatal("more than half for one tenant")
+	}
+	relB, ok := g.acquire("b", 5000, max)
+	if !ok {
+		t.Fatal("another tenant is not held back by the first")
+	}
+	if _, ok := g.acquire("b", 1, max); ok {
+		t.Fatal("the gate is full")
+	}
+	relA()
+	relB()
+	if _, ok := g.acquire("a", 5000, max); !ok {
+		t.Fatal("released")
+	}
+}

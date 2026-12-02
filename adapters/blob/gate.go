@@ -85,3 +85,11 @@ func (g *Gate) ListKeys(ctx context.Context, prefix string) ([]string, error) {
 	}
 	return g.S3.ListKeys(ctx, prefix)
 }
+
+// ListObjects lists the objects under prefix with their times.
+func (g *Gate) ListObjects(ctx context.Context, prefix string) ([]Object, error) {
+	if !g.Ready() {
+		return nil, ErrUnavailable
+	}
+	return g.S3.ListObjects(ctx, prefix)
+}

@@ -121,7 +121,7 @@ func (s *Store) importBase(ctx context.Context, tx pgx.Tx, tenant string, v Visi
 
 // CheckImport is the permission check of an import request, run before the body is read. It says which source the entries will have and
 // the sensitivity they get when the request names none: what the PDP is asked about.
-func (s *Store) CheckImport(ctx context.Context, tenant string, v Visibility, base string) (source, sensitivity string, err error) {
+func (s *Store) CheckImport(ctx context.Context, tenant string, v Visibility, base string, size int64) (source, sensitivity string, err error) {
 	if s.Originals == nil {
 		return "", "", fail("NOT_CONFIGURED", "no original store is configured")
 	}
@@ -134,7 +134,8 @@ func (s *Store) CheckImport(ctx context.Context, tenant string, v Visibility, ba
 			return err
 		}
 		source, sensitivity = src, b.DefaultSensitivity
-		return nil
+		// the limits are answered here, before a byte of the body is read; CreateImport decides them again under the tenant's lock
+		return s.checkImportLimits(ctx, tx, v, size)
 	})
 	return source, sensitivity, err
 }
@@ -143,6 +144,25 @@ func (s *Store) CheckImport(ctx context.Context, tenant string, v Visibility, ba
 type ImportLimits struct {
 	PerRequester, PerTenant int
 	StagingBytes            int64
+}
+
+// checkImportLimits refuses a request that would pass the limits: the requester's and the tenant's imports waiting or running, and the
+// bytes of archives waiting for the tenant.
+func (s *Store) checkImportLimits(ctx context.Context, tx pgx.Tx, v Visibility, size int64) error {
+	var mine, all int
+	var staged int64
+	if err := tx.QueryRow(ctx, `SELECT count(*) FILTER (WHERE requested_by = $1), count(*), coalesce(sum(zip_bytes), 0) FROM knowledge_imports WHERE state IN ('uploading', 'queued', 'running')`, v.Subject).Scan(&mine, &all, &staged); err != nil {
+		return err
+	}
+	switch {
+	case mine >= s.ImportLimits.requester():
+		return fail("IMPORT_LIMIT", "at most %d imports of yours may be waiting or running; wait for one to finish", s.ImportLimits.requester())
+	case all >= s.ImportLimits.tenant():
+		return fail("IMPORT_LIMIT", "this tenant has %d imports waiting or running, the most it may have; try again later", s.ImportLimits.tenant())
+	case size > 0 && staged+size > s.ImportLimits.staging():
+		return fail("IMPORT_LIMIT", "the archives waiting for this tenant would hold more than %d bytes; try again later", s.ImportLimits.staging())
+	}
+	return nil
 }
 
 // DefaultImportLimits: at most this many imports queued or running for one requester, for one tenant, and this many bytes of archives
@@ -218,18 +238,8 @@ func (s *Store) CreateImport(ctx context.Context, tenant string, v Visibility, b
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, "kb-import/"+dbTenant); err != nil {
 			return err
 		}
-		var mine, all int
-		var staged int64
-		if err := tx.QueryRow(ctx, `SELECT count(*) FILTER (WHERE requested_by = $1), count(*), coalesce(sum(zip_bytes), 0) FROM knowledge_imports WHERE state IN ('uploading', 'queued', 'running')`, v.Subject).Scan(&mine, &all, &staged); err != nil {
+		if err := s.checkImportLimits(ctx, tx, v, int64(len(archive))); err != nil {
 			return err
-		}
-		switch {
-		case mine >= s.ImportLimits.requester():
-			return fail("IMPORT_LIMIT", "at most %d imports of yours may be waiting or running; wait for one to finish", s.ImportLimits.requester())
-		case all >= s.ImportLimits.tenant():
-			return fail("IMPORT_LIMIT", "this tenant has %d imports waiting or running, the most it may have; try again later", s.ImportLimits.tenant())
-		case staged+int64(len(archive)) > s.ImportLimits.staging():
-			return fail("IMPORT_LIMIT", "the archives waiting for this tenant would hold more than %d bytes; try again later", s.ImportLimits.staging())
 		}
 		key = importKeyPrefix + dbTenant + "/" + id
 		_, err = tx.Exec(ctx, `INSERT INTO knowledge_imports (id, tenant_id, knowledge_base, path_prefix, defaults, visibility, requested_by, state, zip_key, zip_bytes)
@@ -385,7 +395,9 @@ type ImportWorker struct {
 	AfterEntry func(importID string, done int) bool
 	// BeforeEntry, for tests, runs before an entry is worked.
 	BeforeEntry func(importID string, seq int)
-	// MaxWall is the longest a job may run in all, from its first claim (default 30 minutes).
+	// BeforePut, for tests, runs after an entry's version is made and before its original is stored.
+	BeforePut func(importID string, seq int)
+	// MaxWall is the longest a job may run in all, from its first claim (default 2 hours and 5 minutes for each entry).
 	MaxWall time.Duration
 	// Budget holds the memory of the archive and the entries being worked (nil = not held).
 	Budget *ByteBudget
@@ -394,12 +406,12 @@ type ImportWorker struct {
 // ByteBudget is a byte semaphore: the memory the import worker holds for an archive and the entries it is working is taken from it
 // first and given back after, separate from the budget of the uploads of originals.
 type ByteBudget struct {
-	mu   sync.Mutex
-	left int64
+	mu          sync.Mutex
+	left, total int64
 }
 
 // NewByteBudget makes a budget of n bytes.
-func NewByteBudget(n int64) *ByteBudget { return &ByteBudget{left: n} }
+func NewByteBudget(n int64) *ByteBudget { return &ByteBudget{left: n, total: n} }
 
 // TryTake takes n bytes when there are that many.
 func (b *ByteBudget) TryTake(n int64) bool {
@@ -419,16 +431,27 @@ func (b *ByteBudget) Give(n int64) {
 	b.mu.Unlock()
 }
 
-// DefaultImportMemory is the budget of a worker that is not given one: an archive of 256 MiB and the buffers of the entry being worked
-// (two copies of one entry of at most 50 MiB).
+// DefaultImportMemory is the budget of a worker that is not given one: 512 MiB. A job holds twice its archive (measured: a 250 MiB
+// archive adds about 500 MiB to the heap: the archive, the entry being worked, the buffers the store and the garbage collector leave) and
+// a constant for the entry in hand and the directory, so the largest archive the default takes is (512 - 100) / 2 = 206 MiB.
 const DefaultImportMemory = 512 << 20
 
-// entryHold is what the worker holds for the entry it works besides the archive: the bytes of the file and the copy the store makes of
-// them while it hashes and sends them.
-const entryHold = 2 * (50 << 20)
+// entryHold is what a job holds besides twice its archive: one entry of at most 50 MiB and the copy the store makes of it in transit,
+// and the records of the directory (at most MaxDirectoryBytes).
+const entryHold = 100 << 20
 
-// DefaultImportWall is the longest a job may run in all.
-const DefaultImportWall = 30 * time.Minute
+// jobHold is what a job of an archive of this size takes from the budget.
+func jobHold(archive int64) int64 { return 2*archive + entryHold }
+
+// Capacity is the size of the budget.
+func (b *ByteBudget) Capacity() int64 { return b.total }
+
+// DefaultImportWall and DefaultImportWallPerEntry are how long a job may run: 2 hours and 5 minutes for each entry (a legitimate
+// archive of 1000 files of 50 MiB is not cut off; a job that has stalled is).
+const (
+	DefaultImportWall         = 2 * time.Hour
+	DefaultImportWallPerEntry = 5 * time.Minute
+)
 
 // SweepImports ends what an import left behind (D81): an upload that never ended (older than an hour) fails; an archive of a job that is
 // over, whose delete failed, is deleted and its key cleared; an object of the import prefix that no row names is deleted. It reports how
@@ -482,16 +505,33 @@ func (s *Store) SweepImports(ctx context.Context) (int, error) {
 			return err
 		})
 	}
-	keys, err := s.Originals.ListKeys(ctx, importKeyPrefix)
-	if err != nil {
-		return n, err
+	// the objects, with their times when the store gives them: an object younger than an hour is not the sweeper's (it may be an upload
+	// that is being made), and a row is looked for once more just before every delete, since the rows above were read before the listing
+	var objs []blob.Object
+	if l, ok := s.Originals.(interface {
+		ListObjects(ctx context.Context, prefix string) ([]blob.Object, error)
+	}); ok {
+		if objs, err = l.ListObjects(ctx, importKeyPrefix); err != nil {
+			return n, err
+		}
+	} else {
+		keys, err := s.Originals.ListKeys(ctx, importKeyPrefix)
+		if err != nil {
+			return n, err
+		}
+		for _, k := range keys {
+			objs = append(objs, blob.Object{Key: k}) // no time: never old enough
+		}
 	}
-	for _, k := range keys {
-		id := k[strings.LastIndexByte(k, '/')+1:]
-		if known[id] {
+	for _, o := range objs {
+		id := o.Key[strings.LastIndexByte(o.Key, '/')+1:]
+		if known[id] || o.LastModified.IsZero() || time.Since(o.LastModified) < time.Hour {
 			continue
 		}
-		if err := s.Originals.Delete(ctx, k); err == nil {
+		if s.importRowExists(ctx, id) {
+			continue
+		}
+		if err := s.Originals.Delete(ctx, o.Key); err == nil {
 			n++
 		}
 	}
@@ -615,7 +655,10 @@ func (w *ImportWorker) Tick(ctx context.Context) (int, error) {
 	if w.Budget == nil {
 		w.Budget = NewByteBudget(DefaultImportMemory)
 	}
-	hold := job.zipBytes + entryHold
+	hold := jobHold(job.zipBytes)
+	if hold > w.Budget.Capacity() { // it can never fit: ended with the reason, not left to be tried again for ever
+		return 1, w.fail(ctx, job, fmt.Sprintf("import memory budget too small: this archive needs %d bytes and the budget is %d (IDP_CMI_IMPORT_MEMORY_BYTES)", hold, w.Budget.Capacity()))
+	}
 	if !w.Budget.TryTake(hold) { // no room for it now: the job goes back as it was, with no attempt spent
 		w.giveBack(ctx, job)
 		return 0, nil
@@ -736,10 +779,7 @@ func (w *ImportWorker) run(ctx context.Context, j *importJob) error {
 	}); err != nil {
 		return err
 	}
-	wall := w.MaxWall
-	if wall <= 0 {
-		wall = DefaultImportWall
-	}
+	wall := ImportWall(w.MaxWall, len(arc.Entries()))
 	started := time.Now()
 	if j.startedAt != nil {
 		started = *j.startedAt
@@ -998,11 +1038,20 @@ func (w *ImportWorker) importEntry(ctx context.Context, j *importJob, seq int, v
 	if !w.holdsLease(ctx, j) {
 		return res, true
 	}
-	out, err := s.PutOriginalOrDuplicate(ctx, j.tenant, docID, v, e.Media, &BytesBody{B: data})
+	if w.BeforePut != nil {
+		w.BeforePut(j.id, seq)
+	}
+	fence := &LeaseFence{JobID: j.id, Owner: w.Owner, Seq: seq}
+	out, err := s.PutOriginalFenced(ctx, j.tenant, docID, v, e.Media, &BytesBody{B: data}, fence)
+	if errors.Is(err, ErrLeaseLost) {
+		return res, true
+	}
 	if err != nil {
 		res.err = entryError(err)
 		if created { // no half-made document is left behind: a version this attempt made is withdrawn; one it found is not its to withdraw
-			if _, rerr := s.RevokeMemberDocument(context.WithoutCancel(ctx), j.tenant, docID, "import entry failed", v, 0); rerr != nil && s.Log != nil {
+			if _, rerr := s.RevokeMemberDocumentFenced(context.WithoutCancel(ctx), j.tenant, docID, "import entry failed", v, fence); errors.Is(rerr, ErrLeaseLost) {
+				return res, true // the job is another worker's now: what it made is its to settle
+			} else if rerr != nil && s.Log != nil {
 				s.Log.Error("a version of a failed import entry could not be withdrawn", "document", docID, "error", rerr)
 			}
 		}
@@ -1090,6 +1139,21 @@ func (w *ImportWorker) outcomeOf(ctx context.Context, j *importJob, docID string
 	return r, ok
 }
 
+// importRowExists says whether a job row has this id, in any tenant.
+func (s *Store) importRowExists(ctx context.Context, id string) bool {
+	if !IsUUID(id) {
+		return false
+	}
+	var n int
+	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT set_config('app.role', 'importer', true)`); err != nil {
+			return err
+		}
+		return tx.QueryRow(ctx, `SELECT count(*) FROM knowledge_imports WHERE id = $1`, id).Scan(&n)
+	})
+	return err != nil || n > 0 // when in doubt the archive stays
+}
+
 // ---- erasure ---------------------------------------------------------------------------------------------------------------
 
 // anonymizeImportsOf ends the jobs of a subject that are still open and clears what names them or their files, keeping the archive
@@ -1147,4 +1211,12 @@ func (w *ImportWorker) lease() time.Duration {
 		return 5 * time.Minute
 	}
 	return w.Lease
+}
+
+// ImportWall is how long a job may run: what the worker was given, or 2 hours and 5 minutes for each entry.
+func ImportWall(set time.Duration, entries int) time.Duration {
+	if set > 0 {
+		return set
+	}
+	return DefaultImportWall + time.Duration(entries)*DefaultImportWallPerEntry
 }

@@ -223,6 +223,23 @@ func (s *S3) ListKeys(ctx context.Context, prefix string) ([]string, error) {
 	}
 }
 
+// ListObjects is ListKeys with the size and the time each object was last written.
+func (s *S3) ListObjects(ctx context.Context, prefix string) ([]Object, error) {
+	var out []Object
+	token := ""
+	for {
+		objs, next, err := s.List(ctx, prefix, token)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, objs...)
+		if next == "" {
+			return out, nil
+		}
+		token = next
+	}
+}
+
 // Transient says whether err is the store being unreachable or overloaded (no answer, 5xx, 408, 429, the gate that
 // has not reached it) rather than the store refusing the request. A caller that meets one waits and tries again; it does
 // not count it as a failed attempt.

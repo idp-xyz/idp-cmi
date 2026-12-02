@@ -204,6 +204,39 @@ func (s *Store) PutOriginal(ctx context.Context, tenant, id string, v Visibility
 // from and the document is not erased; the object it replaced is deleted after the commit. A failure leaves the
 // previous original in place.
 func (s *Store) PutOriginalOrDuplicate(ctx context.Context, tenant, id string, v Visibility, media string, body io.Reader) (*OriginalResult, error) {
+	return s.putOriginal(ctx, tenant, id, v, media, body, nil)
+}
+
+// LeaseFence ties a write to the lease of an import job and to the entry it is for: the write is made only while the job is still the
+// worker's and the entry is still waiting for its outcome, decided in the same transaction as the write.
+type LeaseFence struct {
+	JobID, Owner string
+	Seq          int
+}
+
+// ErrLeaseLost is returned by a write that was fenced and found the job no longer the worker's.
+var ErrLeaseLost = errors.New("the import job is no longer this worker's")
+
+// holds says whether the job is still the fence's owner's and its entry has no outcome yet. The rows are locked until the transaction ends.
+func (f *LeaseFence) holds(ctx context.Context, tx pgx.Tx) error {
+	if f == nil {
+		return nil
+	}
+	var ok bool
+	err := tx.QueryRow(ctx, `SELECT i.state = 'running' AND i.lease_owner = $2 AND i.lease_until > now() AND coalesce(e.state, 'running') = 'running'
+		FROM knowledge_imports i LEFT JOIN knowledge_import_entries e ON e.import_id = i.id AND e.seq = $3 WHERE i.id = $1 FOR SHARE OF i`, f.JobID, f.Owner, f.Seq).Scan(&ok)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !ok) {
+		return ErrLeaseLost
+	}
+	return err
+}
+
+// PutOriginalFenced is PutOriginalOrDuplicate for an import entry: the write is fenced by the job's lease (ErrLeaseLost).
+func (s *Store) PutOriginalFenced(ctx context.Context, tenant, id string, v Visibility, media string, body io.Reader, f *LeaseFence) (*OriginalResult, error) {
+	return s.putOriginal(ctx, tenant, id, v, media, body, f)
+}
+
+func (s *Store) putOriginal(ctx context.Context, tenant, id string, v Visibility, media string, body io.Reader, fence *LeaseFence) (*OriginalResult, error) {
 	if s.Originals == nil {
 		return nil, fail("NOT_CONFIGURED", "no original store is configured")
 	}
@@ -272,6 +305,12 @@ func (s *Store) PutOriginalOrDuplicate(ctx context.Context, tenant, id string, v
 	var staged []string
 	err = s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
 		out, dup, staged = nil, nil, nil
+		if err := bindView(ctx, tx, v); err != nil { // the answer carries the alias names the reader may read
+			return err
+		}
+		if err := fence.holds(ctx, tx); err != nil {
+			return err
+		}
 		var baseID, current string
 		var erased bool
 		err := tx.QueryRow(ctx, `SELECT d.knowledge_base_id::text, coalesce(d.original_key, ''), d.erasure_id IS NOT NULL FROM knowledge_documents d WHERE d.id = $1`, target.id).Scan(&baseID, &current, &erased)
@@ -420,6 +459,11 @@ func (s *Store) dedupeOriginal(ctx context.Context, tx pgx.Tx, tenant string, v 
 	_, convertible := IngestExtension(media)
 	if status != "pending" || !(convertible || isTextMedia(media)) {
 		return nil, nil
+	}
+	// a version that holds an original already is what aliases may point at: it never becomes an alias itself (no chain of aliases)
+	var held bool
+	if err := tx.QueryRow(ctx, `SELECT original_key IS NOT NULL FROM knowledge_documents WHERE id = $1`, docID).Scan(&held); err != nil || held {
+		return nil, err
 	}
 	var own bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM knowledge_documents o WHERE o.knowledge_base_id = $1 AND o.uri = $2 AND o.id <> $3 AND o.erasure_id IS NULL
