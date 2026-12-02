@@ -1,0 +1,175 @@
+package postgres
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"regexp"
+
+	"github.com/jackc/pgx/v5"
+
+	"idp-cmi/internal/canonical"
+)
+
+// MaxHostRedactions caps each list of the HOST-only route (ADR-0001 D82).
+const MaxHostRedactions = 1000
+
+// RunRefRE is a provenance reference of a conversation memory: run:<id>.
+var RunRefRE = regexp.MustCompile(`^run:[A-Za-z0-9_.:-]{1,128}$`)
+
+// HostRedaction is the answer to POST /internal/v1/hosts/redactions: one entry per id asked for.
+type HostRedaction struct {
+	Packages []PackageRedaction `json:"packages"`
+	RunRefs  []RunRefErasure    `json:"runRefs"`
+}
+
+// PackageRedaction: status is redacted (done now or before) or not_found (no such package in the tenant).
+type PackageRedaction struct {
+	ID     string `json:"id"`
+	Status string `json:"status"`
+}
+
+// RunRefErasure: status is erased (records memories were erased now) or none (nothing carries the reference, or it was erased before).
+type RunRefErasure struct {
+	Ref       string `json:"ref"`
+	Status    string `json:"status"`
+	Records   int    `json:"records"`
+	ErasureID string `json:"erasureId,omitempty"`
+}
+
+// ValidateHostRedactions checks the lists of a request.
+func ValidateHostRedactions(packageIDs, runRefs []string) error {
+	if len(packageIDs)+len(runRefs) == 0 {
+		return errors.New("give packageIds or runRefs")
+	}
+	if len(packageIDs) > MaxHostRedactions || len(runRefs) > MaxHostRedactions {
+		return errors.New("at most 1000 packageIds and 1000 runRefs")
+	}
+	for _, id := range packageIDs {
+		if !IsUUID(id) {
+			return errors.New("packageIds must be UUIDs")
+		}
+	}
+	for _, r := range runRefs {
+		if !RunRefRE.MatchString(r) {
+			return errors.New("runRefs must be run:<id> (letters, digits, _ . : -, at most 128)")
+		}
+	}
+	return nil
+}
+
+// HostRedactions is what HOST asks when a session is deleted (ADR-0001 D82, H6 section 6.1): the packages the session's runs
+// resolved lose their question and purpose and their digest (the unsalted digest would let anyone confirm a guessed question), and
+// the memories the runs wrote (provenance ref run:<id>) are erased for real, text and vectors. The packages are those of the member
+// or of HOST itself, found by the ids HOST collected from its run events; the ids are unguessable and the tenant is the caller's.
+// Idempotent: a repeat answers the same, and erases nothing twice.
+func (s *Store) HostRedactions(ctx context.Context, tenant, host string, packageIDs, runRefs []string) (*HostRedaction, error) {
+	if err := ValidateHostRedactions(packageIDs, runRefs); err != nil {
+		return nil, fail("INVALID", "%s", err)
+	}
+	out := &HostRedaction{Packages: []PackageRedaction{}, RunRefs: []RunRefErasure{}}
+	for _, id := range unique(packageIDs) {
+		ok, err := s.redactPackageText(ctx, tenant, id)
+		if err != nil {
+			return nil, err
+		}
+		st := "not_found"
+		if ok {
+			st = "redacted"
+		}
+		out.Packages = append(out.Packages, PackageRedaction{ID: id, Status: st})
+	}
+	byRef := map[string][]string{}
+	for _, ref := range unique(runRefs) {
+		var ids []string
+		if err := s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
+			rows, err := tx.Query(ctx, `SELECT id::text FROM memory_records WHERE prov_ref = $1 AND erasure_id IS NULL`, ref)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var id string
+				if err := rows.Scan(&id); err != nil {
+					return err
+				}
+				ids = append(ids, id)
+			}
+			return rows.Err()
+		}); err != nil {
+			return nil, err
+		}
+		byRef[ref] = ids
+	}
+	erasureOf := map[string]string{}
+	var all []string
+	for _, ref := range unique(runRefs) {
+		all = append(all, byRef[ref]...)
+	}
+	for start := 0; start < len(all); start += MaxHostRedactions {
+		end := min(start+MaxHostRedactions, len(all))
+		er, err := s.EraseNow(ctx, tenant, ErasureSelector{RecordIDs: all[start:end], Reason: "host: the memories of deleted sessions"}, host)
+		if err != nil {
+			return nil, err
+		}
+		if er == nil {
+			continue
+		}
+		for _, id := range er.RecordIDs {
+			erasureOf[id] = er.ID
+		}
+		_ = s.PurgeErasure(ctx, tenant, er.ID) // a failed purge is the Worker's to retry; the barrier already hides the records
+	}
+	for _, ref := range unique(runRefs) {
+		r := RunRefErasure{Ref: ref, Status: "none"}
+		for _, id := range byRef[ref] {
+			if eid, ok := erasureOf[id]; ok {
+				r.Records++
+				r.ErasureID = eid
+			}
+		}
+		if r.Records > 0 {
+			r.Status = "erased"
+		}
+		out.RunRefs = append(out.RunRefs, r)
+	}
+	return out, nil
+}
+
+// redactPackageText clears the question and the purpose of one package and replaces its digest, in one transaction; false when
+// there is no such package. The same treatment as the packages of an erased subject (D57), here without erasing anything else.
+func (s *Store) redactPackageText(ctx context.Context, tenant, id string) (bool, error) {
+	found := false
+	err := s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
+		var docRaw string
+		if err := tx.QueryRow(ctx, `SELECT document FROM context_packages WHERE id = $1 FOR UPDATE`, id).Scan(&docRaw); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		found = true
+		var doc map[string]any
+		if err := json.Unmarshal([]byte(docRaw), &doc); err != nil {
+			return err
+		}
+		if doc["query"] == Erased && (doc["purpose"] == nil || doc["purpose"] == Erased) {
+			return nil // already done: the same answer, nothing to write
+		}
+		doc["query"] = Erased
+		if _, ok := doc["purpose"]; ok {
+			doc["purpose"] = Erased
+		}
+		raw, err := canonical.Canonical(doc)
+		if err != nil {
+			return err
+		}
+		digest, err := redactedDigest(raw)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `UPDATE context_packages SET document = $2, redacted = true, digest = $3 WHERE id = $1`, id, string(raw), digest)
+		return err
+	})
+	return found, err
+}

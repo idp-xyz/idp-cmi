@@ -88,7 +88,7 @@ func TestOriginalIsStoredAndErased(t *testing.T) {
 		t.Fatalf("carol %d", st)
 	}
 
-	e.must(201, "POST", "/api/v1/erasures", "alice", map[string]any{"documentIds": []string{id}, "reason": "drop the file"})
+	e.erased(map[string]any{"documentIds": []string{id}, "reason": "drop the file"})
 	if n, err := e.store.Purge(context.Background(), e.tenantA, 5); err != nil || n != 1 {
 		t.Fatalf("purge %d %v", n, err)
 	}
@@ -365,7 +365,7 @@ func TestOriginalAttachedWhileTheDocumentIsErased(t *testing.T) {
 	id := personalDoc(e, "bob", "erase-me")
 	fs.beforePut = func(string) {
 		fs.beforePut = nil
-		e.must(201, "POST", "/api/v1/erasures", "alice", map[string]any{"documentIds": []string{id}, "reason": "probe"})
+		e.erased(map[string]any{"documentIds": []string{id}, "reason": "probe"})
 		if _, err := e.store.Purge(context.Background(), e.tenantA, 5); err != nil {
 			t.Error(err)
 		}
@@ -393,7 +393,7 @@ func TestOriginalKeyUsesTheCanonicalID(t *testing.T) {
 	if keys := mem.Keys(); len(keys) != 1 || strings.Contains(keys[0], strings.ToUpper(id)) || !strings.Contains(keys[0], "/"+id+"/") {
 		t.Fatalf("keys %v", keys)
 	}
-	e.must(201, "POST", "/api/v1/erasures", "alice", map[string]any{"documentIds": []string{id}, "reason": "x"})
+	e.erased(map[string]any{"documentIds": []string{id}, "reason": "x"})
 	if _, err := e.store.Purge(context.Background(), e.tenantA, 5); err != nil {
 		t.Fatal(err)
 	}
@@ -413,7 +413,7 @@ func TestOriginalErasureFailureIsNotVerified(t *testing.T) {
 		t.Fatal(st)
 	}
 	fs.deleteErr.Store(fail(errors.New("store unreachable")))
-	er := e.must(201, "POST", "/api/v1/erasures", "alice", map[string]any{"documentIds": []string{id}, "reason": "x"})
+	er := e.erased(map[string]any{"documentIds": []string{id}, "reason": "x"})
 	if _, err := e.store.Purge(context.Background(), e.tenantA, 5); err != nil {
 		t.Fatal(err)
 	}

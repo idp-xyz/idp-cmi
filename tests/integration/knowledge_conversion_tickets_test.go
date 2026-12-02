@@ -224,7 +224,7 @@ func TestATicketOfAJobThatIsNotRunningOrWhoseOriginalWasReplacedOrErasedIsRefuse
 	}
 	// erased document
 	e := c.running("bob", "e", "%PDF ZqxErased")
-	c.e.must(201, "POST", "/api/v1/erasures", "alice", map[string]any{"documentIds": []string{e.id}, "reason": "test"})
+	c.e.erased(map[string]any{"documentIds": []string{e.id}, "reason": "test"})
 	if st, body, _ := c.get(c.tok(c.claims(e, ticket.Read))); st != 403 || strings.Contains(string(body), "ZqxErased") {
 		t.Errorf("erased: %d %s", st, body)
 	}

@@ -2,6 +2,10 @@ package postgres
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,9 +28,9 @@ type ErasureSelector struct {
 	RecordIDs   []string    `json:"recordIds,omitempty"`
 	DocumentIDs []string    `json:"documentIds,omitempty"`
 	Ref         string      `json:"ref,omitempty"`     // provenance reference of records
-	Subject     string      `json:"subject,omitempty"` // records in that subject's scope, the documents of their personal knowledge base, and the owner fields that name them (D57)
+	Subject     string      `json:"subject,omitempty"` // records in that subject's scope, the documents of their personal knowledge base, and the owner fields that name them (D57). Never stored in the clear after the erasure is verified (D82)
 	Entity      *cmi.Entity `json:"entity,omitempty"`  // records and documents referencing it
-	Reason      string      `json:"reason"`
+	Reason      string      `json:"reason,omitempty"`  // only kept as a digest (D82): a reason may name people
 }
 
 // Validate checks a selector.
@@ -41,6 +45,9 @@ func (s *ErasureSelector) Validate() error {
 		if !IsUUID(id) {
 			return fmt.Errorf("%q is not an id", id)
 		}
+	}
+	if len(s.Subject) > 512 || len(s.Ref) > 512 {
+		return errors.New("subject and ref are at most 512 characters")
 	}
 	if s.Entity != nil {
 		if err := cmi.ValidateEntities([]cmi.Entity{*s.Entity}); err != nil {
@@ -62,29 +69,34 @@ type Domain struct {
 }
 
 // Domains the purge covers, in order.
-var Domains = []string{"content", "vectors", "index", "entities", "packages", "audit", "originals"}
+var Domains = []string{"content", "vectors", "index", "entities", "packages", "audit", "originals", "idempotency"}
 
-// Erasure is a request with its progress.
+// Erasure is a request with its progress. It is also the kept record of the processing (D82): the requester and the approver, the
+// digest of the reason, and a subject only as an HMAC under the tenant's key (it is not in this struct at all).
 type Erasure struct {
-	ID          string            `json:"erasureId"`
-	RequestedBy string            `json:"requestedBy"`
-	Reason      string            `json:"reason"`
-	Selector    ErasureSelector   `json:"selector"`
-	RecordIDs   []string          `json:"recordIds"`
-	DocumentIDs []string          `json:"documentIds"`
-	Status      string            `json:"status"` // pending | running | verified | failed
-	Domains     map[string]Domain `json:"domains"`
-	Attempts    int               `json:"attempts"`
-	CreatedAt   time.Time         `json:"createdAt"`
-	UpdatedAt   time.Time         `json:"updatedAt"`
+	ID             string            `json:"erasureId"`
+	RequestedBy    string            `json:"requestedBy"`
+	ApprovedBy     string            `json:"approvedBy,omitempty"`
+	ReasonSHA256   string            `json:"reasonSha256,omitempty"`
+	Selector       ErasureSelector   `json:"selector"` // without the subject and the reason
+	SubjectErasure bool              `json:"subjectErasure"`
+	RecordIDs      []string          `json:"recordIds"`
+	DocumentIDs    []string          `json:"documentIds"`
+	Status         string            `json:"status"` // awaiting_approval | pending | running | verified | failed
+	Domains        map[string]Domain `json:"domains"`
+	Attempts       int               `json:"attempts"`
+	CreatedAt      time.Time         `json:"createdAt"`
+	UpdatedAt      time.Time         `json:"updatedAt"`
+
+	subject string // the subject of a subject erasure, until it is verified; the purge selects by it
 }
 
-const erasureCols = `id::text, requested_by, reason, selector, record_ids::text[], document_ids::text[], status, domains, attempts, created_at, updated_at`
+const erasureCols = `id::text, requested_by, coalesce(approved_by, ''), coalesce(reason_sha256, ''), selector, subject_hmac IS NOT NULL, coalesce(subject_plain, ''), record_ids::text[], document_ids::text[], status, domains, attempts, created_at, updated_at`
 
 func scanErasure(row pgx.Row) (*Erasure, error) {
 	var e Erasure
 	var sel, dom []byte
-	if err := row.Scan(&e.ID, &e.RequestedBy, &e.Reason, &sel, &e.RecordIDs, &e.DocumentIDs, &e.Status, &dom, &e.Attempts, &e.CreatedAt, &e.UpdatedAt); err != nil {
+	if err := row.Scan(&e.ID, &e.RequestedBy, &e.ApprovedBy, &e.ReasonSHA256, &sel, &e.SubjectErasure, &e.subject, &e.RecordIDs, &e.DocumentIDs, &e.Status, &dom, &e.Attempts, &e.CreatedAt, &e.UpdatedAt); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, fail("NOT_FOUND", "erasure not found")
 		}
@@ -101,108 +113,296 @@ func scanErasure(row pgx.Row) (*Erasure, error) {
 	return &e, nil
 }
 
-// RequestErasure records the request and sets the barrier in one transaction: every matching record
-// and document gets erasure_id (and is revoked if still usable), so no read path serves its
-// plaintext from now on. The purge itself is the Worker's (Purge).
-func (s *Store) RequestErasure(ctx context.Context, tenant string, sel ErasureSelector, by string) (*Erasure, error) {
+// marker is the name that replaces a subject (and the one who did something) in what an erasure keeps: the same in all of this
+// erasure's rows, derived from the erasure and not from the subject, so it cannot be recomputed from a guessed name.
+func (e *Erasure) marker() string { return "erased-" + e.ID[:8] }
+
+// tenantKey returns the tenant's HMAC key; create makes it on first use. Without create, a tenant that has none yields nil.
+func tenantKey(ctx context.Context, tx pgx.Tx, tenant string, create bool) ([]byte, error) {
+	var key []byte
+	err := tx.QueryRow(ctx, `SELECT key FROM tenant_keys`).Scan(&key)
+	if err == nil {
+		return key, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) || !create {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	fresh := make([]byte, 32)
+	if _, err := rand.Read(fresh); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO tenant_keys (tenant_id, key) VALUES ($1, $2) ON CONFLICT DO NOTHING`, tenant, fresh); err != nil {
+		return nil, err
+	}
+	if err := tx.QueryRow(ctx, `SELECT key FROM tenant_keys`).Scan(&key); err != nil {
+		return nil, err
+	}
+	return key, nil
+}
+
+func hmacHex(key []byte, label, value string) string {
+	m := hmac.New(sha256.New, key)
+	m.Write([]byte(label + "\x00" + value))
+	return hex.EncodeToString(m.Sum(nil))
+}
+
+// SubjectUnderErasure reports whether an approved erasure of the subject is not yet verified (D82): memory is not written into
+// such a subject's scope. A tenant that has never made an erasure has no key and no erasure.
+func subjectUnderErasure(ctx context.Context, tx pgx.Tx, subject string) (bool, error) {
+	key, err := tenantKey(ctx, tx, "", false)
+	if err != nil || key == nil {
+		return false, err
+	}
+	var under bool
+	err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM erasures WHERE subject_hmac = $1 AND status IN ('pending', 'running', 'failed'))`, hmacHex(key, "subject", subject)).Scan(&under)
+	return under, err
+}
+
+// selectTargets finds the records and documents a selector matches now, in the caller's transaction (RLS binds the tenant).
+func selectTargets(ctx context.Context, tx pgx.Tx, sel ErasureSelector) (recordIDs, documentIDs []string, err error) {
+	add := func(dst *[]string, q string, args ...any) error {
+		rows, err := tx.Query(ctx, q, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var x string
+			if err := rows.Scan(&x); err != nil {
+				return err
+			}
+			*dst = append(*dst, x)
+		}
+		return rows.Err()
+	}
+	if len(sel.RecordIDs) > 0 {
+		if err := add(&recordIDs, `SELECT id::text FROM memory_records WHERE id = ANY($1::uuid[]) AND erasure_id IS NULL`, sel.RecordIDs); err != nil {
+			return nil, nil, err
+		}
+	}
+	if len(sel.DocumentIDs) > 0 {
+		if err := add(&documentIDs, `SELECT id::text FROM knowledge_documents WHERE id = ANY($1::uuid[]) AND erasure_id IS NULL`, sel.DocumentIDs); err != nil {
+			return nil, nil, err
+		}
+	}
+	if sel.Ref != "" {
+		if err := add(&recordIDs, `SELECT id::text FROM memory_records WHERE prov_ref = $1 AND erasure_id IS NULL`, sel.Ref); err != nil {
+			return nil, nil, err
+		}
+	}
+	if sel.Subject != "" {
+		if err := add(&recordIDs, `SELECT id::text FROM memory_records WHERE scope_kind = 'subject' AND scope_id = $1 AND erasure_id IS NULL`, sel.Subject); err != nil {
+			return nil, nil, err
+		}
+		if err := add(&documentIDs, `SELECT d.id::text FROM knowledge_documents d JOIN knowledge_bases kb ON kb.id = d.knowledge_base_id
+			WHERE kb.scope_kind = 'subject' AND kb.scope_id = $1 AND d.erasure_id IS NULL`, sel.Subject); err != nil {
+			return nil, nil, err
+		}
+	}
+	if sel.Entity != nil {
+		if err := add(&recordIDs, `SELECT object_id::text FROM entity_refs WHERE object_kind = 'memory' AND entity_type = $1 AND entity_id = $2`, sel.Entity.Type, sel.Entity.ID); err != nil {
+			return nil, nil, err
+		}
+		if err := add(&documentIDs, `SELECT object_id::text FROM entity_refs WHERE object_kind = 'knowledge' AND entity_type = $1 AND entity_id = $2`, sel.Entity.Type, sel.Entity.ID); err != nil {
+			return nil, nil, err
+		}
+	}
+	if len(documentIDs) > 0 { // the version a duplicate upload ended as is a name of the content (its title, its uri): it goes with the document (D81)
+		if err := add(&documentIDs, `SELECT a.duplicate_document_id::text FROM knowledge_aliases a JOIN knowledge_documents d ON d.id = a.duplicate_document_id
+			WHERE a.document_id = ANY($1::uuid[]) AND d.erasure_id IS NULL`, documentIDs); err != nil {
+			return nil, nil, err
+		}
+	}
+	return unique(recordIDs), unique(documentIDs), nil
+}
+
+// setBarrier puts the targets under the erasure: from here no read path returns their plaintext. The caller's transaction.
+func setBarrier(ctx context.Context, tx pgx.Tx, id, by string, recordIDs, documentIDs []string) error {
+	if len(recordIDs) > 0 {
+		if _, err := tx.Exec(ctx, `UPDATE memory_records SET erasure_id = $1, version = version + 1,
+			status = CASE WHEN status = 'revoked' THEN status ELSE 'revoked' END, revoked_at = coalesce(revoked_at, now()), revoked_by = coalesce(revoked_by, $2), revoked_reason = coalesce(revoked_reason, 'erasure')
+			WHERE id = ANY($3::uuid[]) AND erasure_id IS NULL`, id, by, recordIDs); err != nil {
+			return err
+		}
+	}
+	if len(documentIDs) > 0 {
+		if _, err := tx.Exec(ctx, `UPDATE knowledge_documents SET erasure_id = $1, revision = revision + 1,
+			status = CASE WHEN status = 'revoked' THEN status ELSE 'revoked' END, revoked_at = coalesce(revoked_at, now()), revoked_by = coalesce(revoked_by, $2), revoked_reason = coalesce(revoked_reason, 'erasure')
+			WHERE id = ANY($3::uuid[]) AND erasure_id IS NULL`, id, by, documentIDs); err != nil {
+			return err
+		}
+	}
+	_, err := retireProjectionEvents(ctx, tx, recordIDs, documentIDs) // D79: same transaction as the barrier
+	return err
+}
+
+func sha256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+// RequestErasure records a request (D82). It does not take effect: the erasure waits in awaiting_approval for another eraser (see
+// ApproveErasure), and only then are the targets selected and put under the barrier. It is idempotent: the same subject is one erasure
+// whoever asks and however often (created is false and the existing erasure comes back, whatever its state), and so is the same
+// Idempotency-Key from the same requester (the same key with another request is a CONFLICT). Nothing matching is not an error.
+func (s *Store) RequestErasure(ctx context.Context, tenant string, sel ErasureSelector, by, idemKey string) (out *Erasure, created bool, err error) {
+	if err := sel.Validate(); err != nil {
+		return nil, false, fail("INVALID", "%s", err)
+	}
+	if !IdempotencyKeyRE.MatchString(idemKey) {
+		return nil, false, fail("INVALID", "Idempotency-Key is required and must match %s", IdempotencyKeyRE.String())
+	}
+	err = s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
+		key, err := tenantKey(ctx, tx, tenant, true)
+		if err != nil {
+			return err
+		}
+		reqRaw, _ := json.Marshal(sel)
+		reqH := hmacHex(key, "request", string(reqRaw))
+		existingByKey := func() (*Erasure, error) {
+			var prev, id string
+			if err := tx.QueryRow(ctx, `SELECT id::text, request_hmac FROM erasures WHERE requested_by = $1 AND idem_key = $2`, by, idemKey).Scan(&id, &prev); err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return nil, nil
+				}
+				return nil, err
+			}
+			if prev != reqH {
+				return nil, fail("CONFLICT", "Idempotency-Key %s was used for a different request", idemKey)
+			}
+			return scanErasure(tx.QueryRow(ctx, `SELECT `+erasureCols+` FROM erasures WHERE id = $1`, id))
+		}
+		if out, err = existingByKey(); out != nil || err != nil {
+			return err
+		}
+		var subjH, subjPlain any
+		if sel.Subject != "" {
+			subjH, subjPlain = hmacHex(key, "subject", sel.Subject), sel.Subject
+		}
+		stored := sel
+		stored.Subject, stored.Reason = "", ""
+		selRaw, _ := json.Marshal(stored)
+		id := NewUUID()
+		tag, err := tx.Exec(ctx, `INSERT INTO erasures (id, tenant_id, requested_by, reason, selector, status, subject_hmac, subject_plain, reason_sha256, idem_key, request_hmac)
+			VALUES ($1, $2, $3, '', $4, 'awaiting_approval', $5, $6, $7, $8, $9) ON CONFLICT DO NOTHING`, id, tenant, by, selRaw, subjH, subjPlain, sha256Hex(sel.Reason), idemKey, reqH)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 { // the same subject, or the same key, was recorded first
+			if subjH != nil {
+				out, err = scanErasure(tx.QueryRow(ctx, `SELECT `+erasureCols+` FROM erasures WHERE subject_hmac = $1`, subjH))
+				return err
+			}
+			if out, err = existingByKey(); out != nil || err != nil {
+				return err
+			}
+			return fail("CONFLICT", "the request collided with another; repeat it")
+		}
+		created = true
+		// the audit of the request names no content, no subject, no reason
+		if err := Audit(ctx, tx, tenant, by, "erasure.request", id, map[string]any{"subjectErasure": sel.Subject != "", "reasonSha256": sha256Hex(sel.Reason)}); err != nil {
+			return err
+		}
+		out, err = scanErasure(tx.QueryRow(ctx, `SELECT `+erasureCols+` FROM erasures WHERE id = $1`, id))
+		return err
+	})
+	return out, created && err == nil, err
+}
+
+// ApproveErasure is the second pair of eyes (D82): another eraser than the requester. The targets are selected and put under the
+// barrier in this transaction and the erasure becomes pending; the purge is the Worker's (Purge). Approving an erasure that was
+// already approved returns it as it is; the requester approving their own is a CONFLICT.
+func (s *Store) ApproveErasure(ctx context.Context, tenant, id, by string) (*Erasure, error) {
+	if !IsUUID(id) {
+		return nil, fail("NOT_FOUND", "erasure not found")
+	}
+	var out *Erasure
+	err := s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
+		var status, requester, subject string
+		var selRaw []byte
+		if err := tx.QueryRow(ctx, `SELECT status, requested_by, selector, coalesce(subject_plain, '') FROM erasures WHERE id = $1 FOR UPDATE`, id).Scan(&status, &requester, &selRaw, &subject); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return fail("NOT_FOUND", "erasure not found")
+			}
+			return err
+		}
+		if status != "awaiting_approval" {
+			var err error
+			out, err = scanErasure(tx.QueryRow(ctx, `SELECT `+erasureCols+` FROM erasures WHERE id = $1`, id))
+			return err
+		}
+		if requester == by {
+			return fail("CONFLICT", "an erasure is approved by another eraser than the one who requested it")
+		}
+		var sel ErasureSelector
+		_ = json.Unmarshal(selRaw, &sel)
+		sel.Subject = subject
+		recordIDs, documentIDs, err := selectTargets(ctx, tx, sel)
+		if err != nil {
+			return err
+		}
+		if err := setBarrier(ctx, tx, id, by, recordIDs, documentIDs); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE erasures SET status = 'pending', approved_by = $2, approved_at = now(), record_ids = $3::uuid[], document_ids = $4::uuid[], updated_at = now() WHERE id = $1`,
+			id, by, orEmpty(recordIDs), orEmpty(documentIDs)); err != nil {
+			return err
+		}
+		if err := Audit(ctx, tx, tenant, by, "erasure.approve", id, map[string]any{"records": len(recordIDs), "documents": len(documentIDs), "requestedBy": requester}); err != nil {
+			return err
+		}
+		out, err = scanErasure(tx.QueryRow(ctx, `SELECT `+erasureCols+` FROM erasures WHERE id = $1`, id))
+		return err
+	})
+	return out, err
+}
+
+// EraseNow is an erasure that needs no second pair of eyes because the caller is entitled to it as the owner of the thing erased: the
+// member deleting their own memory, HOST removing what a deleted session wrote (D82). It selects the targets, sets the barrier and
+// records the erasure as approved by the same caller in one transaction; nil when nothing matched (no record is made). Purging is the
+// caller's next step (PurgeErasure) or the Worker's.
+func (s *Store) EraseNow(ctx context.Context, tenant string, sel ErasureSelector, by string) (*Erasure, error) {
+	if sel.Subject != "" {
+		return nil, fail("INVALID", "a subject erasure needs two erasers")
+	}
 	if err := sel.Validate(); err != nil {
 		return nil, fail("INVALID", "%s", err)
 	}
 	var out *Erasure
 	err := s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
-		id := NewUUID()
-		var recordIDs, documentIDs []string
-		add := func(dst *[]string, q string, args ...any) error {
-			rows, err := tx.Query(ctx, q, args...)
-			if err != nil {
-				return err
-			}
-			defer rows.Close()
-			for rows.Next() {
-				var x string
-				if err := rows.Scan(&x); err != nil {
-					return err
-				}
-				*dst = append(*dst, x)
-			}
-			return rows.Err()
+		recordIDs, documentIDs, err := selectTargets(ctx, tx, sel)
+		if err != nil {
+			return err
 		}
-		if len(sel.RecordIDs) > 0 {
-			if err := add(&recordIDs, `SELECT id::text FROM memory_records WHERE id = ANY($1::uuid[]) AND erasure_id IS NULL`, sel.RecordIDs); err != nil {
-				return err
-			}
-		}
-		if len(sel.DocumentIDs) > 0 {
-			if err := add(&documentIDs, `SELECT id::text FROM knowledge_documents WHERE id = ANY($1::uuid[]) AND erasure_id IS NULL`, sel.DocumentIDs); err != nil {
-				return err
-			}
-		}
-		if sel.Ref != "" {
-			if err := add(&recordIDs, `SELECT id::text FROM memory_records WHERE prov_ref = $1 AND erasure_id IS NULL`, sel.Ref); err != nil {
-				return err
-			}
-		}
-		if sel.Subject != "" {
-			if err := add(&recordIDs, `SELECT id::text FROM memory_records WHERE scope_kind = 'subject' AND scope_id = $1 AND erasure_id IS NULL`, sel.Subject); err != nil {
-				return err
-			}
-		}
-		if sel.Subject != "" {
-			if err := add(&documentIDs, `SELECT d.id::text FROM knowledge_documents d JOIN knowledge_bases kb ON kb.id = d.knowledge_base_id
-				WHERE kb.scope_kind = 'subject' AND kb.scope_id = $1 AND d.erasure_id IS NULL`, sel.Subject); err != nil {
-				return err
-			}
-		}
-		if sel.Entity != nil {
-			if err := add(&recordIDs, `SELECT object_id::text FROM entity_refs WHERE object_kind = 'memory' AND entity_type = $1 AND entity_id = $2`, sel.Entity.Type, sel.Entity.ID); err != nil {
-				return err
-			}
-			if err := add(&documentIDs, `SELECT object_id::text FROM entity_refs WHERE object_kind = 'knowledge' AND entity_type = $1 AND entity_id = $2`, sel.Entity.Type, sel.Entity.ID); err != nil {
-				return err
-			}
-		}
-		if len(documentIDs) > 0 { // the version a duplicate upload ended as is a name of the content (its title, its uri): it goes with the document (D81)
-			if err := add(&documentIDs, `SELECT a.duplicate_document_id::text FROM knowledge_aliases a JOIN knowledge_documents d ON d.id = a.duplicate_document_id
-				WHERE a.document_id = ANY($1::uuid[]) AND d.erasure_id IS NULL`, documentIDs); err != nil {
-				return err
-			}
-		}
-		recordIDs, documentIDs = unique(recordIDs), unique(documentIDs)
 		if len(recordIDs)+len(documentIDs) == 0 {
-			return fail("NOT_FOUND", "nothing matches the selector (or it is already under erasure)")
+			return nil
 		}
-		// the barrier: from here no read path returns the plaintext
-		if len(recordIDs) > 0 {
-			if _, err := tx.Exec(ctx, `UPDATE memory_records SET erasure_id = $1, version = version + 1,
-				status = CASE WHEN status = 'revoked' THEN status ELSE 'revoked' END, revoked_at = coalesce(revoked_at, now()), revoked_by = coalesce(revoked_by, $2), revoked_reason = coalesce(revoked_reason, 'erasure')
-				WHERE id = ANY($3::uuid[]) AND erasure_id IS NULL`, id, by, recordIDs); err != nil {
-				return err
-			}
-		}
-		if len(documentIDs) > 0 {
-			if _, err := tx.Exec(ctx, `UPDATE knowledge_documents SET erasure_id = $1, revision = revision + 1,
-				status = CASE WHEN status = 'revoked' THEN status ELSE 'revoked' END, revoked_at = coalesce(revoked_at, now()), revoked_by = coalesce(revoked_by, $2), revoked_reason = coalesce(revoked_reason, 'erasure')
-				WHERE id = ANY($3::uuid[]) AND erasure_id IS NULL`, id, by, documentIDs); err != nil {
-				return err
-			}
-		}
-		if _, err := retireProjectionEvents(ctx, tx, recordIDs, documentIDs); err != nil { // D79: same transaction as the barrier
+		id := NewUUID()
+		if err := setBarrier(ctx, tx, id, by, recordIDs, documentIDs); err != nil {
 			return err
 		}
-		selRaw, _ := json.Marshal(sel)
-		if _, err := tx.Exec(ctx, `INSERT INTO erasures (id, tenant_id, requested_by, reason, selector, record_ids, document_ids) VALUES ($1, $2, $3, $4, $5, $6::uuid[], $7::uuid[])`,
-			id, tenant, by, sel.Reason, selRaw, recordIDs, documentIDs); err != nil {
+		stored := sel
+		stored.Reason = ""
+		selRaw, _ := json.Marshal(stored)
+		if _, err := tx.Exec(ctx, `INSERT INTO erasures (id, tenant_id, requested_by, reason, selector, record_ids, document_ids, status, approved_by, approved_at, reason_sha256)
+			VALUES ($1, $2, $3, '', $4, $5::uuid[], $6::uuid[], 'pending', $3, now(), $7)`, id, tenant, by, selRaw, recordIDs, orEmpty(documentIDs), sha256Hex(sel.Reason)); err != nil {
 			return err
 		}
-		// the audit of the request names ids and counts, never content
-		if err := Audit(ctx, tx, tenant, by, "erasure.request", id, map[string]any{"records": len(recordIDs), "documents": len(documentIDs), "reason": sel.Reason}); err != nil {
+		if err := Audit(ctx, tx, tenant, by, "erasure.request", id, map[string]any{"records": len(recordIDs), "documents": len(documentIDs), "reasonSha256": sha256Hex(sel.Reason), "direct": true}); err != nil {
 			return err
 		}
-		var err error
 		out, err = scanErasure(tx.QueryRow(ctx, `SELECT `+erasureCols+` FROM erasures WHERE id = $1`, id))
 		return err
 	})
 	return out, err
+}
+
+// PurgeErasure runs the purge of one erasure now.
+func (s *Store) PurgeErasure(ctx context.Context, tenant, id string) error {
+	return s.purgeOne(ctx, tenant, id)
 }
 
 // retireProjectionEvents marks as processed, with the reason erased, every unprocessed projection event of the records and documents
@@ -231,6 +431,9 @@ func unique(xs []string) []string {
 
 // GetErasure returns one erasure with its progress.
 func (s *Store) GetErasure(ctx context.Context, tenant, id string) (*Erasure, error) {
+	if !IsUUID(id) {
+		return nil, fail("NOT_FOUND", "erasure not found")
+	}
 	var out *Erasure
 	err := s.InTenant(ctx, tenant, func(tx pgx.Tx) (err error) {
 		out, err = scanErasure(tx.QueryRow(ctx, `SELECT `+erasureCols+` FROM erasures WHERE id = $1`, id))
@@ -360,7 +563,19 @@ func (s *Store) purgeOne(ctx context.Context, tenant, id string) error {
 	}
 	s.noteNotWaiting(id)
 	return s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `UPDATE erasures SET status = $2, updated_at = now() WHERE id = $1`, id, status); err != nil {
+		if status == "verified" && e.subject != "" {
+			// a memory of the subject that was written while the purge ran (a write that began before the barrier and ended after
+			// it) is under no erasure yet: "verified" means none is left, so the domains run again over it (D82)
+			var stray int
+			if err := tx.QueryRow(ctx, `SELECT count(*) FROM memory_records WHERE scope_kind = 'subject' AND scope_id = $1 AND erasure_id IS NULL`, e.subject).Scan(&stray); err != nil {
+				return err
+			}
+			if stray > 0 {
+				_, err := tx.Exec(ctx, `UPDATE erasures SET status = 'pending', domains = '{}', updated_at = now() WHERE id = $1`, id)
+				return err
+			}
+		}
+		if _, err := tx.Exec(ctx, `UPDATE erasures SET status = $2, subject_plain = CASE WHEN $2 = 'verified' THEN NULL ELSE subject_plain END, updated_at = now() WHERE id = $1`, id, status); err != nil {
 			return err
 		}
 		return Audit(ctx, tx, tenant, "idp-cmi/erasure", "erasure."+status, id, map[string]any{"records": len(e.RecordIDs), "documents": len(e.DocumentIDs)})
@@ -374,7 +589,7 @@ func (s *Store) purgeDomain(ctx context.Context, tenant, domain string, e *Erasu
 		if err != nil {
 			return n, err
 		}
-		if e.Selector.Subject != "" { // the archives of the importer's jobs (D81)
+		if e.subject != "" { // the archives of the importer's jobs (D81)
 			m, err := s.deleteImportRecords(ctx, tenant)
 			return n + m, err
 		}
@@ -392,12 +607,24 @@ func (s *Store) purgeDomain(ctx context.Context, tenant, domain string, e *Erasu
 		}
 		switch domain {
 		case "content":
+			if e.subject != "" {
+				// what was written into the subject's scope after the barrier (or in flight when it was set) is selected again by the
+				// subject, now: it goes under this erasure too (D82)
+				if err := s.claimSubjectMemories(ctx, tx, e); err != nil {
+					return err
+				}
+			}
 			if err := count(`UPDATE memory_records SET content = $2, structured = NULL, tags = '{}', prov_ref = $2 WHERE id = ANY($1::uuid[])`, e.RecordIDs, Erased); err != nil {
 				return err
 			}
+			if e.subject != "" {
+				if err := s.scrubSubjectNames(ctx, tx, e, count); err != nil {
+					return err
+				}
+			}
 			var baseIDs []string
-			if e.Selector.Subject != "" {
-				rows, err := tx.Query(ctx, `SELECT id::text FROM knowledge_bases WHERE scope_kind = 'subject' AND scope_id = $1`, e.Selector.Subject)
+			if e.subject != "" {
+				rows, err := tx.Query(ctx, `SELECT id::text FROM knowledge_bases WHERE scope_kind = 'subject' AND scope_id = $1`, e.subject)
 				if err != nil {
 					return err
 				}
@@ -417,23 +644,23 @@ func (s *Store) purgeDomain(ctx context.Context, tenant, domain string, e *Erasu
 					return err
 				}
 				// a document the subject withdrew names them as the one who did
-				if err := count(`UPDATE knowledge_documents SET revoked_by = $2 WHERE revoked_by = $1`, e.Selector.Subject, Erased); err != nil {
+				if err := count(`UPDATE knowledge_documents SET revoked_by = $2 WHERE revoked_by = $1`, e.subject, Erased); err != nil {
 					return err
 				}
 				// the owner field of any document that names the subject
-				if err := count(`UPDATE knowledge_documents SET owner = '' WHERE owner = $1`, e.Selector.Subject); err != nil {
+				if err := count(`UPDATE knowledge_documents SET owner = '' WHERE owner = $1`, e.subject); err != nil {
 					return err
 				}
 				// what the subject wrote in reports (the words, who) and when resolving them (who, the note): a placeholder stays (D81)
-				if err := count(`UPDATE knowledge_reports SET text = $2, where_text = '', reported_by = $2 WHERE reported_by = $1`, e.Selector.Subject, Erased); err != nil {
+				if err := count(`UPDATE knowledge_reports SET text = $2, where_text = '', reported_by = $2 WHERE reported_by = $1`, e.subject, Erased); err != nil {
 					return err
 				}
-				if err := count(`UPDATE knowledge_reports SET resolved_by = $2, note = '' WHERE resolved_by = $1`, e.Selector.Subject, Erased); err != nil {
+				if err := count(`UPDATE knowledge_reports SET resolved_by = $2, note = '' WHERE resolved_by = $1`, e.subject, Erased); err != nil {
 					return err
 				}
 				// the jobs that expanded archives for the subject: their entries (the file names) go, the job is ended and anonymous
 				// until the originals domain has deleted its archive
-				if err := func() error { k, err := anonymizeImportsOf(ctx, tx, e.Selector.Subject); n += k; return err }(); err != nil {
+				if err := func() error { k, err := anonymizeImportsOf(ctx, tx, e.subject); n += k; return err }(); err != nil {
 					return err
 				}
 				// the personal base itself names the subject (its scope, and its name is a slug of the subject): it is renamed
@@ -504,14 +731,29 @@ func (s *Store) purgeDomain(ctx context.Context, tenant, domain string, e *Erasu
 			if err := s.redactPackages(ctx, tx, e, &n); err != nil {
 				return err
 			}
-			if e.Selector.Subject != "" {
+			if e.subject != "" {
 				return s.redactSubjectPackages(ctx, tx, e, &n)
 			}
 			return nil
 		case "audit":
-			// audit rows keep action, subject, time and ids; the detail that may carry content is reduced
-			return count(`UPDATE audit_events SET detail = jsonb_build_object('erased', true, 'erasureId', $2::text) WHERE resource_id = ANY($1::text[]) AND (action IN ('memory.create', 'knowledge.create', 'knowledge.original.duplicate') OR action LIKE 'knowledge.ingest.%')`,
-				append(append([]string{}, e.RecordIDs...), e.DocumentIDs...), e.ID)
+			// audit rows keep action, time and ids; the detail that may carry content is reduced
+			if err := count(`UPDATE audit_events SET detail = jsonb_build_object('erased', true, 'erasureId', $2::text) WHERE resource_id = ANY($1::text[]) AND (action IN ('memory.create', 'knowledge.create', 'knowledge.original.duplicate') OR action LIKE 'knowledge.ingest.%')`,
+				append(append([]string{}, e.RecordIDs...), e.DocumentIDs...), e.ID); err != nil {
+				return err
+			}
+			if e.subject != "" { // and the subject column names the marker, not the person (D82)
+				if err := count(`UPDATE audit_events SET subject = $2 WHERE subject = $1`, e.subject, e.marker()); err != nil {
+					return err
+				}
+				return count(`UPDATE audit_events SET detail = replace(detail::text, $1::text, $2::text)::jsonb WHERE detail IS NOT NULL AND position($1::text in detail::text) > 0`, jsonEscaped(e.subject), e.marker())
+			}
+			return nil
+		case "idempotency":
+			// a write's recorded answer repeats what was written, and the key row names who wrote (D19): the subject's rows, and the
+			// answers that carry the subject or an erased record's id, go (D82). Their request digests would confirm a guessed content.
+			ids := append(append([]string{}, e.RecordIDs...), e.DocumentIDs...)
+			return count(`DELETE FROM idempotency_keys WHERE ($1 <> '' AND (subject = $1 OR position($1 in response::text) > 0))
+				OR EXISTS (SELECT 1 FROM unnest($2::text[]) x WHERE position(x in response::text) > 0)`, e.subject, ids)
 		}
 		return fmt.Errorf("unknown domain %s", domain)
 	})
@@ -524,7 +766,7 @@ func (s *Store) claimPersonalDocuments(ctx context.Context, tx pgx.Tx, e *Erasur
 	rows, err := tx.Query(ctx, `UPDATE knowledge_documents d SET erasure_id = $1, revision = d.revision + 1, status = 'revoked',
 		revoked_at = coalesce(d.revoked_at, now()), revoked_by = coalesce(d.revoked_by, $2), revoked_reason = coalesce(d.revoked_reason, 'erasure')
 		FROM knowledge_bases kb WHERE kb.id = d.knowledge_base_id AND kb.scope_kind = 'subject' AND kb.scope_id = $3 AND d.erasure_id IS NULL
-		RETURNING d.id::text`, e.ID, e.RequestedBy, e.Selector.Subject)
+		RETURNING d.id::text`, e.ID, e.RequestedBy, e.subject)
 	if err != nil {
 		return err
 	}
@@ -554,7 +796,7 @@ func (s *Store) claimPersonalDocuments(ctx context.Context, tx pgx.Tx, e *Erasur
 // verifyPersonalErased fails the content domain while any document of the subject's personal base is not under the
 // erasure or any of its chunks still holds text: "verified" means they are gone.
 func (s *Store) verifyPersonalErased(ctx context.Context, tx pgx.Tx, e *Erasure, baseIDs []string) error {
-	if e.Selector.Subject == "" {
+	if e.subject == "" {
 		return nil
 	}
 	var open, text int
@@ -575,7 +817,7 @@ func (s *Store) verifyPersonalErased(ctx context.Context, tx pgx.Tx, e *Erasure,
 // recomputed from a guessed name. What the packages cited is redacted by redactPackages when it is theirs to erase.
 func (s *Store) redactSubjectPackages(ctx context.Context, tx pgx.Tx, e *Erasure, n *int) error {
 	marker := "erased-" + e.ID[:8]
-	rows, err := tx.Query(ctx, `SELECT id::text, document FROM context_packages WHERE requested_by = $1`, e.Selector.Subject)
+	rows, err := tx.Query(ctx, `SELECT id::text, document FROM context_packages WHERE requested_by = $1`, e.subject)
 	if err != nil {
 		return err
 	}
@@ -594,7 +836,7 @@ func (s *Store) redactSubjectPackages(ctx context.Context, tx pgx.Tx, e *Erasure
 		return err
 	}
 	rescope := func(m map[string]any) {
-		if sc, ok := m["scope"].(map[string]any); ok && sc["id"] == e.Selector.Subject {
+		if sc, ok := m["scope"].(map[string]any); ok && sc["id"] == e.subject {
 			sc["id"] = marker
 		}
 	}
@@ -618,7 +860,11 @@ func (s *Store) redactSubjectPackages(ctx context.Context, tx pgx.Tx, e *Erasure
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE context_packages SET document = $2, requested_by = $3, redacted = true WHERE id = $1`, p.id, string(raw), marker); err != nil {
+		digest, err := redactedDigest(raw)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE context_packages SET document = $2, requested_by = $3, redacted = true, digest = $4 WHERE id = $1`, p.id, string(raw), marker, digest); err != nil {
 			return err
 		}
 		*n++
@@ -726,10 +972,101 @@ func (s *Store) redactPackages(ctx context.Context, tx pgx.Tx, e *Erasure, n *in
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE context_packages SET document = $2, redacted = true WHERE id = $1`, p.id, string(raw)); err != nil {
+		digest, err := redactedDigest(raw)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE context_packages SET document = $2, redacted = true, digest = $3 WHERE id = $1`, p.id, string(raw), digest); err != nil {
 			return err
 		}
 		*n++
+	}
+	return nil
+}
+
+// redactedDigest is the digest of a package after its text was redacted (D82). The sealed digest is the hash of the original document,
+// so anyone who guesses the question can recompute it and see that the guess was right; once the query is gone that confirmation
+// must be gone too, and the original digest with it. What stays is the digest of the redacted document, which says nothing about the
+// original; `redacted` still tells the reader that the package is not what was sealed.
+func redactedDigest(doc []byte) (string, error) { return canonical.Digest(json.RawMessage(doc)) }
+
+// jsonEscaped is s as it appears inside a JSON string (without the quotes), for replacing it in the text form of a jsonb value.
+func jsonEscaped(s string) string {
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(s)
+	out := strings.TrimSpace(b.String())
+	return out[1 : len(out)-1]
+}
+
+// claimSubjectMemories puts under the erasure the memories that reached the subject's scope after the request was approved.
+func (s *Store) claimSubjectMemories(ctx context.Context, tx pgx.Tx, e *Erasure) error {
+	rows, err := tx.Query(ctx, `SELECT id::text FROM memory_records WHERE scope_kind = 'subject' AND scope_id = $1 AND erasure_id IS NULL`, e.subject)
+	if err != nil {
+		return err
+	}
+	var late []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		late = append(late, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(late) == 0 {
+		return nil
+	}
+	if err := setBarrier(ctx, tx, e.ID, e.marker(), late, nil); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE erasures SET record_ids = record_ids || $2::uuid[] WHERE id = $1`, e.ID, late); err != nil {
+		return err
+	}
+	e.RecordIDs = append(e.RecordIDs, late...)
+	return nil
+}
+
+// scrubSubjectNames takes the subject's name out of what stays after a subject erasure (D82): the scope of their records, who wrote,
+// recorded or withdrew something, and the lists that name them. A list that names a subject among others keeps a place for them (the
+// marker), so that an ACL which named only them does not become an ACL that names no one, which would let everyone read.
+func (s *Store) scrubSubjectNames(ctx context.Context, tx pgx.Tx, e *Erasure, count func(q string, args ...any) error) error {
+	m := e.marker()
+	stmts := []string{
+		`UPDATE memory_records SET scope_id = $2 WHERE scope_kind = 'subject' AND scope_id = $1`,
+		`UPDATE memory_records SET created_by = $2 WHERE created_by = $1`,
+		`UPDATE memory_records SET prov_recorded_by = $2 WHERE prov_recorded_by = $1`,
+		`UPDATE memory_records SET revoked_by = $2 WHERE revoked_by = $1`,
+		`UPDATE memory_records SET acl_subjects = array_replace(acl_subjects, $1, $2) WHERE $1 = ANY(acl_subjects)`,
+		`UPDATE knowledge_documents SET acl_subjects = array_replace(acl_subjects, $1, $2) WHERE $1 = ANY(acl_subjects)`,
+		`UPDATE knowledge_documents SET created_by = $2 WHERE created_by = $1`,
+		`UPDATE knowledge_bases SET created_by = $2 WHERE created_by = $1`,
+		`UPDATE knowledge_bases SET manager_subjects = array_remove(manager_subjects, $1) WHERE $1 = ANY(manager_subjects)`,
+		`UPDATE units SET members = array_remove(members, $1) WHERE $1 = ANY(members)`,
+		`UPDATE units SET updated_by = $2 WHERE updated_by = $1`,
+		`UPDATE sources SET created_by = $2 WHERE created_by = $1`,
+		`UPDATE connectors SET created_by = $2 WHERE created_by = $1`,
+		`UPDATE consolidations SET created_by = $2 WHERE created_by = $1`,
+		`UPDATE consolidations SET acl_subjects = array_replace(acl_subjects, $1, $2) WHERE $1 = ANY(acl_subjects)`,
+		`UPDATE ingest_jobs SET acl_subjects = array_replace(acl_subjects, $1, $2) WHERE $1 = ANY(acl_subjects)`,
+		`UPDATE evaluations SET created_by = $2 WHERE created_by = $1`,
+		`UPDATE tenant_policies SET updated_by = $2 WHERE updated_by = $1`,
+		`UPDATE knowledge_aliases SET created_by = $2 WHERE created_by = $1`,
+		`UPDATE knowledge_conversions SET requested_by = $2 WHERE requested_by = $1`,
+	}
+	for _, q := range stmts {
+		args := []any{e.subject, m}
+		if !strings.Contains(q, "$2") {
+			args = args[:1]
+		}
+		if err := count(q, args...); err != nil {
+			return err
+		}
 	}
 	return nil
 }

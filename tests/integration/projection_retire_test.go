@@ -63,7 +63,7 @@ func TestErasingADocumentRetiresItsQueuedEventsOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.must(201, "POST", "/api/v1/erasures", "alice", map[string]any{"documentIds": []string{a}, "reason": "retire"})
+	e.erased(map[string]any{"documentIds": []string{a}, "reason": "retire"})
 	if o, r, x := eventState(t, conn, a); o != 0 || r != open || x != 0 {
 		t.Fatalf("document a: %d open, %d retired (want %d), %d processed otherwise", o, r, open, x)
 	}
@@ -96,7 +96,7 @@ func TestBacklogAndLagIgnoreRetiredEvents(t *testing.T) {
 	if lag, _ := e.store.ProjectionLag(ctx, e.tenantA); lag < 3000 {
 		t.Fatalf("setup lag %v", lag)
 	}
-	e.must(201, "POST", "/api/v1/erasures", "alice", map[string]any{"documentIds": []string{a}, "reason": "retire"})
+	e.erased(map[string]any{"documentIds": []string{a}, "reason": "retire"})
 	lag, err := e.store.ProjectionLag(ctx, e.tenantA)
 	st, err2 := e.store.ProjectionBacklog(ctx, e.tenantA)
 	if err != nil || err2 != nil || lag != 0 || st.Pending != 0 || st.OldestAgeSeconds != 0 || len(st.ByKind) != 0 {
@@ -120,7 +120,7 @@ func TestSubjectErasureRetiresMemoryAndChunkEvents(t *testing.T) {
 	if o < 5 || oo < 3 {
 		t.Fatalf("setup %d %d", o, oo)
 	}
-	e.must(201, "POST", "/api/v1/erasures", "alice", map[string]any{"subject": "bob", "reason": "left"})
+	e.erased(map[string]any{"subject": "bob", "reason": "left"})
 	if open, retired, other := eventState(t, conn, mine...); open != 0 || retired != o || other != 0 {
 		t.Fatalf("bob's events: %d open, %d retired (want %d), %d other", open, retired, o, other)
 	}
@@ -136,7 +136,7 @@ func TestRetiringIsIdempotentAndCatchesWhatArrivesBeforeThePurge(t *testing.T) {
 	conn := retireOwner(e, t)
 	a := e.must(201, "POST", "/api/v1/knowledge/documents", "alice", kbDoc("handbook", "handbook://late", "", longText("lateevent", 10)))["documentId"].(string)
 	other := e.must(201, "POST", "/api/v1/knowledge/documents", "alice", kbDoc("handbook", "handbook://keep", "", longText("keepevent", 10)))["documentId"].(string)
-	e.must(201, "POST", "/api/v1/erasures", "alice", map[string]any{"documentIds": []string{a}, "reason": "retire"})
+	e.erased(map[string]any{"documentIds": []string{a}, "reason": "retire"})
 	_, retired, _ := eventState(t, conn, a)
 	// an event a writer queued between the barrier and the purge (a transaction that started before it)
 	if _, err := conn.Exec(ctx, `INSERT INTO projection_events (tenant_id, kind, object_id, seq, version, action) VALUES ($1, 'chunk', $2, 99, 1, 'upsert')`, e.tenantA, a); err != nil {
@@ -265,7 +265,7 @@ func TestBackfillWritesNoVectorForARowThatChangedMeanwhile(t *testing.T) {
 			id := e.must(201, "POST", "/v1/memory/records", "bob", memory("assistant", "guard", "tenant", "", "backfillguard row", "internal", e.now))["recordId"].(string)
 			doc := e.must(201, "POST", "/api/v1/knowledge/documents", "alice", kbDoc("handbook", "handbook://g", "", "guard document"))["documentId"].(string)
 			if tc.name == "an erasure" {
-				e.must(201, "POST", "/api/v1/erasures", "alice", map[string]any{"documentIds": []string{doc}, "reason": "x"})
+				e.erased(map[string]any{"documentIds": []string{doc}, "reason": "x"})
 			}
 			e.store.Embedder = &hookEmbedder{blockingEmbedder: &blockingEmbedder{inner: e.embedder}, during: func() {
 				if _, err := conn.Exec(ctx, tc.sql); err != nil {

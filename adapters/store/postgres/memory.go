@@ -147,6 +147,13 @@ func (s *Store) insertMemory(ctx context.Context, tx pgx.Tx, tenant string, in c
 	if err != nil {
 		return nil, fail("CONFLICT", "source %s is not registered", in.Provenance.Source)
 	}
+	if in.Scope.Kind == cmi.ScopeSubject { // D82: nothing is written about a subject whose erasure is under way
+		if under, err := subjectUnderErasure(ctx, tx, in.Scope.ID); err != nil {
+			return nil, err
+		} else if under {
+			return nil, fail("CONFLICT", "the subject is being erased: no memory is written into their scope")
+		}
+	}
 	policy, err := policyOf(ctx, tx, tenant)
 	if err != nil {
 		return nil, err
@@ -289,22 +296,38 @@ func (s *Store) listMemory(ctx context.Context, tenant string, scope cmi.Scope, 
 	return out, err
 }
 
-// RevokeOwnMemory withdraws one record of the principal's own subject scope, whoever wrote it (ADR-0001 D26: a
-// person may erase what is remembered about them). It never touches another scope.
+// RevokeOwnMemory erases one record of the principal's own subject scope, whoever wrote it (ADR-0001 D26: a person may erase
+// what is remembered about them). Since H6 (D82, the decision of 2026-12-02) it is a real erasure through the machinery of D20: the
+// record is hidden at once and its text, vectors, search terms, entity references and packages' copies are purged, not only marked
+// revoked. It never touches another scope. The purge is run here; should it fail, the erasure stays pending for the Worker.
 func (s *Store) RevokeOwnMemory(ctx context.Context, tenant, id, subject, reason string) (int, error) {
-	n := 0
-	err := s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `UPDATE memory_records SET status = 'revoked', revoked_at = now(), revoked_by = $1, revoked_reason = $2, version = version + 1
-			WHERE id = $3 AND status <> 'revoked' AND scope_kind = 'subject' AND scope_id = $1`, subject, reason, id)
-		if err != nil {
-			return err
-		}
-		if n = int(tag.RowsAffected()); n == 0 {
-			return fail("NOT_FOUND", "no revocable record %s in your own scope", id)
-		}
-		return Audit(ctx, tx, tenant, subject, "memory.revoke_own", id, map[string]any{"reason": reason})
-	})
-	return n, err
+	if !IsUUID(id) {
+		return 0, fail("NOT_FOUND", "no record %s in your own scope", id)
+	}
+	if strings.TrimSpace(reason) == "" {
+		reason = "the member deleted this memory"
+	}
+	if len(reason) > 500 {
+		reason = reason[:500]
+	}
+	var mine bool
+	if err := s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM memory_records WHERE id = $1 AND scope_kind = 'subject' AND scope_id = $2 AND erasure_id IS NULL)`, id, subject).Scan(&mine)
+	}); err != nil {
+		return 0, err
+	}
+	if !mine {
+		return 0, fail("NOT_FOUND", "no record %s in your own scope", id)
+	}
+	er, err := s.EraseNow(ctx, tenant, ErasureSelector{RecordIDs: []string{id}, Reason: reason}, subject)
+	if err != nil {
+		return 0, err
+	}
+	if er == nil { // erased by someone else between the two statements
+		return 0, fail("NOT_FOUND", "no record %s in your own scope", id)
+	}
+	_ = s.PurgeErasure(ctx, tenant, er.ID) // a failed purge is the Worker's to retry; the barrier already hides the record
+	return 1, nil
 }
 
 // RevokeMemory withdraws records by id or by provenance reference (D6). It returns how many were

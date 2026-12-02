@@ -266,7 +266,7 @@ func TestErasingTheCanonicalDocumentTakesItsAliasesWithIt(t *testing.T) {
 	c.drain()
 	b := c.stub("bob", "alias-name.pdf", "placeholder")
 	c.putRaw("bob", b, mediaPDF, "%PDF-1.4 ONYX")
-	c.e.must(201, "POST", "/api/v1/erasures", "alice", map[string]any{"documentIds": []string{a}, "reason": "erase the canonical"})
+	c.e.erased(map[string]any{"documentIds": []string{a}, "reason": "erase the canonical"})
 	if n, err := c.e.store.Purge(t.Context(), c.e.tenantA, 5); err != nil || n != 1 {
 		t.Fatalf("purge %d %v", n, err)
 	}

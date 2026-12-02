@@ -166,14 +166,14 @@ func TestErasureFindsThePackagesThatReturnedNothing(t *testing.T) {
 	if omittedBudget(tiny) != 1 || omittedFlagged(flagged) != 1 {
 		t.Fatalf("setup: %v %v", tiny["package"].(map[string]any)["omitted"], flagged["package"].(map[string]any)["omitted"])
 	}
-	e.must(201, "POST", "/api/v1/erasures", "alice", map[string]any{"documentIds": []string{id}, "reason": "legal"})
+	e.erased(map[string]any{"documentIds": []string{id}, "reason": "legal"})
 	if _, err := e.store.Purge(context.Background(), e.tenantA, 5); err != nil {
 		t.Fatal(err)
 	}
 	for name, p := range map[string]map[string]any{"a budget too small": tiny, "only flagged hits": flagged, "a locator that matches nothing": nothing} {
 		got := e.must(200, "GET", "/v1/context/packages/"+p["packageId"].(string), "carol", nil)
 		doc := got["package"].(map[string]any)
-		if got["redacted"] != true || doc["query"] != "[erased]" || got["digest"] != p["digest"] {
+		if got["redacted"] != true || doc["query"] != "[erased]" || got["digest"] == p["digest"] { // H6 (D82): the sealed digest would confirm a guessed question
 			t.Fatalf("%s: %v", name, got)
 		}
 		if strings.Contains(fmt.Sprint(got), "emptyquartz") || strings.Contains(fmt.Sprint(got), "Missing") || strings.Contains(fmt.Sprint(got), "trapquartz") {
@@ -196,7 +196,7 @@ func TestErasureClearsTheWorksheetAndTableNamesOfAPackage(t *testing.T) {
 	if loc := fmt.Sprint(items(p)[0]["locator"]); !strings.Contains(loc, "Salaries 2026") || !strings.Contains(loc, "Payroll Q1") || !strings.Contains(loc, "A2:B5") {
 		t.Fatalf("setup: %s", loc)
 	}
-	e.must(201, "POST", "/api/v1/erasures", "alice", map[string]any{"documentIds": []string{id}, "reason": "legal"})
+	e.erased(map[string]any{"documentIds": []string{id}, "reason": "legal"})
 	if _, err := e.store.Purge(context.Background(), e.tenantA, 5); err != nil {
 		t.Fatal(err)
 	}
@@ -582,7 +582,7 @@ func TestErasingTheVersionTheCallerNamedRedactsThePackage(t *testing.T) {
 	if len(items(f)) != 1 || items(f)[0]["id"] == v1 {
 		t.Fatalf("setup: the id of the older version reads the newer: %v", items(f))
 	}
-	e.must(201, "POST", "/api/v1/erasures", "alice", map[string]any{"documentIds": []string{v1}, "reason": "legal"})
+	e.erased(map[string]any{"documentIds": []string{v1}, "reason": "legal"})
 	if _, err := e.store.Purge(context.Background(), e.tenantA, 5); err != nil {
 		t.Fatal(err)
 	}

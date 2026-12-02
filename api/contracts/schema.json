@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:idp:telos:cmi:1.8.0",
-  "title": "idp.telos.cmi 1.8.0",
-  "description": "idp-cmi（Context, Memory & Knowledge Infrastructure）对外发布的契约：ContextPackage（解析上下文得到的不可变、内容寻址的包，ADR-0001 D5）、ContextItem、MemoryRecord（记忆记录，D3）、Source（来源，D2）、KnowledgeDocument（知识文档的元数据，D4）、Envelope（包加摘要）、Entity（显式的业务对象引用，D13）。1.1.0 相对 1.0.0 只做新增：MemoryRecord 与 KnowledgeDocument 的 entities 与 flags（D12 写入时扫描的标记）、ContextItem 的 entities / match（D11 混合检索的命中方式）/ flags。生产者是 idp-cmi，权威副本在 idp-cmi/api/contracts/，由 go test ./internal/cmi -run TestContract 保证与实现一致；idp-contracts 中的副本只能与之逐字节相同。JSON Schema 只描述形状与可本地判定的规则；摘要是否匹配由 cmi.Open 判定，可见性与时效由 CMI 的查询判定。 1.2.0 相对 1.1.0 只做新增（M5）：MemoryRecord 的 version 与 KnowledgeDocument 的 revision（D19 预期版本）；MemoryRecord 的 status 增 candidate / disputed 与 disputedBy（D21）；Scope kind 增 organization / team / project、MemoryRecord 增 sharedFrom、ContextItem 增 scope（D22）；新定义 Verification 与 ItemStatus（D24 消费时复验）。 1.3.0 相对 1.2.0 只做新增：ContextPackage 的 asOf 与定义 AsOf（D25）、ContextPackage 的 projectionLag（D26）。 1.4.0 相对 1.3.0 只做新增：ContextPackage 的 omitted 与定义 Omitted（D28）。 1.5.0 相对 1.4.0 只做新增：新定义 KnowledgeBase；KnowledgeDocument 增 knowledgeBase、validFrom、docType、owner、reviewDue、original（对象键不在契约里）；ContextItem 增 locator。 1.6.0 相对 1.5.0 只做新增（KB3，D61 起）：KnowledgeDocument 增 ingest（原件转成文本的状态），status 增 pending（原件的文本还在提取，这一版尚未生效、不取代任何版本）；ContextItem 的 locator 增 slide、sheet、range（PPTX 的幻灯片、XLSX 的工作表与单元格范围）。 1.7.0 相对 1.6.0 只做新增（KB8，D71 起）：ContextItem 的 match 增 exact，增 hits（find 在这一项的 excerpt 里命中的位置：offset 与 length，按字符，即 Unicode 码点，excerpt 是返回的原样）与 hitCount（这一块里命中的总数）。解析请求的 knowledgeBases 与 docTypes、POST /v1/context/read 与 POST /v1/context/find 在 api/openapi.yaml 里；read 与 find 产出的包还是 ContextPackage；read、find 的请求另有可选的 scope（点名别的成员的个人库）与 sources（D78），purpose 是调用者给的（缺省 read 或 find）。 1.8.0 相对 1.7.0 只做新增（KB5，D81）：KnowledgeDocument 增 aliases（上传时内容与本版相同、只作为本版的别名登记的 uri），status 增 duplicate（这一版的原件与同一知识库里别的文档相同，不存原件、不转换、不进索引、不计配额）；新定义 KnowledgeReport（对出处的报错）、KnowledgeImport（压缩包导入任务及其逐条结果）、DocumentOutline（现行版本的位置列表，不含正文）、OriginalDuplicate（存原件遇到重复时的应答）。路由在 api/openapi.yaml：POST/GET /v1/knowledge/imports、POST /v1/knowledge/documents/{id}/reports、GET /v1/knowledge/reports、POST /v1/knowledge/reports/{id}/resolve、GET /v1/knowledge/documents/{id}/outline；两条文档列表增过滤参数 reviewOverdue 与 owner=me；成员的文档列表还有 knowledgeBase（me 或库名）、status、docType；新定义 MemberKnowledgeBase（GET /v1/knowledge/bases，成员路由：看得到的库加 canWrite 与 canManage）；个人库里不写 source 的直接创建用个人库的来源或租户里第一个 user 来源。",
+  "$id": "urn:idp:telos:cmi:1.9.0",
+  "title": "idp.telos.cmi 1.9.0",
+  "description": "idp-cmi（Context, Memory & Knowledge Infrastructure）对外发布的契约：ContextPackage（解析上下文得到的不可变、内容寻址的包，ADR-0001 D5）、ContextItem、MemoryRecord（记忆记录，D3）、Source（来源，D2）、KnowledgeDocument（知识文档的元数据，D4）、Envelope（包加摘要）、Entity（显式的业务对象引用，D13）。1.1.0 相对 1.0.0 只做新增：MemoryRecord 与 KnowledgeDocument 的 entities 与 flags（D12 写入时扫描的标记）、ContextItem 的 entities / match（D11 混合检索的命中方式）/ flags。生产者是 idp-cmi，权威副本在 idp-cmi/api/contracts/，由 go test ./internal/cmi -run TestContract 保证与实现一致；idp-contracts 中的副本只能与之逐字节相同。JSON Schema 只描述形状与可本地判定的规则；摘要是否匹配由 cmi.Open 判定，可见性与时效由 CMI 的查询判定。 1.2.0 相对 1.1.0 只做新增（M5）：MemoryRecord 的 version 与 KnowledgeDocument 的 revision（D19 预期版本）；MemoryRecord 的 status 增 candidate / disputed 与 disputedBy（D21）；Scope kind 增 organization / team / project、MemoryRecord 增 sharedFrom、ContextItem 增 scope（D22）；新定义 Verification 与 ItemStatus（D24 消费时复验）。 1.3.0 相对 1.2.0 只做新增：ContextPackage 的 asOf 与定义 AsOf（D25）、ContextPackage 的 projectionLag（D26）。 1.4.0 相对 1.3.0 只做新增：ContextPackage 的 omitted 与定义 Omitted（D28）。 1.5.0 相对 1.4.0 只做新增：新定义 KnowledgeBase；KnowledgeDocument 增 knowledgeBase、validFrom、docType、owner、reviewDue、original（对象键不在契约里）；ContextItem 增 locator。 1.6.0 相对 1.5.0 只做新增（KB3，D61 起）：KnowledgeDocument 增 ingest（原件转成文本的状态），status 增 pending（原件的文本还在提取，这一版尚未生效、不取代任何版本）；ContextItem 的 locator 增 slide、sheet、range（PPTX 的幻灯片、XLSX 的工作表与单元格范围）。 1.7.0 相对 1.6.0 只做新增（KB8，D71 起）：ContextItem 的 match 增 exact，增 hits（find 在这一项的 excerpt 里命中的位置：offset 与 length，按字符，即 Unicode 码点，excerpt 是返回的原样）与 hitCount（这一块里命中的总数）。解析请求的 knowledgeBases 与 docTypes、POST /v1/context/read 与 POST /v1/context/find 在 api/openapi.yaml 里；read 与 find 产出的包还是 ContextPackage；read、find 的请求另有可选的 scope（点名别的成员的个人库）与 sources（D78），purpose 是调用者给的（缺省 read 或 find）。 1.8.0 相对 1.7.0 只做新增（KB5，D81）：KnowledgeDocument 增 aliases（上传时内容与本版相同、只作为本版的别名登记的 uri），status 增 duplicate（这一版的原件与同一知识库里别的文档相同，不存原件、不转换、不进索引、不计配额）；新定义 KnowledgeReport（对出处的报错）、KnowledgeImport（压缩包导入任务及其逐条结果）、DocumentOutline（现行版本的位置列表，不含正文）、OriginalDuplicate（存原件遇到重复时的应答）。路由在 api/openapi.yaml：POST/GET /v1/knowledge/imports、POST /v1/knowledge/documents/{id}/reports、GET /v1/knowledge/reports、POST /v1/knowledge/reports/{id}/resolve、GET /v1/knowledge/documents/{id}/outline；两条文档列表增过滤参数 reviewOverdue 与 owner=me；成员的文档列表还有 knowledgeBase（me 或库名）、status、docType；新定义 MemberKnowledgeBase（GET /v1/knowledge/bases，成员路由：看得到的库加 canWrite 与 canManage）；个人库里不写 source 的直接创建用个人库的来源或租户里第一个 user 来源。 1.9.0（H6，D82）只做新增：Erasure（擦除的状态与保留的处理记录；新状态 awaiting_approval，主体只以 HMAC 保存，所以记录里没有主体）与 HostRedaction（HOST 专用清理路由的应答）。",
   "oneOf": [
     {
       "$ref": "#/$defs/ContextPackage"
@@ -39,6 +39,12 @@
     },
     {
       "$ref": "#/$defs/MemberKnowledgeBase"
+    },
+    {
+      "$ref": "#/$defs/Erasure"
+    },
+    {
+      "$ref": "#/$defs/HostRedaction"
     }
   ],
   "$defs": {
@@ -1175,6 +1181,41 @@
       "required": ["duplicateOf"],
       "properties": {
         "duplicateOf": {"type": "object", "additionalProperties": false, "required": ["documentId", "uri"], "properties": {"documentId": {"type": "string", "minLength": 1}, "uri": {"type": "string", "minLength": 1, "maxLength": 2048}}}
+      }
+    },
+    "Erasure": {
+      "title": "Erasure",
+      "description": "一次擦除（1.9.0，H6、D82）：POST /api/v1/erasures 与 GET /api/v1/erasures/{id} 的应答，也是保留下来的处理记录。status：awaiting_approval（新建，等另一位擦除员 POST …/approve；此时什么也没有生效）、pending（已批准，屏障已设，等清理）、running、verified、failed。主体不在这里：主体擦除只存租户密钥下的 HMAC（subjectErasure 为真），请求里的理由只存摘要（reasonSha256）。requestedBy 与 approvedBy 是两位擦除员（成员删除自己的记忆、HOST 的清理由本人请求并批准，两者相同）。按（租户，主体）幂等：同一主体再请求得到已有的擦除（200，不论它在什么状态），新建是 201；没有东西可擦也会走到 verified，不会 404。",
+      "x-idp-telos-owner": "idp.telos.cmi",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["erasureId", "requestedBy", "selector", "subjectErasure", "recordIds", "documentIds", "status", "domains", "attempts", "createdAt", "updatedAt"],
+      "properties": {
+        "erasureId": {"type": "string", "minLength": 1},
+        "requestedBy": {"type": "string", "minLength": 1},
+        "approvedBy": {"type": "string", "minLength": 1},
+        "reasonSha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "selector": {"type": "object", "additionalProperties": false, "description": "选了什么，不含主体与理由", "properties": {"recordIds": {"type": "array", "items": {"type": "string"}}, "documentIds": {"type": "array", "items": {"type": "string"}}, "ref": {"type": "string"}, "entity": {"$ref": "#/$defs/Entity"}}},
+        "subjectErasure": {"type": "boolean"},
+        "recordIds": {"type": "array", "items": {"type": "string"}, "description": "批准时屏障捉到的记忆记录，加上清理时按主体补选的"},
+        "documentIds": {"type": "array", "items": {"type": "string"}},
+        "status": {"enum": ["awaiting_approval", "pending", "running", "verified", "failed"]},
+        "domains": {"type": "object", "description": "每个清理域：content、vectors、index、entities、packages、audit、originals、idempotency", "additionalProperties": {"type": "object", "additionalProperties": false, "required": ["status", "rows"], "properties": {"status": {"enum": ["pending", "done", "failed"]}, "rows": {"type": "integer", "minimum": 0}, "at": {"type": "string", "format": "date-time"}, "error": {"type": "string"}}}},
+        "attempts": {"type": "integer", "minimum": 0},
+        "createdAt": {"type": "string", "format": "date-time"},
+        "updatedAt": {"type": "string", "format": "date-time"}
+      }
+    },
+    "HostRedaction": {
+      "title": "HostRedaction",
+      "description": "POST /internal/v1/hosts/redactions {packageIds, runRefs} 的应答（1.9.0，H6、D82）：只有 HOST 的服务身份（角色 cmi-host）能调用。packages：redacted（提问与用途已清、摘要已换成脱敏后文档的摘要，重复调用同样回答）或 not_found（本租户没有这个包）；runRefs：erased（引用为 run:<id> 的 records 条记忆已真正擦除，文本与向量都清了）或 none（没有记忆带这个引用，或早已擦除）。每个列表至多 1000 项，格式不对是 422。",
+      "x-idp-telos-owner": "idp.telos.cmi",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["packages", "runRefs"],
+      "properties": {
+        "packages": {"type": "array", "maxItems": 1000, "items": {"type": "object", "additionalProperties": false, "required": ["id", "status"], "properties": {"id": {"type": "string", "minLength": 1}, "status": {"enum": ["redacted", "not_found"]}}}},
+        "runRefs": {"type": "array", "maxItems": 1000, "items": {"type": "object", "additionalProperties": false, "required": ["ref", "status", "records"], "properties": {"ref": {"type": "string", "pattern": "^run:"}, "status": {"enum": ["erased", "none"]}, "records": {"type": "integer", "minimum": 0}, "erasureId": {"type": "string", "minLength": 1}}}}
       }
     }
   }

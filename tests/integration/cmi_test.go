@@ -154,6 +154,12 @@ func newEnvOn(t *testing.T, ownerURL, serviceURL string) *env {
 		"carol": {tenantA, []string{authorization.RoleReader}}, // an ordinary reader
 		"dan":   {tenantA, []string{authorization.RoleReader, "finance"}},
 		"erin":  {tenantB, []string{authorization.RoleAdmin, authorization.RoleReader}},
+		// H6 (D82): two erasers, who may only erase (an erasure is asked by one and approved by the other), one of the other tenant,
+		// and HOST's own service identity
+		"eli":     {tenantA, []string{authorization.RoleEraser}},
+		"eva":     {tenantA, []string{authorization.RoleEraser}},
+		"fay":     {tenantB, []string{authorization.RoleEraser}},
+		"hostsvc": {tenantA, []string{authorization.RoleReader, authorization.RoleWriter, authorization.RoleHost}},
 	} {
 		tok, err := identity.DevToken([]byte(devSecret), profile, name, spec.tenant, spec.roles, time.Hour)
 		if err != nil {
@@ -847,10 +853,10 @@ func TestCMIEndToEnd(t *testing.T) {
 		if len(items(pkg)) != 2 {
 			t.Fatalf("%v", items(pkg))
 		}
-		e.must(403, "POST", "/api/v1/erasures", "bob", map[string]any{"entity": map[string]any{"type": "customer", "id": "carol-7001"}, "reason": "x"})
-		e.must(422, "POST", "/api/v1/erasures", "alice", map[string]any{"reason": "nothing selected"})
-		e.must(404, "POST", "/api/v1/erasures", "alice", map[string]any{"ref": "order:none", "reason": "nothing matches"})
-		er := e.must(201, "POST", "/api/v1/erasures", "alice", map[string]any{"entity": map[string]any{"type": "customer", "id": "carol-7001"}, "reason": "customer requested deletion"})
+		e.must(403, "POST", "/api/v1/erasures", "bob", map[string]any{"entity": map[string]any{"type": "customer", "id": "carol-7001"}, "reason": "x"}, "Idempotency-Key", key())
+		e.must(403, "POST", "/api/v1/erasures", "alice", map[string]any{"entity": map[string]any{"type": "customer", "id": "carol-7001"}, "reason": "x"}, "Idempotency-Key", key()) // an administrator is no eraser (H6)
+		e.must(422, "POST", "/api/v1/erasures", "eli", map[string]any{"reason": "nothing selected"}, "Idempotency-Key", key())
+		er := e.erased(map[string]any{"entity": map[string]any{"type": "customer", "id": "carol-7001"}, "reason": "customer requested deletion"})
 		if er["status"] != "pending" || len(er["recordIds"].([]any)) != 1 || len(er["documentIds"].([]any)) != 1 {
 			t.Fatalf("%v", er)
 		}
@@ -867,10 +873,13 @@ func TestCMIEndToEnd(t *testing.T) {
 		if got := e.must(200, "GET", "/v1/context/packages/"+pkg["packageId"].(string), "carol", nil); got["stale"] != true || got["redacted"] != false {
 			t.Fatalf("%v", got)
 		}
-		// a second request for the same targets finds nothing left to erase
-		e.must(404, "POST", "/api/v1/erasures", "alice", map[string]any{"recordIds": []string{r["recordId"].(string)}, "reason": "again"})
+		// a second request for the same targets is accepted (never a 404 for "nothing to erase", H6) and finds nothing left to erase
+		again := e.erased(map[string]any{"recordIds": []string{r["recordId"].(string)}, "reason": "again"})
+		if len(again["recordIds"].([]any)) != 0 {
+			t.Fatalf("%v", again)
+		}
 		// the purge
-		if n, err := e.store.Purge(context.Background(), e.tenantA, 5); err != nil || n != 1 {
+		if n, err := e.store.Purge(context.Background(), e.tenantA, 5); err != nil || n != 2 {
 			t.Fatalf("%d %v", n, err)
 		}
 		got := e.must(200, "GET", "/api/v1/erasures/"+er["erasureId"].(string), "alice", nil)

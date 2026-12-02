@@ -987,6 +987,48 @@ R04、R05 在评测测试（`TestRetrievalOnTheLargeSet`、`TestRetrievalOnTheHe
 | R541 | the pod is 1.5Gi | `TestTheServiceIsSizedForImports` |
 | R542 | the Go runtime is held to 1300MiB | `TestTheServiceIsSizedForImports` |
 | R543 | the import budgets are written out | `TestTheServiceIsSizedForImports` |
+| R544 | an erasure is requested and approved by cmi-eraser alone, not by an administrator | `TestH6ErasureIsIdempotentAndNeedsASecondEraser` |
+| R545 | the Idempotency-Key is required (API and store both check it) | `TestH6ErasureIsIdempotentAndNeedsASecondEraser` |
+| R546 | a subject is one erasure: the unique index | `TestH6ErasureIsIdempotentAndNeedsASecondEraser` / `TestH6ConcurrentIdenticalRequestsMakeOneErasure` |
+| R547 | the same key with another request is a conflict | `TestH6ErasureIsIdempotentAndNeedsASecondEraser` |
+| R548 | the same key is the same erasure | `TestH6ErasureIsIdempotentAndNeedsASecondEraser` |
+| R549 | an eraser cannot erase themselves (409) | `TestH6AnEraserCannotEraseThemselves` |
+| R550 | the approver is another eraser than the requester | `TestH6ErasureIsIdempotentAndNeedsASecondEraser` |
+| R551 | the targets are selected and the barrier is set at the approval | `TestCMIEndToEnd` / `TestH6ASubjectUnderErasureTakesNoWritesAndLateMemoriesAreErased` |
+| R552 | an erasure id that is not a UUID is a 404 (read) | `TestH6ErasureIsIdempotentAndNeedsASecondEraser` |
+| R553 | an erasure id that is not a UUID is a 404 (approve) | `TestH6ErasureIsIdempotentAndNeedsASecondEraser` |
+| R554 | an unapproved erasure blocks no write | `TestH6ErasureIsIdempotentAndNeedsASecondEraser` |
+| R555 | the refusal of writes ends with the verified erasure | `TestH6ErasureIsIdempotentAndNeedsASecondEraser` |
+| R556 | a subject under erasure takes no memory write | `TestH6ErasureIsIdempotentAndNeedsASecondEraser` / `TestH6ASubjectUnderErasureTakesNoWritesAndLateMemoriesAreErased` |
+| R557 | the purge selects the subject's memories again | `TestH6ASubjectUnderErasureTakesNoWritesAndLateMemoriesAreErased` |
+| R558 | only HOST's service identity may call the HOST route | `TestH6TheHostRouteRedactsPackagesAndErasesRunMemories` |
+| R559 | packageIds are capped at 1000 | `TestH6TheHostRouteRedactsPackagesAndErasesRunMemories` |
+| R560 | runRefs are capped at 1000 | `TestH6TheHostRouteRedactsPackagesAndErasesRunMemories` |
+| R561 | a run ref must be run:<id> | `TestH6TheHostRouteRedactsPackagesAndErasesRunMemories` |
+| R562 | a package id must be a UUID | `TestH6TheHostRouteRedactsPackagesAndErasesRunMemories` |
+| R563 | the HOST route clears the question | `TestH6TheHostRouteRedactsPackagesAndErasesRunMemories` |
+| R564 | the HOST route replaces the digest | `TestH6TheHostRouteRedactsPackagesAndErasesRunMemories` |
+| R565 | the memories of a run ref are purged in the request, not only revoked | `TestH6TheHostRouteRedactsPackagesAndErasesRunMemories` |
+| R566 | D57: the packages of an erased subject get a new digest | `TestH6AfterASubjectErasureNoTableNamesTheSubject` |
+| R567 | D20: the packages that cited an erased item get a new digest | `TestErasureFindsThePackagesThatReturnedNothing` / `TestReadAndFindPackagesAreVerifiedAndRedactedByErasure` |
+| R568 | a member's delete purges the record | `TestH6AMembersDeleteOfAMemoryIsARealErasure` |
+| R569 | a member deletes only a record of their own scope | `TestH6AMembersDeleteOfAMemoryIsARealErasure` |
+| R570 | the idempotency keys of the subject are purged | `TestH6TheErasureCleansIdempotencyKeysAndTheAuditSubject` |
+| R571 | the audit subject becomes the marker | `TestH6TheErasureCleansIdempotencyKeysAndTheAuditSubject` |
+| R572 | the audit detail does not name the subject | `TestH6TheErasureCleansIdempotencyKeysAndTheAuditSubject` |
+| R573 | HOST (writer) verifies a member's package | `TestH6VerifyWorksForHostAndKeepsItsVisibility` |
+| R574 | another member still cannot verify the package | `TestH6VerifyWorksForHostAndKeepsItsVisibility` |
+| R575 | the scope of the subject's records becomes the marker | `TestH6ASubjectUnderErasureTakesNoWritesAndLateMemoriesAreErased` / `TestH6AfterASubjectErasureNoTableNamesTheSubject` |
+| R576 | the writer of the subject's records becomes the marker | `TestH6AfterASubjectErasureNoTableNamesTheSubject` |
+| R577 | the recorder named in provenance becomes the marker | `TestH6AfterASubjectErasureNoTableNamesTheSubject` |
+| R578 | who revoked becomes the marker | `TestH6AfterASubjectErasureNoTableNamesTheSubject` |
+| R579 | a memory ACL names the marker in place of the subject | `TestH6AfterASubjectErasureNoTableNamesTheSubject` |
+| R580 | a unit forgets its member | `TestH6AfterASubjectErasureNoTableNamesTheSubject` |
+| R581 | a unit forgets who updated it | `TestH6AfterASubjectErasureNoTableNamesTheSubject` |
+| R582 | a source forgets who created it | `TestH6AfterASubjectErasureNoTableNamesTheSubject` |
+| R583 | the subject is not kept in the clear once verified | `TestH6ErasureIsIdempotentAndNeedsASecondEraser` |
+| R584 | the selector kept with the erasure does not name the subject | `TestH6ErasureIsIdempotentAndNeedsASecondEraser` |
+| R585 | the reason is kept as a digest only | `TestH6ErasureIsIdempotentAndNeedsASecondEraser` |
 
 **KB5（D81）：R365 到 R459**，2026-12-02 逐行在隔离的副本里删掉那一处控制、跑对应的测试、看到它失败（`tests/integration/kb5_*_test.go` 与 `internal/kbzip/kbzip_test.go`）；删除是把条件换成恒真或恒假、把语句换成什么也不做，换完要能编译。**两处原来的行被取消**：「已经完成的条目重启后不再做」与「擦除请求人时删他任务的条目」——前者由 `outcomeOf`（已有原件的版本直接得出结果）单独也保证幂等，后者由删任务行时的 `ON DELETE CASCADE` 兜底，各自删掉都不会让任何测试失败，所以不算控制。并发的相同上传那一行（库行的 `FOR UPDATE`）靠竞态失败，用 `-count=8` 跑。没有测试的控制：`dedupe` 里「规范版本没有被擦除」的条件（被擦除的版本同时是 revoked，已被状态条件挡住）、`findOrphan`（重启后找回崩溃前建好的版本，要在两个事务之间杀进程才造得出来）、导入失败的条目撤回它的半份版本。
 
@@ -1034,3 +1076,28 @@ R04、R05 在评测测试（`TestRetrievalOnTheLargeSet`、`TestRetrievalOnTheHe
 测试在 `internal/context/read_test.go`（定位规则、请求校验、按字符的匹配、窗口、摘录里的命中位置、接缝、4 MiB 的线性、查询的截断）、`tests/integration/knowledge_read_review_test.go`（评审后：生效起点与回填、没有条目的包被擦除找到、工作表与表名、跨块的命中、最大文档的时间、PDP 的次序、500 而不是 422、点名库的审计、单元库、归档库、`around` 在末尾）与 `tests/integration/knowledge_read_test.go`（真实 PostgreSQL：每一种定位、`around`、预算与 `omitted`、带未来生效版本与 `pending` 版本的 `asOf`、CJK、大小写、空白、`maxHits`、看不到的文档含别的租户与两种视图、解析的过滤条件与实体、作用域、审计、注入标记、PDP、核验、文档擦除与主体擦除）。
 
 没有单独一行的控制：**「`in_force_since` 一旦有了就不再清掉」**没有可删的代码（D77 删掉了清它的那一段），由 `TestAVersionThatWasInForceKeepsItsText` 里「409 之后过去的视图不变」验证；**触发器里 pending 变 active 时 `coalesce(OLD.in_force_since, now())` 的前一项**没有测试（要一个已有时刻的 pending 版本，现在没有路径造出来）；**读与找的两条语句之间文档被撤回**；**读不再把整份文档的块读进内存**（先取位置、再分批取正文）的得益测试看不到，只有 `TestFindAndReadOverTheLargestDocumentAreBounded` 的时间上限；**`ChunkContents` 里再带一遍谓词**与取块那一句一样，要在事务中间插一个撤回才造得出来；**读与找的两条语句之间文档被撤回**同上；**被擦除的版本的 id 什么也指不到**——擦除把那一行的 uri 改写成 `kb://<库>/erased-<id>`，按它取同 uri 的版本本来就取不到别的版本，所以 `n.erasure_id IS NULL` 是第二道防线，单独删掉不会让测试失败（撤回的那道有自己的行，R229）；**取块的语句再带一遍谓词**没有测试：它防的是两条语句之间文档被撤回，这在测试里要插进事务中间才造得出来；**`DocumentChunks` 与请求校验各查一遍文档 id 的格式**，互相遮住；**租户隔离**是行级安全，删不了"一处"，由 `TestReadAndFindRefuseWhatTheCallerCannotSeeWithoutSayingWhy` 里别的租户的请求验证；**`read` 的命中块先装、`around` 后装**的次序由 `TestReadBudgetSaysWhatItLeftOut` 里的 `tight` 一例验证，但它由两段循环的先后决定，没有可删的单行。
+
+## 28. H6：统一的擦除接口、HOST 专用清理路由、"我的记忆"真正删除（2026-12-02）
+
+设计在平台仓库 `docs/adr/h6-erasure-design.md`（第二版，设计审查之后；第 3、6、10 节是 CMI 的部分）。契约 `idp.telos.cmi` **1.9.0**（只做新增），**迁移 0023**。
+
+| 编号 | 决定与理由 | 取舍 |
+|---|---|---|
+| D82 | **H6：CMI 一侧（2026-12-02）。其中第 6.2 节"我的记忆删除改成真正擦除"是 决策人 2026-12-02 裁定；其余是 决策人委托维护方决定。** 实现按设计第 3、6、10 节，下面逐项写下细节。**① 角色**：`cmi-eraser` 只能请求、批准擦除与读状态，读不到任何内容；**管理员不因为是管理员而有这个角色**（`strictRole`：请求与批准的路由不适用"管理员什么都能做"），读状态则擦除员与管理员都行。`cmi-host` 是 HOST 服务身份的角色，HOST 专用路由只认它（管理员、写入者都是 403）。**② 请求**：`POST /api/v1/erasures`，`Idempotency-Key` 必带（没有是 422）。新建的擦除是 `awaiting_approval`，**此时什么也没有生效**：没有选目标、没有屏障、不拦写入；`POST …/{id}/approve` 由**另一位**擦除员调用（同一位 409），在批准的事务里选目标、设读屏障、状态变 `pending`，随后清理。已经批准的再批准，原样返回；别的租户的擦除是 404（行级安全）；不是 UUID 的 id 也是 404（原来会是数据库错误）。**没有东西可擦不是 404**：新建照样 201，清理后 `verified`。请求人就是被擦除的主体是 **409**。**③ 幂等**：按（租户，主体）的唯一部分索引 `erasures_one_per_subject`：同一主体再请求，不论谁、换了什么键、擦除在什么状态（包括已经 `verified`），都返回已有的那一个（200）；并发的相同请求用 `INSERT … ON CONFLICT DO NOTHING` 之后再读，所以只会有一条（测试 12 个并发，恰好一个 201）。同一个请求人的同一个键：返回同一个擦除（200）；同一个键配不同的请求是 409，"不同"是租户密钥下对请求的 HMAC，**不用 D19 的明文请求摘要**（它是无盐的哈希，能拿来确认猜到的主体与内容）。**④ 保留的处理记录**：`erasures` 行保存请求人、批准人、**理由的 SHA-256**（理由可能写着人名，原文不留，选择器里也不留）、主体的 **HMAC-SHA256**（租户密钥，表 `tenant_keys`，第一次用到时生成，32 字节随机；密钥与数据同库，所以拿到整个数据库的人能验证猜到的主体——比明文强，不是保密；要更强要把密钥放进 KMS，这一步不在 H6 里）。清理要按主体选，所以**主体原文在 `subject_plain` 里暂存到 `verified`，之后置空**（失败的擦除要重试，继续留着）；扫描验证时，**这一类记录是唯一的例外**，测试里连它也扫了，`verified` 之后它也不含主体。旧的擦除行在迁移 0023 里把理由换成摘要、主体移出选择器（没做完的留在 `subject_plain`）。**⑤ 写入屏障**：进行中（`pending`、`running`、`failed`）的主体，往他的作用域写记忆是 **409**；`awaiting_approval` 不拦（没有生效），`verified` 之后放开。检查在 `insertMemory` 里（写记忆、写事实、整合都走它），在写入的事务里读（没有擦除的租户连密钥都没有，不花一次查询）。**只拦记忆写入**：个人知识库的上传沿用 D81 的做法（清理时补选，`claimPersonalDocuments`），既有测试 `TestSubjectErasureCoversThePersonalBase` 要求屏障之后到的文档照样被擦。**⑥ 清理时按主体补选**：内容域一开始把作用域是这个主体、还没有擦除 id 的记忆全部纳入这次擦除（屏障、退役投影事件、记入 `record_ids`），所以屏障之后、或写入事务跨过屏障才提交的记忆也被擦；**最后复查一遍**：`verified` 之前若还有这样的记忆，域全部重来。已知剩下的缝：一个写入事务在复查之后才提交，要比整个清理还慢，不处理。**⑦ 主体擦除多清的东西**：记忆记录的作用域（`erased-<擦除 id 前 8 位>`，同一次擦除里一样，由擦除 id 派生而不是由主体，所以不能从猜到的名字算出）、写入者、记录者、撤回者；记忆与文档 ACL 里的主体**换成标记**（不能删：删掉会让只点名他的 ACL 变成"谁都能读"）；单元成员删掉；来源、连接器、整合、评估、策略、别名、转换、导入里"谁做的"换成标记；`idempotency_keys` 里主体的行，以及应答里带着主体或被擦记录 id 的行，**删除**（新的清理域 `idempotency`，在 `Domains` 末尾）；审计的 `subject` 列与详情里的主体换成标记。授予的列权限在迁移 0023 里按列给（服务账号只能改这几列）。**⑧ 摘要**：检索包被脱敏时（D20 的条目擦除、D57 的主体擦除、HOST 路由），`digest` 换成**脱敏后文档的摘要**；原来的摘要是原文的无盐哈希，谁猜对了提问就能确认。`redacted` 仍然告诉读的人"这不是封存时的那份"。**这改了 D20 的一句话**（"原来的摘要保留作为封存的记录"），两个既有测试（`TestErasureFindsThePackagesThatReturnedNothing`、`TestReadAndFindPackagesAreVerifiedAndRedactedByErasure`）的断言从"摘要不变"改成"摘要变了"。**⑨ HOST 专用路由**：`POST /internal/v1/hosts/redactions {packageIds, runRefs}`，形状与理由写在设计文件末尾的附注里。包按 id 清，不看请求人（路由没有"成员"参数，id 是 HOST 从运行事件收集的不可猜的 UUID，租户取自令牌）：提问与用途换成 `[erased]`，摘要换掉；`run:<id>` 引用的记忆走 `EraseNow`（一条记在案、请求人是 HOST 服务主体、不需要第二个人的擦除）并**在请求里同步清完**，失败的留给工作线程；每项至多 1000，格式不对是 422，不认识的 id 是 `not_found` / `none`，重复调用同样回答。**⑩ "我的记忆"删除（决策人 2026-12-02 裁定）**：`RevokeOwnMemory` 现在是 `EraseNow` 加同步清理：成员只能擦自己作用域的一条（别人的、不存在的是 404），请求人与批准人都是本人，理由缺省 "the member deleted this memory"；**路径 `POST /v1/memory/revoke` 不变，行为变了**：原来只是 `status='revoked'`，原文、向量、检索词都还在；现在文本、向量、检索词、实体引用、包里的副本都清，再删同一条是 404。清理失败时擦除记录留着，由工作线程重试，应答仍是成功（屏障已经把它藏起来了）。**⑪ `VerifyPackage`**：HOST 用自己的凭据核验成员的包原来是 404（过滤条件是 `requested_by = 调用者`）；现在请求人、管理员、**写入者**（HOST 服务身份就是）与 `cmi-host` 都能核验，后三者核验别人的包记 `package.read_other`（既有的 D78 记法）；别的成员、别的租户仍是 404；`GET` 读回仍只有请求人与管理员。写入者本来就能点名别人的作用域读记忆（D42），核验只给状态不给内容，所以这没有扩大。 | 擦除要有两个人，**所以管理员（如平台验收脚本里的 alice）调 `POST /api/v1/erasures` 不再生效**；请求之后要有第二位擦除员批准，清理仍是异步的，验证以状态轮询到 `verified` 为准。主体与理由在保留的记录里只剩 HMAC 与摘要，所以事后查"这条擦除是谁的"要拿主体重算 HMAC 来比。重复请求在 `verified` 之后仍返回旧的那条：主体回来之后写的新记忆不会被它擦，要靠停用账号（设计第 4 节第 0 步）。个人知识库的写入不拦。 |
+
+### D82 的影响：平台验收路径要改的地方
+
+调 `POST /api/v1/erasures` 的有四处，原来都用管理员 alice 的令牌、期待 201 与立即生效：`deploy/compose/path_p0.sh:114`（主体 bob）、`path_p2.sh:206`（主体 carol）、`path_p3.sh:216`（一份文档）、`kb5_check.py:473`（P5，各成员）。读状态的 `GET /api/v1/erasures/{id}`（`path_p0.sh:118`、`path_p2.sh:218`、`path_p3.sh:217`、`kb5_check.py:475`）**不变**，管理员仍可读。逐条：
+
+1. **角色**：alice（`cmi-admin`）请求与批准都是 **403**。要两个有 `cmi-eraser` 的人（实现里的测试用 eli、eva）：Keycloak 的 realm 里加角色 `cmi-eraser` 与两个擦除员账号，令牌受众 `idp-cmi`。
+2. **必带 `Idempotency-Key`**，没有是 422。
+3. **响应**：201 的 `status` 是 `awaiting_approval`，`recordIds`、`documentIds` 是空的，没有屏障；脚本要再用**另一位**擦除员调 `POST /api/v1/erasures/{id}/approve`（200，`status: pending`，屏障已设、`recordIds` 已有），再轮询 `GET` 到 `verified`（工作线程缺省 10 秒一轮）。P2 里"擦除请求之后才处理的投影事件"的核对（`created_at` 的那一行）要以批准的时刻为准（屏障现在在批准时设），`erasures` 行有 `approved_at`。
+4. **不再返回的与新返回的**：没有 `reason`（有 `reasonSha256`），`selector` 里没有主体，没有东西可擦不再是 404（脚本里原来有 404 的期待要去掉），同一主体再请求是 200 并返回旧的那条，擦自己是 409。
+5. **主体擦除之后库里的样子**：他作用域里的记忆记录的 `scope_id` 变成标记 `erased-<8 位>`，所以 `GET /v1/memory/records?scopeKind=subject&scopeId=<主体>` 不再列出墓碑；审计里 `subject` 是标记；被脱敏的包的 `digest` 与擦除前**不同**（任何拿它比较的核对要改成"不同"）。
+6. **HOST 的服务账号**（`idp-host-svc`）要加 `cmi-host`（路由才认）；核验用它现有的写入者角色就行。
+7. **"我的记忆"删除**（成员 `POST /v1/memory/revoke`）：应答同前，但现在记录的 `content` 是 `[erased]`、向量与检索词已清，不只是 `status=revoked`。
+8. **进行中的主体擦除期间**，HOST 往那个成员的作用域写记忆会得到 409（HOST 的 `remember` 守卫按设计第 5.2 节要处理）。
+
+### 删除表（H6，D82；每一行都在隔离的副本里删掉那一处控制、跑对应的测试、看到它失败；2026-12-02）
+
+**H6（D82）：R544 到 R585**，2026-12-02 逐行在隔离的副本里删掉那一处控制（换成恒真、恒假或什么也不做，换完要能编译）、跑对应的测试、看到它失败（`tests/integration/h6_erasure_test.go`，R567 在既有的 `knowledge_read*_test.go` 里）。**没有单独一行的控制**：① 租户隔离（别的租户的擦除与包是 404、HOST 路由在别的租户里是 `not_found`）是行级安全，没有可删的"一处"，由 `TestH6ErasureIsIdempotentAndNeedsASecondEraser` 与 `TestH6TheHostRouteRedactsPackagesAndErasesRunMemories` 的跨租户断言验证；② 清理末尾"还有没纳入的记忆就整个重来"的复查：要写入事务跨过整个清理才造得出来，没有测试（补选那一行 R557 是测试的）；③ `scrubSubjectNames` 里的连接器、整合、评估、策略、别名、转换、导入、知识文档与知识库的"谁做的"和 ACL、管理者各句：场景里造不出这些行（个人库的文档与库由 D57 的既有语句清，与这几句重叠），只由"扫描所有表"的测试在有数据时兜底；④ 迁移里旧擦除行的改写与列权限：迁移测试没有旧擦除行的夹具。

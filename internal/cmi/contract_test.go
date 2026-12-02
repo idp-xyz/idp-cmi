@@ -20,6 +20,7 @@ import (
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
 
+	"idp-cmi/adapters/store/postgres"
 	"idp-cmi/internal/canonical"
 	"idp-cmi/internal/cmi"
 )
@@ -28,7 +29,7 @@ var update = flag.Bool("update", false, "regenerate api/contracts/examples.json 
 
 const (
 	contractDir = "../../api/contracts"
-	contractID  = "urn:idp:telos:cmi:1.8.0"
+	contractID  = "urn:idp:telos:cmi:1.9.0"
 )
 
 type noLoader struct{}
@@ -83,7 +84,7 @@ func (k *contract) schema(def string) *jsonschema.Schema {
 }
 
 var roots = map[string]bool{"ContextPackage": true, "MemoryRecord": true, "Source": true, "KnowledgeDocument": true, "KnowledgeBase": true, "Envelope": true, "Verification": true,
-	"KnowledgeReport": true, "KnowledgeImport": true, "DocumentOutline": true, "OriginalDuplicate": true, "MemberKnowledgeBase": true}
+	"KnowledgeReport": true, "KnowledgeImport": true, "DocumentOutline": true, "OriginalDuplicate": true, "MemberKnowledgeBase": true, "Erasure": true, "HostRedaction": true}
 
 func (k *contract) validate(def string, raw []byte) error {
 	inst, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
@@ -211,6 +212,26 @@ func exampleImports() []cmi.Import {
 	}
 }
 
+func exampleErasures() []postgres.Erasure {
+	done := map[string]postgres.Domain{}
+	for _, d := range postgres.Domains {
+		done[d] = postgres.Domain{Status: "done", Rows: 1, At: at.Add(time.Minute)}
+	}
+	waiting := map[string]postgres.Domain{}
+	for _, d := range postgres.Domains {
+		waiting[d] = postgres.Domain{Status: "pending"}
+	}
+	digest := "70a4b9e0e384a34929bd4a5d092354c3d895ed39e757b1dcb0afbdafb14ff7c8"
+	return []postgres.Erasure{
+		{ID: "e5f6a7b8-0000-4000-8000-000000000100", RequestedBy: "eraser-1", ReasonSHA256: digest, Selector: postgres.ErasureSelector{}, SubjectErasure: true,
+			RecordIDs: []string{}, DocumentIDs: []string{}, Status: "awaiting_approval", Domains: waiting, CreatedAt: at, UpdatedAt: at},
+		{ID: "e5f6a7b8-0000-4000-8000-000000000101", RequestedBy: "eraser-1", ApprovedBy: "eraser-2", ReasonSHA256: digest, Selector: postgres.ErasureSelector{}, SubjectErasure: true,
+			RecordIDs: []string{"6c7d8e9f-0000-4000-8000-000000000030"}, DocumentIDs: []string{"5b6c7d8e-0000-4000-8000-000000000020"}, Status: "verified", Domains: done, Attempts: 1, CreatedAt: at, UpdatedAt: at.Add(time.Minute)},
+		{ID: "e5f6a7b8-0000-4000-8000-000000000102", RequestedBy: "eraser-1", ApprovedBy: "eraser-2", ReasonSHA256: digest, Selector: postgres.ErasureSelector{Ref: "order:7001", Entity: &cmi.Entity{Type: "customer", ID: "carol-7001"}},
+			RecordIDs: []string{"7d8e9fa0-0000-4000-8000-000000000040"}, DocumentIDs: []string{}, Status: "pending", Domains: waiting, CreatedAt: at, UpdatedAt: at},
+	}
+}
+
 func exampleKnowledgeBases() []cmi.KnowledgeBase {
 	return []cmi.KnowledgeBase{{
 		ID: "d4e5f6a7-0000-4000-8000-000000000090", Name: "handbook", DisplayName: "Company handbook",
@@ -278,6 +299,12 @@ func buildExamples(t *testing.T) []byte {
 		b.Scope.Kind = kind.kind
 		add("MemberKnowledgeBase", b)
 	}
+	for _, x := range exampleErasures() {
+		add("Erasure", x)
+	}
+	add("HostRedaction", postgres.HostRedaction{
+		Packages: []postgres.PackageRedaction{{ID: "3f2a9c1e-0000-4000-8000-000000000010", Status: "redacted"}, {ID: "3f2a9c1e-0000-4000-8000-0000000000ff", Status: "not_found"}},
+		RunRefs:  []postgres.RunRefErasure{{Ref: "run:7d8e9fa0", Status: "erased", Records: 2, ErasureID: "e5f6a7b8-0000-4000-8000-000000000101"}, {Ref: "run:none", Status: "none"}}})
 	add("OriginalDuplicate", cmi.OriginalDuplicate{DuplicateOf: cmi.DuplicateOf{DocumentID: "5b6c7d8e-0000-4000-8000-000000000020", URI: "handbook://pickup"}})
 	add("Verification", cmi.Verification{PackageID: "3f2a9c1e-0000-4000-8000-000000000010", Stale: true, StaleItems: []string{"6c7d8e9f-0000-4000-8000-000000000030"}, Redacted: false,
 		Items: []cmi.ItemStatus{{Kind: cmi.ItemKnowledge, ID: "5b6c7d8e-0000-4000-8000-000000000020", Status: cmi.StatusActive, Version: 1, Usable: true},
@@ -286,7 +313,7 @@ func buildExamples(t *testing.T) []byte {
 			{Kind: cmi.ItemMemory, ID: "c3d4e5f6-0000-4000-8000-000000000058", Status: cmi.StatusActive, Version: 1, Usable: true}},
 		ExpiresAt: at.Add(time.Hour), VerifiedAt: at.Add(30 * time.Minute)})
 	b, err := json.MarshalIndent(examplesFile{
-		Description: "idp.telos.cmi 1.8.0 的示例：每一个都是 idp-cmi 实际产出的文档（ContextPackage 经 cmi.Seal 密封，其余是 API 返回的记录）。",
+		Description: "idp.telos.cmi 1.9.0 的示例：每一个都是 idp-cmi 实际产出的文档（ContextPackage 经 cmi.Seal 密封，其余是 API 返回的记录）。",
 		GeneratedBy: "go test ./internal/cmi -run TestContract -update",
 		Examples:    out,
 	}, "", "  ")
@@ -383,7 +410,8 @@ func TestContractFieldsMatchGo(t *testing.T) {
 	closed := map[string]any{"ContextPackage": cmi.Package{}, "ContextItem": cmi.Item{}, "Scope": cmi.Scope{}, "Budget": cmi.Budget{}, "Provenance": cmi.Provenance{}, "ACL": cmi.ACL{},
 		"Validity": cmi.Validity{}, "Revocation": cmi.Revocation{}, "MemoryRecord": cmi.MemoryRecord{}, "Source": cmi.Source{}, "KnowledgeDocument": cmi.Document{}, "KnowledgeBase": cmi.KnowledgeBase{}, "Envelope": cmi.Envelope{}, "Entity": cmi.Entity{},
 		"Verification": cmi.Verification{}, "ItemStatus": cmi.ItemStatus{}, "AsOf": cmi.AsOf{}, "Omitted": cmi.Omitted{},
-		"KnowledgeReport": cmi.Report{}, "KnowledgeImport": cmi.Import{}, "DocumentOutline": cmi.Outline{}, "OriginalDuplicate": cmi.OriginalDuplicate{}, "MemberKnowledgeBase": cmi.MemberKnowledgeBase{}}
+		"KnowledgeReport": cmi.Report{}, "KnowledgeImport": cmi.Import{}, "DocumentOutline": cmi.Outline{}, "OriginalDuplicate": cmi.OriginalDuplicate{}, "MemberKnowledgeBase": cmi.MemberKnowledgeBase{},
+		"Erasure": postgres.Erasure{}, "HostRedaction": postgres.HostRedaction{}}
 	for def, zero := range closed {
 		d, ok := defs[def].(map[string]any)
 		if !ok {
@@ -396,6 +424,9 @@ func TestContractFieldsMatchGo(t *testing.T) {
 		var fields, required []string
 		rt := reflect.TypeOf(zero)
 		for i := 0; i < rt.NumField(); i++ {
+			if !rt.Field(i).IsExported() {
+				continue
+			}
 			tag := rt.Field(i).Tag.Get("json")
 			name, opts, _ := strings.Cut(tag, ",")
 			if name == "-" {

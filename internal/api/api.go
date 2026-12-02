@@ -260,6 +260,19 @@ func (a *API) role(h handler, roles ...string) http.HandlerFunc {
 	}
 }
 
+// strictRole requires one of the roles and nothing else: the administrator's "may do everything" does not apply (the eraser and the
+// HOST-only routes, H6 D82, are for those roles alone).
+func (a *API) strictRole(h handler, roles ...string) http.HandlerFunc {
+	return a.role(func(r *http.Request, p authorization.Principal) (int, any, error) {
+		for _, role := range roles {
+			if p.Has(role) {
+				return h(r, p)
+			}
+		}
+		return 0, nil, transport.Fail(http.StatusForbidden, "FORBIDDEN", "role "+roles[0]+" required")
+	}, roles...)
+}
+
 // requestError is the answer to an error of the resolver: a request that is wrong as written is a 422; everything else (a
 // database that failed, a timeout) is the service's own and goes through writeError, logged, without its text.
 func requestError(err error) error {
@@ -809,27 +822,61 @@ func (a *API) Handler() http.Handler {
 		return 200, out, err
 	}, admin))
 
-	// ---- erasure (D20): administrators ----
-	mux.Handle("POST /api/v1/erasures", a.role(func(r *http.Request, p authorization.Principal) (int, any, error) {
+	// ---- erasure (D20, D82): erasers ----
+	// Requesting and approving need the eraser role itself, not administration: an administrator who is no eraser cannot erase, so the
+	// two pairs of eyes are both people who may only erase (H6). Reading the state is for erasers and administrators.
+	mux.Handle("POST /api/v1/erasures", a.strictRole(func(r *http.Request, p authorization.Principal) (int, any, error) {
 		var in postgres.ErasureSelector
 		if err := decode(r, &in); err != nil {
 			return 0, nil, err
 		}
+		key := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+		if key == "" {
+			return 0, nil, transport.Fail(http.StatusUnprocessableEntity, "INVALID", "Idempotency-Key is required")
+		}
+		if in.Subject != "" && in.Subject == p.Subject {
+			return 0, nil, transport.Fail(http.StatusConflict, "CONFLICT", "an eraser cannot erase themselves: another eraser asks")
+		}
 		if _, err := a.authorize(r, p, "erasure.request", pdp.Resource{Kind: "erasure", Source: in.Ref}, in.Reason); err != nil {
 			return 0, nil, err
 		}
-		out, err := a.Store.RequestErasure(r.Context(), p.Tenant, in, p.Subject)
-		return http.StatusCreated, out, err
-	}, admin))
+		out, created, err := a.Store.RequestErasure(r.Context(), p.Tenant, in, p.Subject, key)
+		if err != nil {
+			return 0, nil, err
+		}
+		if created {
+			return http.StatusCreated, out, nil
+		}
+		return http.StatusOK, out, nil
+	}, authorization.RoleEraser))
+	mux.Handle("POST /api/v1/erasures/{id}/approve", a.strictRole(func(r *http.Request, p authorization.Principal) (int, any, error) {
+		out, err := a.Store.ApproveErasure(r.Context(), p.Tenant, r.PathValue("id"), p.Subject)
+		return 200, out, err
+	}, authorization.RoleEraser))
 	mux.Handle("GET /api/v1/erasures", a.role(func(r *http.Request, p authorization.Principal) (int, any, error) {
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 		out, err := a.Store.ListErasures(r.Context(), p.Tenant, limit)
 		return 200, map[string]any{"erasures": out}, err
-	}, admin))
+	}, authorization.RoleEraser))
 	mux.Handle("GET /api/v1/erasures/{id}", a.role(func(r *http.Request, p authorization.Principal) (int, any, error) {
 		out, err := a.Store.GetErasure(r.Context(), p.Tenant, r.PathValue("id"))
 		return 200, out, err
-	}, admin))
+	}, authorization.RoleEraser))
+	// ---- HOST only (H6, D82) ----
+	mux.Handle("POST /internal/v1/hosts/redactions", a.strictRole(func(r *http.Request, p authorization.Principal) (int, any, error) {
+		var in struct {
+			PackageIDs []string `json:"packageIds"`
+			RunRefs    []string `json:"runRefs"`
+		}
+		if err := decode(r, &in); err != nil {
+			return 0, nil, err
+		}
+		if err := postgres.ValidateHostRedactions(in.PackageIDs, in.RunRefs); err != nil {
+			return 0, nil, transport.Fail(http.StatusUnprocessableEntity, "INVALID", err.Error())
+		}
+		out, err := a.Store.HostRedactions(r.Context(), p.Tenant, p.Subject, in.PackageIDs, in.RunRefs)
+		return 200, out, err
+	}, authorization.RoleHost))
 	mux.Handle("POST /api/v1/evaluations", a.role(func(r *http.Request, p authorization.Principal) (int, any, error) {
 		if a.Evaluator == nil {
 			return 0, nil, transport.Fail(http.StatusServiceUnavailable, "NOT_CONFIGURED", "no evaluator on this CMI")
@@ -1268,6 +1315,9 @@ func (a *API) Handler() http.Handler {
 	mux.Handle("POST /v1/context/packages/{id}/verify", a.role(func(r *http.Request, p authorization.Principal) (int, any, error) {
 		requester := p.Subject
 		if p.Has(admin) {
+			requester = ""
+		}
+		if p.Has(writer) || p.Has(authorization.RoleHost) { // H6 (D82): HOST verifies a member's package with its own credential; audited as a read of another's
 			requester = ""
 		}
 		out, err := a.Store.VerifyPackage(r.Context(), p.Tenant, r.PathValue("id"), requester, p.Subject)

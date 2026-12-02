@@ -92,8 +92,9 @@ func eraseQuickly(t *testing.T, e *env, g *gateEmbedder, body map[string]any) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		st, _ := e.call("POST", "/api/v1/erasures", "alice", body)
-		if st != 201 {
+		er := e.must(201, "POST", "/api/v1/erasures", "eli", body, "Idempotency-Key", key())
+		st, _ := e.call("POST", "/api/v1/erasures/"+er["erasureId"].(string)+"/approve", "eva", nil)
+		if st != 200 {
 			t.Errorf("erasure: %d", st)
 		}
 	}()

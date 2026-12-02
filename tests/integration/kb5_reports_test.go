@@ -175,7 +175,7 @@ func TestErasingTheReporterEmptiesTheirReports(t *testing.T) {
 	id := r.report("carol", r.d1, "page ZqxWhereSecret", "My name is Carol and ZqxReporterSecret", 201)
 	r.report("eve", r.d1, "", "another reporter's text ZqxOtherReporter", 201)
 	e.must(200, "POST", "/v1/knowledge/reports/"+id+"/resolve", "dan", map[string]any{"note": "thanks"})
-	e.must(201, "POST", "/api/v1/erasures", "alice", map[string]any{"subject": "carol", "reason": "leaving"})
+	e.erased(map[string]any{"subject": "carol", "reason": "leaving"})
 	if _, err := e.store.Purge(t.Context(), e.tenantA, 5); err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +211,7 @@ func TestErasingTheResolverEmptiesWhatTheyWrote(t *testing.T) {
 	e.must(201, "POST", "/v1/knowledge/documents", "dan", kbDoc("member-notes", "kb://me/x.md", "", "# X\nnotes\n"))
 	id := r.report("carol", r.d1, "", "wrong", 201)
 	e.must(200, "POST", "/v1/knowledge/reports/"+id+"/resolve", "dan", map[string]any{"note": "ZqxResolverNote by dan"})
-	e.must(201, "POST", "/api/v1/erasures", "alice", map[string]any{"subject": "dan", "reason": "leaving"})
+	e.erased(map[string]any{"subject": "dan", "reason": "leaving"})
 	if _, err := e.store.Purge(t.Context(), e.tenantA, 5); err != nil {
 		t.Fatal(err)
 	}
@@ -226,7 +226,7 @@ func TestErasingADocumentDeletesTheReportsAgainstIt(t *testing.T) {
 	e := r.e
 	r.report("carol", r.d1, "", "wrong ZqxDocReport", 201)
 	keep := r.report("dan", r.d2, "", "this one stays", 201)
-	e.must(201, "POST", "/api/v1/erasures", "alice", map[string]any{"documentIds": []string{r.d1}, "reason": "mistake"})
+	e.erased(map[string]any{"documentIds": []string{r.d1}, "reason": "mistake"})
 	if _, err := e.store.Purge(t.Context(), e.tenantA, 5); err != nil {
 		t.Fatal(err)
 	}

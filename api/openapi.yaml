@@ -252,13 +252,31 @@ paths:
     get: {summary: 'The tenant''s vector projection backlog (ADR-0001 D26): pending outbox events by kind, the age of the oldest, the embedding model; packages carry the lag as projectionLag', responses: {'200': {description: backlog}}}
   /api/v1/erasures:
     post:
-      summary: Request an erasure (ADR-0001 D20) by record ids, document ids, provenance ref, subject scope or entity; the read barrier takes effect in this call, the purge of each domain (content, vectors, index, entities, packages, audit) follows asynchronously
+      summary: >-
+        Request an erasure (ADR-0001 D20, reworked by D82; contract 1.9.0) by record ids, document ids, provenance ref, subject or entity. Only the role cmi-eraser may (an
+        administrator may not: the eraser reads no content and the administrator erases nothing). Idempotency-Key is required (422 without). The subject erasure is idempotent per
+        tenant and subject: the existing erasure is returned with 200 whatever its state, a new one is 201 with status awaiting_approval, even when nothing matches (nothing matching is
+        never a 404). An eraser who names themselves as the subject gets 409. The request takes no effect until another eraser approves it. The subject is kept only as an HMAC under the
+        tenant's key, the reason only as a digest. The same Idempotency-Key with another request is 409.
       requestBody: {required: true, content: {application/json: {schema: {type: object, required: [reason], properties: {recordIds: {type: array, items: {type: string}}, documentIds: {type: array, items: {type: string}}, ref: {type: string}, subject: {type: string}, entity: {$ref: '#/components/schemas/Entity'}, reason: {type: string}}}}}}
-      responses: {'201': {description: 'erasure: targets caught by the barrier, per-domain status (pending until the Worker runs)'}, '404': {$ref: '#/components/responses/Problem'}, '422': {$ref: '#/components/responses/Problem'}}
-    get: {summary: Erasures (newest first), responses: {'200': {description: erasures}}}
+      responses: {'200': {description: 'the existing erasure of that subject (or of that key)'}, '201': {description: 'a new erasure, awaiting_approval'}, '403': {$ref: '#/components/responses/Problem'}, '409': {$ref: '#/components/responses/Problem'}, '422': {$ref: '#/components/responses/Problem'}}
+    get: {summary: 'Erasures (newest first); erasers and administrators', responses: {'200': {description: erasures}}}
   /api/v1/erasures/{id}:
     parameters: [{$ref: '#/components/parameters/id'}]
-    get: {summary: 'One erasure: status pending | running | verified | failed and each domain''s rows, time and error; verified only when every domain is done', responses: {'200': {description: erasure}, '404': {$ref: '#/components/responses/Problem'}}}
+    get: {summary: 'One erasure (contract Erasure): status awaiting_approval | pending | running | verified | failed and each domain''s rows, time and error; verified only when every domain is done. Another tenant''s is 404', responses: {'200': {description: erasure}, '404': {$ref: '#/components/responses/Problem'}}}
+  /api/v1/erasures/{id}/approve:
+    parameters: [{$ref: '#/components/parameters/id'}]
+    post:
+      summary: 'The second pair of eyes (D82): another cmi-eraser than the requester approves; the targets are selected and the read barrier is set in this call, and the purge follows. The requester approving is 409; already approved returns the erasure as it is; another tenant''s is 404'
+      responses: {'200': {description: erasure}, '403': {$ref: '#/components/responses/Problem'}, '404': {$ref: '#/components/responses/Problem'}, '409': {$ref: '#/components/responses/Problem'}}
+  /internal/v1/hosts/redactions:
+    post:
+      summary: >-
+        HOST only (role cmi-host, the service identity of idp-host; an administrator or a writer is 403; contract 1.9.0, ADR-0001 D82). packageIds: the packages lose their question and purpose
+        and their digest is replaced; runRefs (run:<id>): the memories with that provenance reference are erased for real (text, vectors, search terms, entity references, copies in packages).
+        At most 1000 of each; a malformed id or ref is 422. One result per id (contract HostRedaction); idempotent.
+      requestBody: {required: true, content: {application/json: {schema: {type: object, properties: {packageIds: {type: array, maxItems: 1000, items: {type: string, format: uuid}}, runRefs: {type: array, maxItems: 1000, items: {type: string, pattern: '^run:'}}}}}}}
+      responses: {'200': {description: 'HostRedaction: packages [{id, status redacted|not_found}], runRefs [{ref, status erased|none, records}]'}, '403': {$ref: '#/components/responses/Problem'}, '422': {$ref: '#/components/responses/Problem'}}
   /api/v1/evaluations:
     post:
       summary: Run the governance suite on this tenant's real data path and store the evidence (ADR-0001 D17) - pollution, source priority, revocation propagation, freshness, sensitivity and ACL
@@ -297,7 +315,7 @@ paths:
       responses: {'200': {description: the record after the transition}, '404': {$ref: '#/components/responses/Problem'}, '409': {$ref: '#/components/responses/Problem'}, '422': {$ref: '#/components/responses/Problem'}}
   /v1/memory/revoke:
     post:
-      summary: Revoke records by id or by provenance reference (ADR-0001 D6); a writer revokes what it recorded, an administrator anything; a reader (cmi-reader) may revoke records of their OWN subject scope, one recordId at a time, whoever wrote them (D26). If-Match (D19) names the expected version of the single record
+      summary: Revoke records by id or by provenance reference (ADR-0001 D6); a writer revokes what it recorded, an administrator anything; a reader (cmi-reader) may delete records of their OWN subject scope, one recordId at a time, whoever wrote them (D26); since 1.9.0 (D82, decision of 2026-12-02) that is a real erasure of the record through the D20 machinery - text, vectors, search terms, entity references and packages' copies are purged, not only marked revoked - and a repeat is 404. If-Match (D19) names the expected version of the single record
       parameters: [{$ref: '#/components/parameters/ifMatch'}]
       requestBody: {required: true, content: {application/json: {schema: {type: object, properties: {recordId: {type: string}, ref: {type: string}, reason: {type: string}}}}}}
       responses: {'200': {description: how many records were revoked}, '404': {$ref: '#/components/responses/Problem'}, '422': {$ref: '#/components/responses/Problem'}}
@@ -326,7 +344,7 @@ paths:
     parameters: [{$ref: '#/components/parameters/id'}]
     get:
       summary: Read a package back (its requester, or an administrator - the one deliberate exception, for verification and audit, recorded as package.read_other, ADR-0001 D78); stale lists the cited items that have since expired, been revoked or superseded
-      responses: {'200': {description: 'package, digest, stale, staleItems, expiresAt, redacted (true when erased items'' plaintext was removed from the stored document; the digest is of the sealed original)'}, '404': {$ref: '#/components/responses/Problem'}}
+      responses: {'200': {description: 'package, digest, stale, staleItems, expiresAt, redacted (true when erased items'' plaintext, or the question of the package, was removed from the stored document; since 1.9.0 the digest is then that of the redacted document, not of the sealed original, so that it cannot confirm a guessed question)'}, '404': {$ref: '#/components/responses/Problem'}}
   /v1/context/packages/{id}/verify:
     parameters: [{$ref: '#/components/parameters/id'}]
     post:

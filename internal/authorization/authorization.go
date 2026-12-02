@@ -10,6 +10,11 @@ const (
 	RoleAdmin  = "cmi-admin"
 	RoleWriter = "cmi-writer"
 	RoleReader = "cmi-reader"
+	// RoleEraser (H6, D82) may request and approve erasures and read their state, and nothing else: it reads no content. An
+	// administrator does not hold it by being one; the routes that need it say so.
+	RoleEraser = "cmi-eraser"
+	// RoleHost is the role of idp-host's own service identity (client credentials): it alone may call the HOST-only routes.
+	RoleHost = "cmi-host"
 )
 
 // Principal is an authenticated caller.

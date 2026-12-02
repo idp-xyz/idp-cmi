@@ -32,7 +32,7 @@ func TestSubjectErasureCoversThePersonalBase(t *testing.T) {
 		t.Fatalf("setup: %v %v", ownedDoc["owner"], mem.Keys())
 	}
 
-	er := e.must(201, "POST", "/api/v1/erasures", "alice", map[string]any{"subject": "bob", "reason": "left the company"})
+	er := e.erased(map[string]any{"subject": "bob", "reason": "left the company"})
 	// a document that reaches the base after the request is under the erasure too
 	late := e.must(201, "POST", "/v1/knowledge/documents", "bob", kbDoc("member-notes", "kb://me/late", "", "erasequartz arrived late"))
 	if st, _, _ := e.callBytes(http.MethodPut, "/v1/knowledge/documents/"+late["documentId"].(string)+"/original", "bob", "application/pdf", []byte("%PDF late")); st != 200 {

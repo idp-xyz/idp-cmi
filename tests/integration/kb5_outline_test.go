@@ -81,7 +81,7 @@ func TestOutlineHasTheVisibilityOfRead(t *testing.T) {
 	revoked := post("alice", "kb://ent/revoked.md", "ent", nil)
 	e.must(200, "DELETE", "/api/v1/knowledge/documents/"+revoked, "alice", nil)
 	erased := post("alice", "kb://ent/erased.md", "ent", nil)
-	e.must(201, "POST", "/api/v1/erasures", "alice", map[string]any{"documentIds": []string{erased}, "reason": "test"})
+	e.erased(map[string]any{"documentIds": []string{erased}, "reason": "test"})
 	pending := c.stub("bob", "pending.pdf", "placeholder")
 	c.put("bob", pending, mediaPDF, "%PDF-1.4 nothing-converted-yet")
 	mine := post("bob", "kb://me/mine.md", "", nil)

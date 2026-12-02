@@ -15,7 +15,9 @@ IDP TELOS 的 Context, Memory & Knowledge Infrastructure（CMI）：可信的企
 | `/v1/context/read`、`/v1/context/find` | `cmi-reader` | 按文档 id 读一份文档的指定位置（页、幻灯片、标题前缀、工作表加范围）或按原词找（D71–D75）；产出的包与解析的包一样可核验 |
 | `/v1/entities/{type}/{id}` | `cmi-reader` | 引用该业务对象的、调用者可见的记忆与文档 |
 | `/v1/context/packages/{id}/verify`、`/v1/units`、`/v1/memory/records/{id}/share`、`…/{id}/transitions` | `cmi-reader` / `cmi-writer` / `cmi-admin` | 消费时复验（D24）、我的单元、显式共享（D22）、状态转换（D21） |
-| `/api/v1/units`、`/api/v1/erasures`、`/api/v1/projections` | `cmi-admin` | 单元目录（D22）、受控擦除（D20）、投影积压（D26） |
+| `/api/v1/units`、`/api/v1/projections` | `cmi-admin` | 单元目录（D22）、投影积压（D26） |
+| `/api/v1/erasures`、`…/{id}/approve` | `cmi-eraser`（管理员**不能**请求与批准，只能读状态） | 统一的擦除接口（D20、D82）：按主体幂等、四眼原则、不会因"没东西可擦"返回 404 |
+| `/internal/v1/hosts/redactions` | `cmi-host`（只有 HOST 的服务身份） | 会话删除时 HOST 来清检索包的提问与摘要、真正擦除运行写的记忆（D82） |
 
 ```sh
 make test               # gofmt、vet、单元、契约与部署清单一致性测试（-race）
@@ -93,6 +95,19 @@ PDF、Word、PowerPoint、Excel 的原件存进对象存储之后，由一个**�
 - **契约 `idp.telos.cmi` 1.8.0**（只做新增）：`KnowledgeDocument` 增 `aliases`、`status` 增 `duplicate`，新定义 `KnowledgeReport`、`KnowledgeImport`、`DocumentOutline`、`OriginalDuplicate`。**迁移 0022**：`duplicate` 状态、`knowledge_aliases`、`knowledge_reports`、`knowledge_imports` 与 `knowledge_import_entries`（都有行级安全）。升级时迁移自动做，不需要停机；配了原件存储时导入工作线程随服务启动，没有新配置。**行为变化**：同一个库里相同的原件字节只入一份。另有三项：个人库的直接创建（`kb://me/…`）不写 `source` 时取个人库的来源或租户里第一个 `user` 来源；成员路由 `GET /v1/knowledge/bases`（库加 `canWrite`、`canManage`）；成员文档列表增 `knowledgeBase`（`me` 或库名）、`status`、`docType` 过滤。
 
 **独立安全评审之后的补充（ADR-0001 D81 补记）**：压缩包的中央目录在解析前先按结束记录校验（条目数、目录大小、偏移），重叠的条目、总量绕过、过长与带格式字符的名字都被拒；去重只对着调用者读得到、ACL 与敏感级别完全相同的文档，已生效的版本从不变成别名，别名在规范文档消失后显示为 `orphaned`；导入有自己的闸门、内存预算（`IDP_CMI_IMPORT_UPLOAD_BYTES`、`IDP_CMI_IMPORT_MEMORY_BYTES`）、数量限制（每人 3、每租户 10、暂存 1 GiB）、30 分钟的时限、分页的状态（`?after=`、`limit`，游标 `next`）、清扫器；导入的内存：一个任务取 2×压缩包＋100 MiB，预算缺省 512 MiB（`IDP_CMI_IMPORT_MEMORY_BYTES`），导入上传预算缺省 256 MiB（`IDP_CMI_IMPORT_UPLOAD_BYTES`），一个租户至多占一半，导入请求必须带 `Content-Length`；**pod 1.5 GiB、`GOMEMLIMIT=1300MiB`，在这些缺省下最坏的并发（收一个包 256、做一个任务 512、收原件 256）装得下**（服务自己的稳态堆要在 250 MiB 以内）；缺省能收的最大压缩包：单租户 128 MiB，任务 206 MiB（实测数字见 D81 补记二）。
+
+## 删除会话与主体擦除的 CMI 一侧（H6，ADR-0001 D82）
+
+约定在平台仓库 `docs/adr/h6-erasure-design.md`（第 3、6 节）。契约 `idp.telos.cmi` **1.9.0**（只做新增：`Erasure`、`HostRedaction`，新状态 `awaiting_approval`），**迁移 0023**。
+
+- **擦除接口**：`POST /api/v1/erasures` 只有角色 `cmi-eraser`（只能擦除、不能读内容；管理员不因是管理员而有这个角色）。必须带 `Idempotency-Key`（没有是 422）。按（租户，主体）幂等：已有的擦除返回 200，不论在什么状态；新建返回 201，状态 `awaiting_approval`，**即使一行内容都没有**也会走到 `verified`，**从不因为"没东西可擦"返回 404**。请求人就是被擦除的主体是 409。**四眼**：`POST /api/v1/erasures/{id}/approve` 由**另一位**擦除员调用（同一位是 409），批准时才选目标、设读屏障，然后清理。别的租户的擦除是 404。其他选择器（记录 id、文档 id、引用、实体）照常。
+- **擦除记录是保留的处理记录**：主体只存租户密钥下的 HMAC（`tenant_keys`，第一次用到时生成），理由只存摘要，另有请求人、批准人；清理完成（`verified`）后连清理期间为了选择而暂存的主体原文也清掉。扫描验证时只有这一类记录例外，RUNBOOK 要写明。
+- **主体擦除期间拒绝写入**：进行中（`pending`、`running`、`failed`）的主体，往他的作用域写记忆是 409；清理时再按主体补选一遍（屏障之后才写进来的也擦），最后复查一遍才 `verified`。**只拦记忆写入**，个人知识库的上传沿用 D81 的做法（清理时补选）。
+- **主体擦除多清的东西**：记忆记录的作用域、写入者、记录者、撤回者里的主体换成标记（`erased-<擦除 id 前 8 位>`，同一次擦除里相同，不能从猜到的名字算出来），ACL 里的主体换成标记（不是删掉：删掉会让只点名他的 ACL 变成"谁都能读"），单元成员删掉；`idempotency_keys` 里他的行和应答里带着他或被擦记录 id 的行删掉；审计的 `subject` 列与详情里的主体换成标记；检索包的**摘要换成脱敏后文档的摘要**（原来的摘要能让人确认猜到的提问）。
+- **HOST 专用路由**：`POST /internal/v1/hosts/redactions {packageIds[], runRefs[]}`，只有角色 `cmi-host`（HOST 的服务身份；管理员与写入者都是 403）。包：清掉提问与用途，摘要换掉；`run:<id>` 的记忆：真正擦除（文本、向量、检索词、实体引用、包里的副本）并同步做完。每项至多 1000，格式不对是 422；每个 id 一条结果；幂等。
+- **"我的记忆"删除（决策人 2026-12-02 裁定）**：`POST /v1/memory/revoke`（路径不变）里成员删自己的一条，**行为变了**：原来只标为撤回（原文与向量还在），现在是按 D20 的真正擦除（同步做完，文本、向量、检索词、实体引用都清），再删同一条是 404。
+- **`POST /v1/context/packages/{id}/verify`**：请求人、管理员、写入者（HOST 用自己的凭据）都可以核验，后三者核验别人的包记 `package.read_other`；别的成员、别的租户仍是 404。
+- **谁的令牌要换**：HOST 的服务身份要加 `cmi-host`；擦除员要有两个人、各有 `cmi-eraser`；原来用管理员（如 alice）调 `POST /api/v1/erasures` 并期待立即生效的，要改成"擦除员请求、另一位擦除员批准、等清理"，见 ADR D82。
 
 ## 许可证
 

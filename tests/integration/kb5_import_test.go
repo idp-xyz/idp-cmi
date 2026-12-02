@@ -386,7 +386,7 @@ func TestErasingTheImporterErasesTheJobRecord(t *testing.T) {
 	runImports(t, c.e)
 	// a second job is still waiting for its turn when the erasure comes
 	_, waiting, _ := startImport(c.e, "bob", "knowledgeBase=me", zipOf(t, zmember{name: "w.md", data: md("# W\ntext\n")}))
-	c.e.must(201, "POST", "/api/v1/erasures", "alice", map[string]any{"subject": "bob", "reason": "leaving"})
+	c.e.erased(map[string]any{"subject": "bob", "reason": "leaving"})
 	if _, err := c.e.store.Purge(t.Context(), c.e.tenantA, 5); err != nil {
 		t.Fatal(err)
 	}
@@ -416,7 +416,7 @@ func TestErasingADocumentClearsItsEntry(t *testing.T) {
 	runImports(t, c.e)
 	_, imp := getImport(c.e, "alice", id)
 	doc := importEntries(imp)["dismissals-2026.md"]["documentId"].(string)
-	c.e.must(201, "POST", "/api/v1/erasures", "alice", map[string]any{"documentIds": []string{doc}, "reason": "mistake"})
+	c.e.erased(map[string]any{"documentIds": []string{doc}, "reason": "mistake"})
 	if _, err := c.e.store.Purge(t.Context(), c.e.tenantA, 5); err != nil {
 		t.Fatal(err)
 	}

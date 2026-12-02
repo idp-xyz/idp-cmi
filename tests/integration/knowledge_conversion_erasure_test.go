@@ -37,7 +37,7 @@ func TestErasingAConvertedDocumentLeavesNoTextJobsTicketsOrObjects(t *testing.T)
 	if jobs, tickets, _, _ := c.leftOf(id); jobs != 1 || tickets != 2 {
 		t.Fatalf("setup: %d jobs, %d tickets presented", jobs, tickets)
 	}
-	er := c.e.must(201, "POST", "/api/v1/erasures", "alice", map[string]any{"documentIds": []string{id}, "reason": "legal"})
+	er := c.e.erased(map[string]any{"documentIds": []string{id}, "reason": "legal"})
 	if _, err := c.e.store.Purge(context.Background(), c.e.tenantA, 5); err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +70,7 @@ func TestErasingAMemberCoversTheirConversionsInFlight(t *testing.T) {
 	if len(c.mem.Keys()) != 4 {
 		t.Fatalf("three originals and one staged text: %v", c.mem.Keys())
 	}
-	er := c.e.must(201, "POST", "/api/v1/erasures", "alice", map[string]any{"subject": "bob", "reason": "left"})
+	er := c.e.erased(map[string]any{"subject": "bob", "reason": "left"})
 	if _, err := c.e.store.Purge(context.Background(), c.e.tenantA, 5); err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +105,7 @@ func TestAnErasureDuringARunCommitsNothingAndLeavesNothing(t *testing.T) {
 	var wg sync.WaitGroup
 	c.worker.Tick(context.Background(), &wg)
 	<-entered // the converter has run; the export is about to present the write ticket
-	c.e.must(201, "POST", "/api/v1/erasures", "alice", map[string]any{"documentIds": []string{id}, "reason": "legal"})
+	c.e.erased(map[string]any{"documentIds": []string{id}, "reason": "legal"})
 	close(release)
 	wg.Wait()
 	if _, err := c.e.store.Purge(context.Background(), c.e.tenantA, 5); err != nil {

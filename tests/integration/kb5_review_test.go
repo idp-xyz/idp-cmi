@@ -601,7 +601,7 @@ func TestAFailedEntryKeepsItsDocumentSoErasureCoversItsPath(t *testing.T) {
 	if en == nil || en["error"] == nil || en["documentId"] == nil {
 		t.Fatalf("an entry that failed after its version was made says which: %v", en)
 	}
-	c.e.must(201, "POST", "/api/v1/erasures", "alice", map[string]any{"documentIds": []string{en["documentId"].(string)}, "reason": "test"})
+	c.e.erased(map[string]any{"documentIds": []string{en["documentId"].(string)}, "reason": "test"})
 	if _, err := c.e.store.Purge(context.Background(), c.e.tenantA, 5); err != nil {
 		t.Fatal(err)
 	}
@@ -725,7 +725,7 @@ func TestErasingTheRequesterAlsoTakesAnUnfinishedUploadsObject(t *testing.T) {
 	personalDoc(c.e, "bob", "seed") // a subject erasure needs something of the subject's to match
 	_, id, _ := startImport(c.e, "bob", "knowledgeBase=me", zipOf(t, zmember{name: "x.md", data: md("# X\ntext\n")}))
 	ownerExec(t, c.e.ownerURL, `UPDATE knowledge_imports SET state = 'uploading' WHERE id = $1`, id)
-	c.e.must(201, "POST", "/api/v1/erasures", "alice", map[string]any{"subject": "bob", "reason": "leaving"})
+	c.e.erased(map[string]any{"subject": "bob", "reason": "leaving"})
 	if _, err := c.e.store.Purge(t.Context(), c.e.tenantA, 5); err != nil {
 		t.Fatal(err)
 	}

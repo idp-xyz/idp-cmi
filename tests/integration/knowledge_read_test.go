@@ -579,7 +579,7 @@ func TestReadAndFindRefuseWhatTheCallerCannotSeeWithoutSayingWhy(t *testing.T) {
 	}
 	e.must(200, "DELETE", "/api/v1/knowledge/documents/"+ids["revoked"]+"?reason=x", "alice", nil)
 	sqlAsOwner(t, e, `UPDATE knowledge_documents SET valid_until = now() - interval '1 minute' WHERE id = $1`, ids["expired"])
-	e.must(201, "POST", "/api/v1/erasures", "alice", map[string]any{"documentIds": []string{ids["erased"]}, "reason": "x"})
+	e.erased(map[string]any{"documentIds": []string{ids["erased"]}, "reason": "x"})
 	if _, err := e.store.Purge(context.Background(), e.tenantA, 5); err != nil {
 		t.Fatal(err)
 	}
@@ -911,7 +911,7 @@ func TestReadAndFindPackagesAreVerifiedAndRedactedByErasure(t *testing.T) {
 		}
 	}
 	// erasing the document redacts what the packages cite: the excerpt, the places in it, and the text asked for
-	e.must(201, "POST", "/api/v1/erasures", "alice", map[string]any{"documentIds": []string{id}, "reason": "legal"})
+	e.erased(map[string]any{"documentIds": []string{id}, "reason": "legal"})
 	if _, err := e.store.Purge(context.Background(), e.tenantA, 5); err != nil {
 		t.Fatal(err)
 	}
@@ -919,7 +919,7 @@ func TestReadAndFindPackagesAreVerifiedAndRedactedByErasure(t *testing.T) {
 		got := e.must(200, "GET", "/v1/context/packages/"+p["packageId"].(string), "carol", nil)
 		doc := got["package"].(map[string]any)
 		it := doc["items"].([]any)[0].(map[string]any)
-		if got["redacted"] != true || got["digest"] != p["digest"] || it["excerpt"] != "[erased]" || it["hits"] != nil || it["hitCount"] != nil || it["title"] != "[erased]" {
+		if got["redacted"] != true || got["digest"] == p["digest"] || it["excerpt"] != "[erased]" || it["hits"] != nil || it["hitCount"] != nil || it["title"] != "[erased]" {
 			t.Fatalf("%s package after the erasure: %v", name, got)
 		}
 		// the section names are text of the document; the page number is not
@@ -956,7 +956,7 @@ func TestErasingASubjectRedactsTheirReadAndFindPackages(t *testing.T) {
 	e.must(201, "POST", "/v1/knowledge/documents", "carol", kbDoc("member-notes", "kb://me/c", "", "carolnote"))
 	r := readDoc(e, "carol", map[string]any{"documentId": id, "purpose": "looking into carol's refund"})
 	f := findDoc(e, "carol", map[string]any{"documentId": id, "text": "subjquartz", "purpose": "looking into carol's refund"})
-	e.must(201, "POST", "/api/v1/erasures", "alice", map[string]any{"subject": "carol", "reason": "left"})
+	e.erased(map[string]any{"subject": "carol", "reason": "left"})
 	if _, err := e.store.Purge(context.Background(), e.tenantA, 5); err != nil {
 		t.Fatal(err)
 	}

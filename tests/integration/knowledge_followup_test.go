@@ -95,7 +95,7 @@ func TestSubjectErasureLeavesNothingThatNamesTheMember(t *testing.T) {
 	}
 	pkg := e.must(200, "POST", "/v1/context/resolve", "bob", map[string]any{"query": "diagnosis", "kinds": []string{"knowledge"}})
 	pid := pkg["package"].(map[string]any)["packageId"].(string)
-	e.must(201, "POST", "/api/v1/erasures", "alice", map[string]any{"subject": "bob", "reason": "offboarding"})
+	e.erased(map[string]any{"subject": "bob", "reason": "offboarding"})
 	if _, err := e.store.Purge(context.Background(), e.tenantA, 5); err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +161,7 @@ func TestErasureWaitsForTheObjectStore(t *testing.T) {
 				t.Fatalf("put %d %s", s, b)
 			}
 			st.down.Store(true)
-			er := e.must(201, "POST", "/api/v1/erasures", "alice", map[string]any{"documentIds": []string{id}, "reason": "probe"})
+			er := e.erased(map[string]any{"documentIds": []string{id}, "reason": "probe"})
 			for i := 0; i < 12; i++ { // far more rounds than attempts
 				_, _ = e.store.PurgeAll(context.Background(), 5)
 			}
@@ -461,7 +461,7 @@ func TestErasureFailsWhenAnObjectSurvivesItsDelete(t *testing.T) {
 		t.Fatalf("put %d %s", s, b)
 	}
 	ls.keep = ls.Keys()[0][len(ls.Keys()[0])-6:]
-	er := e.must(201, "POST", "/api/v1/erasures", "alice", map[string]any{"documentIds": []string{id}, "reason": "probe"})
+	er := e.erased(map[string]any{"documentIds": []string{id}, "reason": "probe"})
 	if _, err := e.store.Purge(context.Background(), e.tenantA, 5); err != nil {
 		t.Fatal(err)
 	}
@@ -613,7 +613,7 @@ func TestObjectKeysUseTheCanonicalTenant(t *testing.T) {
 			t.Fatalf("a key in the token's spelling: %s", k)
 		}
 	}
-	e.must(201, "POST", "/api/v1/erasures", "alice", map[string]any{"subject": "bobu", "reason": "probe"})
+	e.erased(map[string]any{"subject": "bobu", "reason": "probe"})
 	if _, err := e.store.Purge(context.Background(), e.tenantA, 5); err != nil {
 		t.Fatal(err)
 	}
@@ -678,7 +678,7 @@ func TestSubjectErasureRedactsTheMembersOwnPackagesAndRevocations(t *testing.T) 
 	e.must(200, "DELETE", "/v1/knowledge/documents/"+mine["documentId"].(string), "bob", nil)
 	pkg := e.must(200, "POST", "/v1/context/resolve", "bob", map[string]any{"query": "policyquartz my private question", "purpose": "my secret purpose", "kinds": []string{"knowledge"}})
 	other := e.must(200, "POST", "/v1/context/resolve", "carol", map[string]any{"query": "policyquartz", "kinds": []string{"knowledge"}})
-	e.must(201, "POST", "/api/v1/erasures", "alice", map[string]any{"subject": "bob", "reason": "offboarding"})
+	e.erased(map[string]any{"subject": "bob", "reason": "offboarding"})
 	if _, err := e.store.Purge(context.Background(), e.tenantA, 5); err != nil {
 		t.Fatal(err)
 	}

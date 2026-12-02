@@ -218,7 +218,7 @@ func TestMemberListAndRevokeFollowReadVisibility(t *testing.T) {
 	e.must(404, "DELETE", "/v1/knowledge/documents/"+open, "carol", nil, "If-Match", fmt.Sprint(rev))
 	// erased documents are in nobody's list
 	gone := post("gone", "erasedlane", "internal", map[string]any{})
-	e.must(201, "POST", "/api/v1/erasures", "alice", map[string]any{"documentIds": []string{gone}, "reason": "x"})
+	e.erased(map[string]any{"documentIds": []string{gone}, "reason": "x"})
 	if strings.Contains(list("carol"), gone) {
 		t.Fatal("an erased document is listed")
 	}
