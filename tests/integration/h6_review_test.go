@@ -429,3 +429,49 @@ func TestH6ARedactedPackageHoldsNoExcerptOfAnyKind(t *testing.T) {
 		}
 	}
 }
+
+// After HOST has redacted the packages of a deleted conversation they are tied to no one: requested_by and every scope that names the
+// requester become one marker for the request; the member no longer gets or verifies them, and the member's other packages are untouched.
+func TestH6ARedactedPackageIsNoLongerTiedToTheMember(t *testing.T) {
+	e := h6Env(t)
+	e.must(201, "POST", "/v1/memory/records", "bob", memory("orders", "order:1", "subject", "carol", "Carol collects parcels at the harbour depot.", "internal", e.now))
+	resolve := func(q string) map[string]any {
+		return e.must(200, "POST", "/v1/context/resolve", "carol", map[string]any{"query": q, "purpose": "p", "scope": map[string]any{"kind": "subject", "id": "carol"}})
+	}
+	gone1, gone2, kept := resolve("harbour depot parcels"), resolve("depot collection"), resolve("parcels")
+	id1, id2, idk := gone1["packageId"].(string), gone2["packageId"].(string), kept["packageId"].(string)
+	if st, out := hostRedact(e, "hostsvc", map[string]any{"packageIds": []string{id1, id2}, "runRefs": []string{}}); st != 200 {
+		t.Fatalf("%d %v", st, out)
+	}
+	conn := e.ownerConn()
+	markers := map[string]bool{}
+	for _, id := range []string{id1, id2} {
+		var by, doc string
+		if err := conn.QueryRow(context.Background(), `SELECT requested_by, document FROM context_packages WHERE id = $1`, id).Scan(&by, &doc); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(by, "deleted-") || strings.Contains(by, "carol") || strings.Contains(doc, "carol") || !strings.Contains(doc, `"requestedBy":"`+by+`"`) {
+			t.Fatalf("requested_by %q, document %s", by, doc)
+		}
+		markers[by] = true
+		e.must(404, "GET", "/v1/context/packages/"+id, "carol", nil)
+		e.must(404, "POST", "/v1/context/packages/"+id+"/verify", "carol", nil)
+		// HOST's own credential still verifies it
+		e.must(200, "POST", "/v1/context/packages/"+id+"/verify", "hostsvc", nil)
+	}
+	if len(markers) != 1 {
+		t.Fatalf("one request, one marker: %v", markers)
+	}
+	// the member's other conversation is untouched
+	if got := e.must(200, "GET", "/v1/context/packages/"+idk, "carol", nil); got["redacted"] != false || got["digest"] != kept["digest"] {
+		t.Fatalf("%v", got)
+	}
+	// another request gets another marker, and a repeat of the first changes nothing
+	if st, _ := hostRedact(e, "hostsvc", map[string]any{"packageIds": []string{id1}, "runRefs": []string{}}); st != 200 {
+		t.Fatal(st)
+	}
+	var by string
+	if err := conn.QueryRow(context.Background(), `SELECT requested_by FROM context_packages WHERE id = $1`, id1).Scan(&by); err != nil || !markers[by] {
+		t.Fatalf("a repeat changed the marker: %s %v", by, err)
+	}
+}

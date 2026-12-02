@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"regexp"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 
@@ -68,8 +69,9 @@ func (s *Store) HostRedactions(ctx context.Context, tenant, host string, package
 		return nil, fail("INVALID", "%s", err)
 	}
 	out := &HostRedaction{Packages: []PackageRedaction{}, RunRefs: []RunRefErasure{}}
+	marker := "deleted-" + NewUUID()[:8] // one per request, random: it cannot be traced back to the member (D82)
 	for _, id := range unique(packageIDs) {
-		ok, err := s.redactPackageText(ctx, tenant, id)
+		ok, err := s.redactPackageText(ctx, tenant, id, marker)
 		if err != nil {
 			return nil, err
 		}
@@ -138,11 +140,11 @@ func (s *Store) HostRedactions(ctx context.Context, tenant, host string, package
 
 // redactPackageText clears the question and the purpose of one package and replaces its digest, in one transaction; false when
 // there is no such package. The same treatment as the packages of an erased subject (D57), here without erasing anything else.
-func (s *Store) redactPackageText(ctx context.Context, tenant, id string) (bool, error) {
+func (s *Store) redactPackageText(ctx context.Context, tenant, id, marker string) (bool, error) {
 	found := false
 	err := s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
-		var docRaw string
-		if err := tx.QueryRow(ctx, `SELECT document FROM context_packages WHERE id = $1 FOR UPDATE`, id).Scan(&docRaw); err != nil {
+		var docRaw, by string
+		if err := tx.QueryRow(ctx, `SELECT document, requested_by FROM context_packages WHERE id = $1 FOR UPDATE`, id).Scan(&docRaw, &by); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil
 			}
@@ -153,7 +155,7 @@ func (s *Store) redactPackageText(ctx context.Context, tenant, id string) (bool,
 		if err := json.Unmarshal([]byte(docRaw), &doc); err != nil {
 			return err
 		}
-		if doc["query"] == Erased && (doc["purpose"] == nil || doc["purpose"] == Erased) && !hasSought(doc) {
+		if doc["query"] == Erased && (doc["purpose"] == nil || doc["purpose"] == Erased) && !hasSought(doc) && (strings.HasPrefix(by, "deleted-") || strings.HasPrefix(by, "erased-")) {
 			return nil // already done: the same answer, nothing to write
 		}
 		doc["query"] = Erased
@@ -161,6 +163,9 @@ func (s *Store) redactPackageText(ctx context.Context, tenant, id string) (bool,
 			doc["purpose"] = Erased
 		}
 		eraseSought(doc)
+		// the package is tied to no one any more: the requester, and every scope that names them, become the marker (as D57 does)
+		doc["requestedBy"] = marker
+		rescopeTo(doc, by, marker)
 		raw, err := canonical.Canonical(doc)
 		if err != nil {
 			return err
@@ -169,7 +174,7 @@ func (s *Store) redactPackageText(ctx context.Context, tenant, id string) (bool,
 		if err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `UPDATE context_packages SET document = $2, redacted = true, digest = $3 WHERE id = $1`, id, string(raw), digest)
+		_, err = tx.Exec(ctx, `UPDATE context_packages SET document = $2, redacted = true, digest = $3, requested_by = $4 WHERE id = $1`, id, string(raw), digest, marker)
 		return err
 	})
 	return found, err
@@ -202,5 +207,21 @@ func eraseSought(doc map[string]any) {
 		}
 		delete(m, "hits")
 		delete(m, "hitCount")
+	}
+}
+
+// rescopeTo replaces the id of a subject scope that names who with the marker: in the package's own scope and in its items'.
+func rescopeTo(doc map[string]any, who, marker string) {
+	re := func(m map[string]any) {
+		if sc, ok := m["scope"].(map[string]any); ok && sc["id"] == who {
+			sc["id"] = marker
+		}
+	}
+	re(doc)
+	items, _ := doc["items"].([]any)
+	for _, it := range items {
+		if m, ok := it.(map[string]any); ok {
+			re(m)
+		}
 	}
 }

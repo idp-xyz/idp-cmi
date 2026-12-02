@@ -273,9 +273,16 @@ func TestH6TheHostRouteRedactsPackagesAndErasesRunMemories(t *testing.T) {
 	var origDoc map[string]any
 	_ = json.Unmarshal([]byte(fmt.Sprint(mustJSON(pc["package"]))), &origDoc)
 	sum := sha256.Sum256([]byte(mustJSON(pc["package"])))
-	if got := e.must(200, "GET", "/v1/context/packages/"+pcID, "carol", nil); got["digest"] == oldDigest || got["redacted"] != true || got["digest"] == "sha256:"+hex.EncodeToString(sum[:]) {
-		t.Fatalf("%v", got)
+	var storedDigest string
+	var storedRedacted bool
+	if err := conn.QueryRow(context.Background(), `SELECT digest, redacted FROM context_packages WHERE id = $1`, pcID).Scan(&storedDigest, &storedRedacted); err != nil {
+		t.Fatal(err)
 	}
+	if storedDigest == oldDigest || !storedRedacted || storedDigest == "sha256:"+hex.EncodeToString(sum[:]) {
+		t.Fatalf("%s %v", storedDigest, storedRedacted)
+	}
+	// and the package is no longer the member's (it names a marker): the member gets a 404, like for any package that is not theirs
+	e.must(404, "GET", "/v1/context/packages/"+pcID, "carol", nil)
 	// dan's package, which was not listed, is untouched
 	if got := e.must(200, "GET", "/v1/context/packages/"+pdID, "dan", nil); got["digest"] != pd["digest"] || got["redacted"] != false {
 		t.Fatalf("%v", got)
