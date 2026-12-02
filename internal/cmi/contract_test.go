@@ -303,7 +303,7 @@ func buildExamples(t *testing.T) []byte {
 		add("Erasure", x)
 	}
 	add("HostRedaction", postgres.HostRedaction{
-		Tenant: "51beaf8c-7846-40f9-9a61-b0c7c17101a3",
+		Tenant:   "51beaf8c-7846-40f9-9a61-b0c7c17101a3",
 		Packages: []postgres.PackageRedaction{{ID: "3f2a9c1e-0000-4000-8000-000000000010", Status: "redacted"}, {ID: "3f2a9c1e-0000-4000-8000-0000000000ff", Status: "not_found"}},
 		RunRefs:  []postgres.RunRefErasure{{Ref: "run:7d8e9fa0", Status: "erased", Records: 2, ErasureID: "e5f6a7b8-0000-4000-8000-000000000101"}, {Ref: "run:none", Status: "none"}}})
 	add("OriginalDuplicate", cmi.OriginalDuplicate{DuplicateOf: cmi.DuplicateOf{DocumentID: "5b6c7d8e-0000-4000-8000-000000000020", URI: "handbook://pickup"}})
