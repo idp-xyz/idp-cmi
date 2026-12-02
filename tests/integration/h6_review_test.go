@@ -570,6 +570,11 @@ func TestH6ErasingAnEraserKeepsTheFourEyesRecordsOfOthers(t *testing.T) {
 	if by != "eli" || appr != "eva" {
 		t.Fatalf("the four-eyes record of an erasure handled by others was changed: %s %s", by, appr)
 	}
+	// ... and so is the audit of it: eli asked, and the audit row of the request is the processing record too
+	var asked int
+	if err := e.ownerConn().QueryRow(context.Background(), `SELECT count(*) FROM audit_events WHERE subject = 'eli' AND action = 'erasure.request' AND resource_id = $1`, handled["erasureId"]).Scan(&asked); err != nil || asked != 1 {
+		t.Fatalf("the audit row of the request that eli made lost his name: %d %v", asked, err)
+	}
 }
 
 func TestH6TheSubjectCannotApproveTheirOwnErasure(t *testing.T) {
@@ -914,5 +919,104 @@ func TestH6AStoppedWorkerThatLostItsLeaseReleasesNothing(t *testing.T) {
 	_ = e.store.PurgeErasure(ctx, e.tenantA, id)
 	if status, attempts, _, leaseSet := rowOf(t, e, id); status != "running" || attempts != 3 || !leaseSet {
 		t.Fatalf("a worker that lost its lease released the claim: %s %d lease %v", status, attempts, leaseSet)
+	}
+}
+
+// ---- X1: the audit rows HOST's reads leave, and the verification over every table (ADR-0001 D82, supplement seven) ----
+
+// What HOST's reads of a member's memory leave in the audit (memory.read_other, resource_id = the subject, the actor HOST's service) names the
+// member in the resource and nowhere else: it is rewritten with the rest.
+func TestH6AuditRowsOfHostsReadsAreRewrittenWholeAndExactly(t *testing.T) {
+	e := h6Env(t)
+	e.must(201, "POST", "/v1/memory/records", "bob", memory("orders", "order:1", "subject", "frank-7788", "Frank's note.", "internal", e.now))
+	e.must(200, "GET", "/v1/memory/records?scopeKind=subject&scopeId=frank-7788", "hostsvc", nil)
+	conn := e.ownerConn()
+	var before int
+	if err := conn.QueryRow(context.Background(), `SELECT count(*) FROM audit_events WHERE action = 'memory.read_other' AND resource_id = 'frank-7788'`).Scan(&before); err != nil || before == 0 {
+		t.Fatalf("setup: %d %v", before, err)
+	}
+	// a row that names the subject only inside a longer string is not the subject's: the rule is the exact value
+	if _, err := conn.Exec(context.Background(), `INSERT INTO audit_events (tenant_id, subject, action, resource_id, detail) VALUES ($1, 'someone', 'unit.put', 'x', '{"note": "frank-7788-and-more", "who": "frank-7788", "list": ["frank-7788", "other"]}')`, e.tenantA); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.purged(map[string]any{"subject": "frank-7788", "reason": "left"}); got["status"] != "verified" {
+		t.Fatalf("%v", got)
+	}
+	var left, kept int
+	if err := conn.QueryRow(context.Background(), `SELECT count(*) FROM audit_events WHERE resource_id = 'frank-7788' OR subject = 'frank-7788' OR detail @? '$.** ? (@ == "frank-7788")'`).Scan(&left); err != nil || left != 0 {
+		t.Fatalf("%d audit rows still name the subject: %v", left, err)
+	}
+	if err := conn.QueryRow(context.Background(), `SELECT count(*) FROM audit_events WHERE detail::text LIKE '%frank-7788-and-more%' AND detail::text LIKE '%"other"%'`).Scan(&kept); err != nil || kept != 1 {
+		t.Fatalf("a longer string that holds the subject was changed (or the row lost): %d %v", kept, err)
+	}
+}
+
+// The verification reads every table of the catalog, not a list somebody keeps: a table that nobody told it about and holds the subject stops
+// "verified", and so does one the service role cannot read, by name.
+func TestH6VerifyEnumeratesEveryTableAndNamesTheOneItCannotRead(t *testing.T) {
+	e := h6Quinn(t)
+	conn := e.ownerConn()
+	ctx := context.Background()
+	for _, q := range []string{
+		`CREATE TABLE h6_extra (who text, tags text[], doc jsonb)`,
+		fmt.Sprintf(`INSERT INTO h6_extra VALUES ('somebody', '{"x"}', '{"note": "prefix-%[1]s-suffix"}')`, quinn),
+	} {
+		if _, err := conn.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	er := e.erased(map[string]any{"subject": quinn, "reason": "left"})
+	id := er["erasureId"].(string)
+	verifyError := func() string {
+		if _, err := e.store.Purge(ctx, e.tenantA, 5); err != nil {
+			t.Fatal(err)
+		}
+		got := e.must(200, "GET", "/api/v1/erasures/"+id, "eli", nil)
+		if got["status"] == "verified" {
+			return "verified"
+		}
+		return fmt.Sprint(got["domains"].(map[string]any)["verify"])
+	}
+	// no grant: the service role cannot read it, and the verification says which table
+	if msg := verifyError(); !strings.Contains(msg, "h6_extra") || !strings.Contains(msg, "cannot be read") {
+		t.Fatalf("a table the service role cannot read: %s", msg)
+	}
+	// with the grant, the subject only inside a longer string is not the subject: verified
+	if _, err := conn.Exec(ctx, `GRANT SELECT ON h6_extra TO idp_cmi_app`); err != nil {
+		t.Fatal(err)
+	}
+	if msg := verifyError(); msg != "verified" {
+		t.Fatalf("a longer string is not the subject: %s", msg)
+	}
+}
+
+func TestH6VerifyFindsTheSubjectInTextArrayAndJSONColumns(t *testing.T) {
+	for _, c := range []struct{ name, setup string }{
+		{"text", `INSERT INTO h6_extra (who) VALUES ('%s')`},
+		{"text[]", `INSERT INTO h6_extra (tags) VALUES ('{"a","%s"}')`},
+		{"json value, nested", `INSERT INTO h6_extra (doc) VALUES ('{"a": {"b": ["x", "%s"]}}')`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := h6Quinn(t)
+			conn := e.ownerConn()
+			ctx := context.Background()
+			if _, err := conn.Exec(ctx, `CREATE TABLE h6_extra (who text, tags text[], doc jsonb)`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := conn.Exec(ctx, `GRANT SELECT ON h6_extra TO idp_cmi_app`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := conn.Exec(ctx, fmt.Sprintf(c.setup, quinn)); err != nil {
+				t.Fatal(err)
+			}
+			er := e.erased(map[string]any{"subject": quinn, "reason": "left"})
+			if _, err := e.store.Purge(ctx, e.tenantA, 5); err != nil {
+				t.Fatal(err)
+			}
+			got := e.must(200, "GET", "/api/v1/erasures/"+er["erasureId"].(string), "eli", nil)
+			if msg := fmt.Sprint(got["domains"].(map[string]any)["verify"]); got["status"] == "verified" || !strings.Contains(msg, "h6_extra") {
+				t.Fatalf("%v %s", got["status"], msg)
+			}
+		})
 	}
 }

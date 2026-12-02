@@ -1005,6 +1005,10 @@
           "vectors": {
             "rows": 0,
             "status": "pending"
+          },
+          "verify": {
+            "rows": 0,
+            "status": "pending"
           }
         },
         "erasureId": "e5f6a7b8-0000-4000-8000-000000000100",
@@ -1066,6 +1070,11 @@
             "at": "2026-11-04T09:01:00Z",
             "rows": 1,
             "status": "done"
+          },
+          "verify": {
+            "at": "2026-11-04T09:01:00Z",
+            "rows": 1,
+            "status": "done"
           }
         },
         "erasureId": "e5f6a7b8-0000-4000-8000-000000000101",
@@ -1117,6 +1126,10 @@
             "status": "pending"
           },
           "vectors": {
+            "rows": 0,
+            "status": "pending"
+          },
+          "verify": {
             "rows": 0,
             "status": "pending"
           }

@@ -1092,6 +1092,16 @@ R04、R05 在评测测试（`TestRetrievalOnTheLargeSet`、`TestRetrievalOnTheHe
 | R646 | a subject is valid UTF-8 | `TestValidSubjectSharedVectors` |
 | R647 | a subject is at most 512 runes, not bytes | `TestValidSubjectSharedVectors` |
 | R648 | a subject has no C1 control rune | `TestValidSubjectSharedVectors` |
+| R649 | the audit resource that is the subject is replaced | `TestH6AuditRowsOfHostsReadsAreRewrittenWholeAndExactly` |
+| R650 | an exact string of the audit detail that is the subject is replaced | `TestH6AuditRowsOfHostsReadsAreRewrittenWholeAndExactly` |
+| R651 | ... exactly: a longer string that holds the subject is not the subject | `TestH6AuditRowsOfHostsReadsAreRewrittenWholeAndExactly` |
+| R652 | the audit rows of the requests an eraser made keep their name | `TestH6ErasingAnEraserKeepsTheFourEyesRecordsOfOthers` |
+| R653 | a table the service role cannot read fails the verification, named | `TestH6VerifyEnumeratesEveryTableAndNamesTheOneItCannotRead` |
+| R654 | a text column is checked | `TestH6VerifyFindsTheSubjectInTextArrayAndJSONColumns` |
+| R655 | a text array is checked | `TestH6VerifyFindsTheSubjectInTextArrayAndJSONColumns` |
+| R656 | a JSON column is checked, at any depth | `TestH6VerifyFindsTheSubjectInTextArrayAndJSONColumns` |
+| R657 | a JSON value is the subject only when it is equal to it | `TestH6VerifyEnumeratesEveryTableAndNamesTheOneItCannotRead` |
+| R658 | what came late is looked for before the whole is verified, and is no attempt | `TestH6TheStrayRecheckOfTheLastAttemptIsNotAnAttempt` |
 
 **KB5（D81）：R365 到 R459**，2026-12-02 逐行在隔离的副本里删掉那一处控制、跑对应的测试、看到它失败（`tests/integration/kb5_*_test.go` 与 `internal/kbzip/kbzip_test.go`）；删除是把条件换成恒真或恒假、把语句换成什么也不做，换完要能编译。**两处原来的行被取消**：「已经完成的条目重启后不再做」与「擦除请求人时删他任务的条目」——前者由 `outcomeOf`（已有原件的版本直接得出结果）单独也保证幂等，后者由删任务行时的 `ON DELETE CASCADE` 兜底，各自删掉都不会让任何测试失败，所以不算控制。并发的相同上传那一行（库行的 `FOR UPDATE`）靠竞态失败，用 `-count=8` 跑。没有测试的控制：`dedupe` 里「规范版本没有被擦除」的条件（被擦除的版本同时是 revoked，已被状态条件挡住）、`findOrphan`（重启后找回崩溃前建好的版本，要在两个事务之间杀进程才造得出来）、导入失败的条目撤回它的半份版本。
 
@@ -1217,3 +1227,11 @@ R04、R05 在评测测试（`TestRetrievalOnTheLargeSet`、`TestRetrievalOnTheHe
 5. **请求里的 `PurgeErasure`**（HOST 路由、"我的记忆"删除）走同样的认领：工作线程或别的请求正拿着它时，原样返回，调用者去查状态（`pending` 或 `running`）。两个并发的清理只有一次尝试、一套域。`Purge` 返回的是真正认领到的条数。
 6. **`ValidSubject` 与四个组件的同一条规则对齐**：去掉 Unicode 空白后为空、恰好是 `(none)` 或 `[erased]`、以 `erased-` 或 `deleted-` 开头（**不分大小写**）、含 `unicode.IsControl` 的字符（C0、DEL、C1）、不是合法 UTF-8、超过 512 个**字符**（rune，不是字节），都是 422。共用的向量在 `adapters/store/postgres/subject_test.go`。
 **没有单独一行的控制**：续租（租约缺省 10 分钟，测试里没有一个域慢到要续）、"从库里的值而不是本地副本判断终态"（本地副本与库里的值在只有一个持有者时一样，丢租约的情形已由围栏挡住）、`SKIP LOCKED` 与认领是一条语句（与租约条件重叠）、`purgeDomain` 里 `errLeaseLost` 的识别（域的写入已被围栏挡住）。
+
+### D82 补记七：平台路径 X1 查出的泄漏（2026-12-02，决策人委托维护方决定）
+
+**缺陷**（CMI 56fd66e，compose 里复现）：frank 的主体擦除 `verified` 之后，`audit_events` 里还有 2 行点着他：`action = memory.read_other`，`subject` 是 HOST 的服务身份，**`resource_id` 就是 frank 的主体 id**（HOST 为他"记住"对话时列过他的记忆作用域）。审计域只替换了 `subject` 列，没有动 `resource_id`；而 `verified` 只是"各域做完了"，没有谁去看整个库。**决定**：
+1. **审计域把每一处点名主体的地方都换成标记**：`subject` 列；`resource_id` 等于主体、或是 `subject:<主体>` 形式的范围引用（CMI 写的范围引用就是这两种：读他的记忆作用域时资源就是主体 id，单元等是 `类:id`）；`detail` 里**与主体完全相等的 JSON 字符串值**（带引号整体替换，只是包含主体的更长的字符串不动，原来按子串替换，会改坏别的字）。**`erasure.*` 的处理记录照旧保留名字**（补记四）：请求人与批准人的审计行不动；**例外是 `detail.direct = true` 的**，那是成员自己的"我的记忆"删除，名字要去。
+2. **`verified` 之前对整个库做一次检查**（`verifySubjectGone`，新的末位域 `verify`）：从 `pg_class` 列出 `public` 里**所有**普通表与分区表（分区只算父表），不是手写的清单；`text`、`varchar`、`name` 等列做**完全相等**；`text[]` 用 `ANY`；`json/jsonb` 用 `jsonb_path_exists('$.** ? (@ == 主体)')` 对任意深度的**解码后的字符串值**做完全相等（不是子串）。**服务账号读不了的表，验证失败并点名**（读不了就不能声称那里没有）。明文排除只有：擦除记录本身（保留的处理记录，在最后一刻之前还留着主体）、租户密钥、迁移表、`tenants`，以及 `audit_events` 里 `erasure.*` 的行。有泄漏时错误里写出 `表.列（行数）`，不写内容，这条擦除按真正的失败重试直至终态 `failed`，由运维看着办。
+3. **次序**：`verify` 在其他域之后、**末尾"有没有后来的内容"复查之后**做：复查发现还有东西就整个重来，那不是一次尝试，也不会先被 `verify` 当成泄漏算一次失败。
+**没有单独一行的控制**：`verify` 的排除表（`erasures` 等）：删掉排除，既有的各个主体擦除测试里没有一条会出现的泄漏之外的东西，所以没有单独的红灯。

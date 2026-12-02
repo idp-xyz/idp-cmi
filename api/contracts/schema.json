@@ -1200,7 +1200,7 @@
         "recordIds": {"type": "array", "items": {"type": "string"}, "description": "批准时屏障捉到的记忆记录，加上清理时按主体补选的"},
         "documentIds": {"type": "array", "items": {"type": "string"}},
         "status": {"enum": ["awaiting_approval", "pending", "running", "verified", "failed"]},
-        "domains": {"type": "object", "description": "每个清理域：content、vectors、index、entities、packages、audit、originals、idempotency", "additionalProperties": {"type": "object", "additionalProperties": false, "required": ["status", "rows"], "properties": {"status": {"enum": ["pending", "done", "failed"]}, "rows": {"type": "integer", "minimum": 0}, "at": {"type": "string", "format": "date-time"}, "error": {"type": "string"}}}},
+        "domains": {"type": "object", "description": "每个清理域：content、vectors、index、entities、packages、audit、originals、idempotency、verify（对全部表找主体，D82）", "additionalProperties": {"type": "object", "additionalProperties": false, "required": ["status", "rows"], "properties": {"status": {"enum": ["pending", "done", "failed"]}, "rows": {"type": "integer", "minimum": 0}, "at": {"type": "string", "format": "date-time"}, "error": {"type": "string"}}}},
         "attempts": {"type": "integer", "minimum": 0},
         "createdAt": {"type": "string", "format": "date-time"},
         "updatedAt": {"type": "string", "format": "date-time"}

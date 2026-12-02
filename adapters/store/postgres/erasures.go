@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 	"unicode"
@@ -76,7 +77,7 @@ type Domain struct {
 }
 
 // Domains the purge covers, in order.
-var Domains = []string{"content", "vectors", "index", "entities", "packages", "audit", "originals", "idempotency"}
+var Domains = []string{"content", "vectors", "index", "entities", "packages", "audit", "originals", "idempotency", "verify"}
 
 // Erasure is a request with its progress. It is also the kept record of the processing (D82): the requester and the approver, the
 // digest of the reason, and a subject only as an HMAC under the tenant's key (it is not in this struct at all).
@@ -678,7 +679,20 @@ func (s *Store) purgeOne(ctx context.Context, tenant, id string, maxAttempts int
 	}
 	failed, transient := false, false
 	var cause error
+	saveDomains := func() (lost bool, err error) {
+		raw, _ := json.Marshal(e.Domains)
+		err = s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
+			tag, err := tx.Exec(ctx, `UPDATE erasures SET domains = $2, lease_until = now() + $4::bigint * interval '1 microsecond', updated_at = now() WHERE id = $1 AND lease_token = $3::uuid AND status = 'running'`,
+				id, raw, token, s.erasureLease().Microseconds())
+			lost = err == nil && tag.RowsAffected() == 0
+			return err
+		})
+		return lost, err
+	}
 	for _, domain := range Domains {
+		if domain == "verify" { // after the others, and after the look for what came late: below
+			continue
+		}
 		if d := e.Domains[domain]; d.Status == "done" {
 			continue
 		}
@@ -695,21 +709,50 @@ func (s *Store) purgeOne(ctx context.Context, tenant, id string, maxAttempts int
 			failed, transient, cause = true, blob.Transient(derr), derr
 		}
 		e.Domains[domain] = d
-		raw, _ := json.Marshal(e.Domains)
-		lost := false
-		if err := s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
-			tag, err := tx.Exec(ctx, `UPDATE erasures SET domains = $2, lease_until = now() + $4::bigint * interval '1 microsecond', updated_at = now() WHERE id = $1 AND lease_token = $3::uuid AND status = 'running'`,
-				id, raw, token, s.erasureLease().Microseconds())
-			lost = err == nil && tag.RowsAffected() == 0
-			return err
-		}); err != nil {
+		if lost, err := saveDomains(); err != nil {
 			return true, err
-		}
-		if lost {
+		} else if lost {
 			return true, nil
 		}
 		if failed {
 			break
+		}
+	}
+	if !failed && e.subject != "" {
+		// what the purge took up is done. Before "verified" a last look: first for what came late (it goes round again, and that is no attempt),
+		// then over every table of the catalog for the subject's name (D82). The second is the check of the whole, and a table it names is a
+		// failure like any other
+		var stray int
+		if err := s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
+			return tx.QueryRow(ctx, `SELECT (SELECT count(*) FROM memory_records WHERE scope_kind = 'subject' AND scope_id = $1 AND erasure_id IS NULL)
+				+ (SELECT count(*) FROM knowledge_bases WHERE scope_kind = 'subject' AND scope_id = $1)`, e.subject).Scan(&stray)
+		}); err != nil {
+			return true, err
+		}
+		if stray == 0 {
+			verr := s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
+				if err := leaseHeld(ctx, tx, id, token); err != nil {
+					return err
+				}
+				return verifySubjectGone(ctx, tx, e.subject)
+			})
+			if errors.Is(verr, errLeaseLost) {
+				return true, nil
+			}
+			if verr != nil && ctx.Err() != nil {
+				return true, release(context.WithoutCancel(ctx))
+			}
+			d := Domain{Status: "done", At: s.now().UTC()}
+			if verr != nil {
+				d = Domain{Status: "failed", At: s.now().UTC(), Error: verr.Error()}
+				failed, cause = true, verr
+			}
+			e.Domains["verify"] = d
+			if lost, err := saveDomains(); err != nil {
+				return true, err
+			} else if lost {
+				return true, nil
+			}
 		}
 	}
 	if transient {
@@ -923,10 +966,16 @@ func (s *Store) purgeDomain(ctx context.Context, tenant, domain string, e *Erasu
 				if err := count(`UPDATE audit_events SET detail = detail - 'reason' WHERE subject = $1 AND detail->'reason' IS NOT NULL AND action IN ('memory.share', 'memory.transition', 'knowledge.revoke', 'memory.revoke', 'memory.revoke_own')`, e.subject); err != nil {
 					return err
 				}
-				if err := count(`UPDATE audit_events SET subject = $2 WHERE subject = $1`, e.subject, e.marker()); err != nil {
+				// every place an audit row names the subject: the subject column, the resource (a read of their memory scope has the subject as its
+				// resource, and a unit or scope reference has the form kind:id), and any exact string in the detail (a longer string that merely holds
+				// the subject is not the subject). The processing records, erasure.*, keep their names: who asked and who approved (supplement four)
+				if err := count(`UPDATE audit_events SET subject = $2 WHERE subject = $1 AND (action NOT LIKE 'erasure.%' OR detail ->> 'direct' = 'true')`, e.subject, e.marker()); err != nil {
 					return err
 				}
-				return count(`UPDATE audit_events SET detail = replace(detail::text, $1::text, $2::text)::jsonb WHERE detail IS NOT NULL AND position($1::text in detail::text) > 0`, jsonEscaped(e.subject), e.marker())
+				if err := count(`UPDATE audit_events SET resource_id = $2 WHERE (resource_id = $1 OR resource_id = 'subject:' || $1) AND (action NOT LIKE 'erasure.%' OR detail ->> 'direct' = 'true')`, e.subject, e.marker()); err != nil {
+					return err
+				}
+				return count(`UPDATE audit_events SET detail = replace(detail::text, '"' || $1::text || '"', '"' || $2::text || '"')::jsonb WHERE detail IS NOT NULL AND (action NOT LIKE 'erasure.%' OR detail ->> 'direct' = 'true') AND position('"' || $1::text || '"' in detail::text) > 0`, jsonEscaped(e.subject), e.marker())
 			}
 			return nil
 		case "idempotency":
@@ -1258,3 +1307,75 @@ func (s *Store) scrubSubjectNames(ctx context.Context, tx pgx.Tx, e *Erasure, co
 
 // SubjectHMAC is the form a subject takes in the kept record of an erasure: HMAC-SHA256 under the tenant's key (D82).
 func SubjectHMAC(key []byte, subject string) string { return hmacHex(key, "subject", subject) }
+
+// verifySubjectGone reads every table of the catalog (ordinary and partitioned, not the partitions, which the parent covers) and fails when the
+// subject is still named anywhere: a text column equal to it, a text array holding it, a JSON value (at any depth, decoded) equal to it. It is the
+// one check of "verified", so a table nobody told this code about is checked all the same. A table the service role cannot read fails the
+// verification, named: not reading it would be a claim that it holds nothing. Excluded, by name: the erasure records (the kept processing record
+// still holds the subject until the very end), the tenants' keys, the schema's own list, and the audit rows of the erasures (supplement four).
+func verifySubjectGone(ctx context.Context, tx pgx.Tx, subject string) error {
+	excluded := map[string]string{"erasures": "", "tenant_keys": "", "schema_migrations": "", "tenants": "", "audit_events": " AND (action NOT LIKE 'erasure.%' OR detail ->> 'direct' = 'true')"}
+	rows, err := tx.Query(ctx, `SELECT c.relname, a.attname, a.atttypid::regtype::text, has_table_privilege(c.oid, 'SELECT')
+		FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid
+		WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p') AND NOT c.relispartition AND a.attnum > 0 AND NOT a.attisdropped
+		ORDER BY c.relname, a.attnum`)
+	if err != nil {
+		return err
+	}
+	type col struct{ table, name, typ string }
+	var cols []col
+	unreadable := map[string]bool{}
+	for rows.Next() {
+		var c col
+		var readable bool
+		if err := rows.Scan(&c.table, &c.name, &c.typ, &readable); err != nil {
+			rows.Close()
+			return err
+		}
+		if _, skip := excluded[c.table]; skip && c.table != "audit_events" {
+			continue
+		}
+		if !readable {
+			unreadable[c.table] = true
+			continue
+		}
+		cols = append(cols, c)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(unreadable) > 0 {
+		var names []string
+		for t := range unreadable {
+			names = append(names, t)
+		}
+		sort.Strings(names)
+		return fmt.Errorf("table %s cannot be read by the service role, so the subject cannot be shown to be gone from it", strings.Join(names, ", "))
+	}
+	var leaks []string
+	for _, c := range cols {
+		var cond string
+		switch c.typ {
+		case "text", "character varying", "character", "name", "citext":
+			cond = pgx.Identifier{c.name}.Sanitize() + ` = $1`
+		case "text[]", "character varying[]", "character[]", "name[]":
+			cond = `$1 = ANY(` + pgx.Identifier{c.name}.Sanitize() + `)`
+		case "json", "jsonb":
+			cond = `jsonb_path_exists(` + pgx.Identifier{c.name}.Sanitize() + `::jsonb, '$.** ? (@ == $s)', jsonb_build_object('s', $1::text))`
+		default:
+			continue
+		}
+		var n int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM `+pgx.Identifier{c.table}.Sanitize()+` WHERE `+cond+excluded[c.table], subject).Scan(&n); err != nil {
+			return fmt.Errorf("%s.%s: %w", c.table, c.name, err)
+		}
+		if n > 0 {
+			leaks = append(leaks, fmt.Sprintf("%s.%s (%d rows)", c.table, c.name, n))
+		}
+	}
+	if len(leaks) > 0 {
+		return fmt.Errorf("the subject is still named in %s", strings.Join(leaks, ", "))
+	}
+	return nil
+}
