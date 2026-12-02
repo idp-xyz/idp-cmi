@@ -979,12 +979,20 @@ R04、R05 在评测测试（`TestRetrievalOnTheLargeSet`、`TestRetrievalOnTheHe
 | R533 | a statement not bound to a reader shows no alias names | `TestTheAliasListSurvivesBindingAndIsClosedWithout` |
 | R534 | the answer of an original is bound to its reader | `TestTheAliasListSurvivesBindingAndIsClosedWithout` |
 | R535 | the administrator's document read is bound to the administrator | `TestTheAliasListSurvivesBindingAndIsClosedWithout` |
+| R536 | the archive limit is 128 MiB, which the default gate and worker budget can take | `TestAnArchiveOf128MiBIsAcceptedAndOneByteMoreIs413` / `TestTheLargestArchiveFitsTheDefaultWorkerBudget` |
+| R537 | a job's wall time is capped at 6 hours | `TestAJobMayRunTwoHoursAndHalfAMinuteAnEntryUpToSixHours` |
+| R538 | a job may run half a minute an entry | `TestAJobMayRunTwoHoursAndHalfAMinuteAnEntryUpToSixHours` |
+| R539 | the whole request, a form's overhead included, is held to the archive limit | `TestAMultipartRequestIsHeldToTheLimitAsAWhole` |
+| R540 | a worker that lost its lease makes no version | `TestALapsedLeaseMakesNoVersionAndNoEntryDocument` |
+| R541 | the pod is 1.5Gi | `TestTheServiceIsSizedForImports` |
+| R542 | the Go runtime is held to 1300MiB | `TestTheServiceIsSizedForImports` |
+| R543 | the import budgets are written out | `TestTheServiceIsSizedForImports` |
 
 **KB5（D81）：R365 到 R459**，2026-12-02 逐行在隔离的副本里删掉那一处控制、跑对应的测试、看到它失败（`tests/integration/kb5_*_test.go` 与 `internal/kbzip/kbzip_test.go`）；删除是把条件换成恒真或恒假、把语句换成什么也不做，换完要能编译。**两处原来的行被取消**：「已经完成的条目重启后不再做」与「擦除请求人时删他任务的条目」——前者由 `outcomeOf`（已有原件的版本直接得出结果）单独也保证幂等，后者由删任务行时的 `ON DELETE CASCADE` 兜底，各自删掉都不会让任何测试失败，所以不算控制。并发的相同上传那一行（库行的 `FOR UPDATE`）靠竞态失败，用 `-count=8` 跑。没有测试的控制：`dedupe` 里「规范版本没有被擦除」的条件（被擦除的版本同时是 revoked，已被状态条件挡住）、`findOrphan`（重启后找回崩溃前建好的版本，要在两个事务之间杀进程才造得出来）、导入失败的条目撤回它的半份版本。
 
 ### D81 补记：独立安全评审之后（2026-12-02，决策人委托维护方决定；`kb5` 的第二轮，迁移 0022 未推送、原地修改）
 
-独立评审用探针量出、复现了三处必须修的缺陷和一批应修的缺陷；下面每一条都有先写、先看到失败的测试（`internal/kbzip/kbzip_test.go`、`internal/api/kb5_read_test.go`、`adapters/store/postgres/uri_vectors_test.go`、`tests/integration/kb5_review_test.go`），删除表续到 R535（每一行都在隔离的副本里跑过）。
+独立评审用探针量出、复现了三处必须修的缺陷和一批应修的缺陷；下面每一条都有先写、先看到失败的测试（`internal/kbzip/kbzip_test.go`、`internal/api/kb5_read_test.go`、`adapters/store/postgres/uri_vectors_test.go`、`tests/integration/kb5_review_test.go`），删除表续到 R543（每一行都在隔离的副本里跑过）。
 
 **必须修**：
 1. **经中央目录的内存耗尽**：`kbzip.Open` 在标准库解析目录之前自己读结束记录（以及 ZIP64 的定位记录与记录），**条目数 > 1000、目录大于 `MaxDirectoryBytes`＝1000×(46＋3×1024)＝3 166 000 字节（每条：固定 46 字节，名字、额外字段、注释各按 1024 字节算）、目录的偏移与大小落在文件之外**，都在分配任何东西之前拒收（测试量到拒收一个 6 万条的包分配不到 4 MiB）。压缩包读进**恰好大小**的缓冲（`S3.Get` 按 `Content-Length`，`readArchive` 按请求的长度；没有长度的请求体分段读再合成一个，按两倍预留），不再用会翻倍增长的 `io.ReadAll`。导入工作线程的内存有自己的**字节预算**（`ByteBudget`，缺省 512 MiB，`IDP_CMI_IMPORT_MEMORY_BYTES`）：包的大小加两份一个条目（2×50 MiB）；放不下就把任务放回队列、不花一次尝试。导入上传的预算也与原件的分开（`IDP_CMI_IMPORT_UPLOAD_BYTES`，缺省 512 MiB）。条目的原件用 `BytesBody` 直接存，不再多拷一份。**实测**（`TestMeasureImportPeakHeap`，`KB5_MEASURE=1`）：一个 250 MiB 的合法包（5 个 50 MiB 的 PDF），工作线程在包之外多占的堆峰值缺省 GOGC 下约 500 MiB，设了内存限额时约 400 MiB（测试里的对象存储把包的副本留在进程里，生产里没有这一份，已扣除）。**建议**：开了导入的进程 `GOMEMLIMIT` ＝ 服务自己的稳态堆 ＋ 640 MiB；在 1 GiB 的 pod 里设 `GOMEMLIMIT=900MiB`，并把 `IDP_CMI_IMPORT_UPLOAD_BYTES` 压到 268435456（一个包）。最坏情形（同时在收两个包、在做一个包、在收原件）是 512＋356＋256 MiB，所以 pod 的限额要在 1.5 GiB 以上，或者把这两个预算压低。
@@ -999,13 +1007,25 @@ R04、R05 在评测测试（`TestRetrievalOnTheLargeSet`、`TestRetrievalOnTheHe
 
 ### D81 补记二：第二次复核之后（2026-12-02，决策人委托维护方决定；`kb5` 的第三轮）
 
-复核确认了上一轮的大部分，剩下一处必须修的和一批应修的；每一条先写测试、先看到失败（`internal/kbzip/kbzip_test.go`、`internal/api/kb5_read_test.go`、`adapters/store/postgres/uri_vectors_test.go`、`tests/integration/kb5_review_test.go`），删除表续到 R535。
+复核确认了上一轮的大部分，剩下一处必须修的和一批应修的；每一条先写测试、先看到失败（`internal/kbzip/kbzip_test.go`、`internal/api/kb5_read_test.go`、`adapters/store/postgres/uri_vectors_test.go`、`tests/integration/kb5_review_test.go`），删除表续到 R543。
 
 **必须修：撒谎的结束记录。** 结束记录说条目数 1、目录大小 46，而后面有 580 万条记录时，标准库的 `zip.NewReader` 仍从目录开头一直解析到解析失败，分配了 1.5 GiB。**不再用 `zip.NewReader` 列条目**：`kbzip.listDirectory` 自己走目录——ZIP64 的选择与基准偏移照搬 `archive/zip`（包括它把目录大小与 `0xffff` 比较的触发条件，和"只有在结束记录指的地方找不到头时才采用大于零的基准偏移"，所以前面带着数据的自解压包照样能读），最多解析 1000 条、至多结束记录给的条数、至多它给的字节，目录必须正好在结束记录（或 ZIP64 结束记录）之前结束，走完之后位置必须等于目录的末尾；条目的本地头与数据区由 `locate` 逐条验证（重叠与落在目录之后的拒收），原始字节直接切片，不再 `OpenRaw`。每一处分配都以已验证的数量为界。**实测**：580 万条记录（267 MB）的包，撒谎的计数、零计数、ZIP64 变体、`0xffff` 触发，拒收只分配 2 到 3 KiB。
 
 **应修：** (1) **过期的租约不再撤回已完成的导入**：`PutOriginalFenced` 与 `RevokeMemberDocumentFenced` 在**写入的同一个事务里**核对任务的租约（`state`、`lease_owner`、`lease_until`）与条目还没有结果（`FOR SHARE` 锁住任务行），丢了租约的工作线程既不写原件也不撤回版本；测试里慢的那次 Put 成功与失败两种情形（`BeforePut` 钩子）。(2) **清扫器不删活的压缩包**：对象年龄（`ListObjects` 给的写入时间，S3、Gate、Mem 都有）不到 1 小时的不删，**每次删除之前再查一次有没有行指着它**（行是在列对象之前读的）；两种情形各有测试。(3) **内存的算法**：一个任务从 `ByteBudget` 里取 **2×压缩包＋100 MiB**（实测 250 MiB 的包让堆多出约 500 MiB，约 2 倍；100 MiB 是正在处理的一个条目最多 50 MiB 与存储层在途的一份拷贝，加目录的记录）；预算缺省 512 MiB（`IDP_CMI_IMPORT_MEMORY_BYTES`），所以缺省能收的最大压缩包是 (512−100)/2＝206 MiB；**预算小于一个任务的需要时任务带着"import memory budget too small"失败，不再循环**；暂时被别的任务占着则放回队列、不花尝试。导入上传的预算缺省 256 MiB（`IDP_CMI_IMPORT_UPLOAD_BYTES`）。**配额大小**：平台把 CMI 的 pod 设成 1.5 GiB、`GOMEMLIMIT=1300MiB`。最坏的并发是在收一个包（256）、在做一个任务（预算上限 512）、在收原件（原件的闸门缺省 256），合计 1024 MiB，加上服务自己的稳态堆（约 250 MiB 以内）与垃圾回收的余量，**在这些缺省下装得下**；代价是缺省下单租户只能占闸门的一半，所以一个租户一次最多收 128 MiB 的包（要收满 256 MiB 的包，把导入上传预算设到 512 MiB 以上、导入内存预算设到 612 MiB 以上，pod 相应加大）。(4) **导入闸门不再先到先得**：`IMPORT_LIMIT`（每人、每租户的个数与暂存字节）在读请求体**之前**回答（`CheckImport` 带着宣告的大小）；导入请求必须带 `Content-Length`（没有是 411 `LENGTH_REQUIRED`，所以不再为分块请求体按两倍预留）；**一个租户至多占导入闸门的一半**（`tenantByteGate`，每个副本），一个租户占满自己的一半，另一个租户仍然可以导入。
 
 **小问题：** 别名列表的可见性在事务**没有绑定读者时什么也不显示**（原来是显示全部），`PutOriginalOrDuplicate` 第二个事务里的两处 `scanDoc` 与管理员的读文档、列文档都先绑定；**别名链**：已经带着原件的版本不会再变成别的文档的别名（去重要求这一版还没有原件），所以不会出现指着一个 duplicate 的别名；一个任务的时限是 **2 小时加每个条目 5 分钟**（`ImportWall`，原来固定 30 分钟），一个 1000×50 MiB 的合法导入不被截断；路径规则：拒绝盘符（`^[A-Za-z]:`）、超过 1024 字节的路径、不是合法 UTF-8 的名字与孤立代理项（JSON 里的 `\ud800` 在 Go 字符串里成了 U+FFFD，测试里把它换成 zip 里它会是的字节 `ED A0 80`，再要求被拒）；与 Workspace 共用的向量现在是 55 条，`TestImportEntryURIsMatchTheWorkspaceVectors` 全部通过、没有例外（旧的 `a:b$c.pdf` 已改名 `ab:c$d.pdf`）；`tests/integration/zz_debug_test.go` 改名为 `kb5_measure_test.go`。**没有单独一行的控制**：围栏里"条目还没有结果"与 `lease_until` 两项（要同一个工作线程重新认领才造得出来）、ZIP64 记录的签名检查、本地头签名检查。
+
+### D81 补记三：压缩包上限降到 128 MiB（2026-12-02，决策人委托维护方决定）
+
+补记二的算法在缺省下（导入上传闸门 256 MiB、一个租户至多一半、任务预算 512 MiB、一个任务取 2×压缩包＋100 MiB）只能收 128 MiB 的包（租户的一半）、做 206 MiB 的任务，所以公布的 256 MiB 上限其实够不着。**把上限降到 128 MiB，处处一致**：常量 `ImportZipLimit`、413 的信息（"the archive is larger than 128 MiB"，按宣告的长度在读请求体之前答复；表单请求多留 1 MiB 的表单余量）、OpenAPI、README、`kb5-api.md` 的说明。预算保持缺省：128 MiB 的包要一个任务取 356 MiB，在 512 MiB 的预算内，在租户的一半（128 MiB）内。更大的目录拆成几个 zip，或按文件夹上传。测试：恰好 128 MiB 收下（202），128 MiB 加一个字节是 413 且什么也没留下，最大的包的任务装得进缺省预算。
+
+### D81 补记四：第三次复核之后（2026-12-02，决策人委托维护方决定）
+
+**改动：** (1) **门的边缘**：413 按请求自己的 `Content-Length` 判，**整个请求（表单的开销也算）至多 128 MiB**，补记三里"表单多留 1 MiB"作废；这样每个被收下的请求都装得进租户的一半闸门（原来 128 到 129 MiB 的表单会永远得到 429）。测试在边界上：128 MiB 整收下，加一个字节是 413。(2) **自己的清单**：`deploy/kubernetes/cmi.yaml` 里 CMI 的内存限额 1.5Gi（请求 512Mi），`GOMEMLIMIT=1300MiB`，`IDP_CMI_IMPORT_MEMORY_BYTES=536870912` 与 `IDP_CMI_IMPORT_UPLOAD_BYTES=268435456`（缺省值，写明白）；`tests/deploy` 里有测试。(3) **建版本也受围栏**：`CreateMemberDocumentFenced` 在**写入的同一个事务里**核对任务的租约（与原件、撤回同一个围栏），`setEntryDocument` 的写入语句里带着租约条件；丢了租约的工作线程不再建出一个没人认的 pending 版本。测试：钩子在建版本之前让租约过期、另一个工作线程做完，之后文档只有一个版本、没有 pending 的。`setEntryDocument` 的租约条件没有单独一行的控制（要在建版本与这条语句之间丢租约才造得出来；万一漏过，留下的是已建好的版本，由重启后的 `findOrphan` 认回，或留作待清的 pending 版本，由待办里的 pending 版本清扫处理）。(4) **时限**：条目在这里只是存下来（转换之后在各自的任务里跑），所以是 **2 小时加每个条目 30 秒，至多 6 小时**，补记二的"每个条目 5 分钟"作废；测试有上限。
+
+**接受的（不改代码）：** ① 两个租户可以把一个副本的导入闸门占满最多 5 分钟（上传的传输时限）。② 读请求体之前的 `IMPORT_LIMIT` 检查只是参考，`CreateImport` 里加锁的复查才是准的（并发的请求可能都通过前一次、后一次拦下多出来的）。③ 带围栏的写入与主体擦除可能死锁，PostgreSQL 会中止其中一个，被中止的那个重试。④ 压缩包注释里伪造的结束记录会得到一个空的 `done` 导入，与 `archive/zip` 的行为相同。
+
+
 
 
 

@@ -941,14 +941,113 @@ func TestTheAliasListSurvivesBindingAndIsClosedWithout(t *testing.T) {
 	}
 }
 
-func TestAJobMayRunTwoHoursAndFiveMinutesAnEntry(t *testing.T) {
-	if got := postgres.ImportWall(0, 10); got != 2*time.Hour+50*time.Minute {
+func TestAJobMayRunTwoHoursAndHalfAMinuteAnEntryUpToSixHours(t *testing.T) {
+	if got := postgres.ImportWall(0, 10); got != 2*time.Hour+5*time.Minute {
 		t.Fatalf("%s", got)
 	}
-	if got := postgres.ImportWall(0, 1000); got != 2*time.Hour+1000*5*time.Minute {
+	if got := postgres.ImportWall(0, 200); got != 2*time.Hour+100*time.Minute {
 		t.Fatalf("%s", got)
+	}
+	if got := postgres.ImportWall(0, 1000); got != 6*time.Hour {
+		t.Fatalf("the cap: %s", got)
 	}
 	if got := postgres.ImportWall(time.Minute, 1000); got != time.Minute {
 		t.Fatalf("%s", got)
+	}
+}
+
+// ---- the archive limit is 128 MiB (the third review of KB5) ----
+
+func TestAnArchiveOf128MiBIsAcceptedAndOneByteMoreIs413(t *testing.T) {
+	c := newConv(t)
+	e := c.e
+	const limit = 128 << 20
+	post := func(n int) (int, []byte) {
+		req, _ := http.NewRequest(http.MethodPost, e.api.URL+"/v1/knowledge/imports?knowledgeBase=me", io.LimitReader(zeroReader{}, int64(n)))
+		req.ContentLength = int64(n)
+		req.Header.Set("Authorization", "Bearer "+e.tokens["bob"])
+		req.Header.Set("Content-Type", "application/zip")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, b
+	}
+	if st, b := post(limit + 1); st != 413 || !strings.Contains(string(b), "128 MiB") {
+		t.Fatalf("one byte over: %d %s", st, b)
+	}
+	var n int
+	if err := ownerQuery(t, e.ownerURL, `SELECT count(*) FROM knowledge_imports`, &n); err != nil || n != 0 || len(c.mem.Keys()) != 0 {
+		t.Fatalf("nothing was kept of a refused archive: %d %v %v", n, c.mem.Keys(), err)
+	}
+	if st, b := post(limit); st != 202 {
+		t.Fatalf("exactly 128 MiB: %d %s", st, b)
+	}
+}
+
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = 0
+	}
+	return len(p), nil
+}
+
+// A worker that lost its lease makes no version either: no stray pending version is left behind.
+func TestALapsedLeaseMakesNoVersionAndNoEntryDocument(t *testing.T) {
+	c := newConv(t)
+	_, id, _ := startImport(c.e, "bob", "knowledgeBase=me", zipOf(t, zmember{name: "a.md", data: md("# A\nZqxNoStray text\n")}))
+	slow := newImporter(c.e, kbzip.Limits{}, nil)
+	slow.w.Owner = "slow"
+	var once sync.Once
+	slow.w.BeforeCreate = func(string, int) {
+		once.Do(func() {
+			ownerExec(t, c.e.ownerURL, `UPDATE knowledge_imports SET lease_until = now() - interval '1 second'`)
+			fast := newImporter(c.e, kbzip.Limits{}, nil)
+			fast.w.Owner = "fast"
+			if fast.tick(t) != 1 {
+				t.Error("the second worker takes the job")
+			}
+		})
+	}
+	slow.tick(t)
+	var docs, pending int
+	if err := ownerScan(t, c.e.ownerURL, `SELECT count(*), count(*) FILTER (WHERE status = 'pending') FROM knowledge_documents`, []any{&docs, &pending}); err != nil || docs != 1 || pending != 0 {
+		t.Fatalf("one version, none waiting: %d versions, %d pending, %v", docs, pending, err)
+	}
+	if _, imp := getImport(c.e, "bob", id); imp["status"] != "done" || len(importEntries(imp)) != 1 {
+		t.Fatalf("%v", imp)
+	}
+}
+
+// The whole request, a form's overhead included, is held to the archive limit, so that every request that is accepted fits a tenant's half
+// of the gate.
+func TestAMultipartRequestIsHeldToTheLimitAsAWhole(t *testing.T) {
+	c := newConv(t)
+	e := c.e
+	const limit = 128 << 20
+	post := func(total int) int {
+		head := "--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.zip\"\r\nContent-Type: application/zip\r\n\r\n"
+		tail := "\r\n--B--\r\n"
+		n := total - len(head) - len(tail)
+		req, _ := http.NewRequest(http.MethodPost, e.api.URL+"/v1/knowledge/imports?knowledgeBase=me", io.MultiReader(strings.NewReader(head), io.LimitReader(zeroReader{}, int64(n)), strings.NewReader(tail)))
+		req.ContentLength = int64(total)
+		req.Header.Set("Authorization", "Bearer "+e.tokens["bob"])
+		req.Header.Set("Content-Type", "multipart/form-data; boundary=B")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if st := post(limit + 1); st != 413 {
+		t.Fatalf("a form of 128 MiB and a byte: %d", st)
+	}
+	if st := post(limit); st != 202 {
+		t.Fatalf("a form of exactly 128 MiB: %d", st)
 	}
 }

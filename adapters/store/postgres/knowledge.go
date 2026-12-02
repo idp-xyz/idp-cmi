@@ -175,7 +175,7 @@ func scanDoc(row pgx.Row) (*cmi.Document, error) {
 // (connectors keep their uris; so does this legacy path). Naming a base, the uri must be kb://<base>/<path> (D51).
 // A version's identity is (tenant, base, uri): a new version retires an older one of the same base only.
 func (s *Store) CreateDocument(ctx context.Context, tenant string, in cmi.Document, text, by string) (*cmi.Document, error) {
-	return s.createDocument(ctx, tenant, in, text, by, Visibility{Subject: by, Roles: []string{"cmi-admin"}}, in.KnowledgeBase != "", false)
+	return s.createDocument(ctx, tenant, in, text, by, Visibility{Subject: by, Roles: []string{"cmi-admin"}}, in.KnowledgeBase != "", false, nil)
 }
 
 // CreateMemberDocument indexes a document for a caller who is not an administrator.
@@ -193,7 +193,7 @@ func (s *Store) CreateMemberDocument(ctx context.Context, tenant string, in cmi.
 			in.KnowledgeBase = ""
 		}
 	}
-	return s.createDocument(ctx, tenant, in, text, v.Subject, v, true, false)
+	return s.createDocument(ctx, tenant, in, text, v.Subject, v, true, false, nil)
 }
 
 // CreateMemberDocumentPendingText is CreateMemberDocument for a text file that is the text of its own original (an entry of an import):
@@ -201,10 +201,19 @@ func (s *Store) CreateMemberDocument(ctx context.Context, tenant string, in cmi.
 // into force (or ends it as a duplicate). A version that is in force never becomes a duplicate (D81).
 func (s *Store) CreateMemberDocumentPendingText(ctx context.Context, tenant string, in cmi.Document, text string, v Visibility) (*cmi.Document, error) {
 	in.AwaitsOriginal = true
-	return s.createDocument(ctx, tenant, in, text, v.Subject, v, true, true)
+	return s.createDocument(ctx, tenant, in, text, v.Subject, v, true, true, nil)
 }
 
-func (s *Store) createDocument(ctx context.Context, tenant string, in cmi.Document, text, by string, v Visibility, strictURI, pendingText bool) (*cmi.Document, error) {
+// CreateMemberDocumentFenced is the creation an import entry makes, fenced by the job's lease in the same transaction as the write (a worker
+// that lost the job makes no version: ErrLeaseLost). pendingText makes it the version of CreateMemberDocumentPendingText.
+func (s *Store) CreateMemberDocumentFenced(ctx context.Context, tenant string, in cmi.Document, text string, v Visibility, pendingText bool, f *LeaseFence) (*cmi.Document, error) {
+	if pendingText {
+		in.AwaitsOriginal = true
+	}
+	return s.createDocument(ctx, tenant, in, text, v.Subject, v, true, pendingText, f)
+}
+
+func (s *Store) createDocument(ctx context.Context, tenant string, in cmi.Document, text, by string, v Visibility, strictURI, pendingText bool, fence *LeaseFence) (*cmi.Document, error) {
 	// awaitsOriginal needs no conversion: a text file is its own text, and a version that waits for a PDF with nothing to convert it is
 	// refused when that file comes (PutOriginal)
 	defaultSensitivity := in.Sensitivity == ""
@@ -252,6 +261,9 @@ func (s *Store) createDocument(ctx context.Context, tenant string, in cmi.Docume
 	}
 	var out *cmi.Document
 	err := s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
+		if err := fence.holds(ctx, tx); err != nil {
+			return err
+		}
 		src, err := getSource(ctx, tx, in.Source)
 		if err != nil {
 			return fail("CONFLICT", "source %s is not registered", in.Source)

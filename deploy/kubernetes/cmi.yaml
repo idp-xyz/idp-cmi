@@ -120,6 +120,16 @@ spec:
             # downloads of originals are verified through an (unlinked) file here; the root file system is read-only
             - name: IDP_CMI_TEMP_DIR
               value: /var/cache/idp-cmi
+            # memory (ADR-0001 D81): the pod is 1.5Gi and the Go runtime is held to 1300MiB. The worst case is an archive being received
+            # (256 MiB), an import job (up to 512 MiB), originals being received (256 MiB) and the service's own heap (under 250 MiB). The two
+            # import budgets are their defaults, written out: a job takes 2 x its archive + 100 MiB from the first, an archive of at most
+            # 128 MiB, one tenant at most half of the second
+            - name: GOMEMLIMIT
+              value: "1300MiB"
+            - name: IDP_CMI_IMPORT_MEMORY_BYTES
+              value: "536870912"
+            - name: IDP_CMI_IMPORT_UPLOAD_BYTES
+              value: "268435456"
           volumeMounts:
             - name: scratch
               mountPath: /var/cache/idp-cmi
@@ -151,8 +161,8 @@ spec:
               scheme: HTTPS
             periodSeconds: 20
           resources:
-            requests: {cpu: 200m, memory: 128Mi}
-            limits: {cpu: "2", memory: 1Gi}
+            requests: {cpu: 200m, memory: 512Mi}
+            limits: {cpu: "2", memory: 1.5Gi}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

@@ -97,10 +97,10 @@ func importDefaults(r *http.Request, form map[string]string) (postgres.ImportDef
 // readArchive reads the zip of an import request: the body itself, or the part named file of a multipart body (the form fields that come
 // before it are the defaults). The buffer is made once, of the size the request announces (a body of unknown length is read in segments
 // and joined, which is why such a request reserves twice the room): it never grows by doubling, which would hold two or three copies of
-// an archive of 256 MiB at the peak. It reads at most the limit.
+// an archive of 128 MiB at the peak. It reads at most the limit.
 func readArchive(r *http.Request) ([]byte, map[string]string, error) {
 	limit := int64(postgres.ImportZipLimit)
-	body := http.MaxBytesReader(nil, r.Body, limit+1<<20)
+	body := http.MaxBytesReader(nil, r.Body, limit+1)
 	form := map[string]string{}
 	mt, params, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	var src io.Reader = body
@@ -136,7 +136,7 @@ func readExact(r io.Reader, announced, limit int64) ([]byte, error) {
 		return transport.Fail(http.StatusBadRequest, "BAD_REQUEST", "body unreadable: "+err.Error())
 	}
 	if announced >= 0 {
-		if announced > limit+1<<20 {
+		if announced > limit {
 			return nil, tooLarge
 		}
 		buf := make([]byte, 0, announced)
@@ -294,6 +294,11 @@ func (a *API) kb5Routes(mux *http.ServeMux) {
 		if r.ContentLength < 0 {
 			return 0, nil, transport.Fail(http.StatusLengthRequired, "LENGTH_REQUIRED", "send a Content-Length: the archive is reserved room by its size")
 		}
+		// too large is answered from the announced length, before anything else; the whole request counts, a form's overhead included, so that
+		// every request that is accepted fits a tenant's half of the import gate
+		if r.ContentLength > int64(postgres.ImportZipLimit) {
+			return 0, nil, transport.Fail(http.StatusRequestEntityTooLarge, "TOO_LARGE", "the archive is larger than "+strconv.FormatInt(postgres.ImportZipLimit>>20, 10)+" MiB")
+		}
 		// order as for an original (D54): who the caller is, the right to write the base, and only then the body
 		v, err := a.visibility(r.Context(), p)
 		if err != nil {
@@ -314,9 +319,6 @@ func (a *API) kb5Routes(mux *http.ServeMux) {
 		maxBytes := a.MaxImportBytesInFlight
 		if maxBytes <= 0 {
 			maxBytes = DefaultImportBytesInFlight
-		}
-		if r.ContentLength > int64(postgres.ImportZipLimit)+1<<20 {
-			return 0, nil, transport.Fail(http.StatusRequestEntityTooLarge, "TOO_LARGE", "the archive is larger than the limit")
 		}
 		reserve := max(r.ContentLength, 1)
 		releaseBytes, ok := a.importBytes.acquire(p.Tenant, reserve, maxBytes)

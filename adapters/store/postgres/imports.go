@@ -28,8 +28,10 @@ import (
 // quota, the conversion) - with the rights the requester had when the request was made. The entries are recorded as they finish, so
 // the job can be looked at while it runs and picked up again after a restart.
 
-// ImportZipLimit is the largest archive that is accepted: it has to be kept in the object store and read into memory to be expanded.
-const ImportZipLimit = 256 << 20
+// ImportZipLimit is the largest archive that is accepted: it has to be kept in the object store and read into memory to be expanded. It
+// is the largest a tenant can send through its half of the default import gate (256 MiB) and the largest a job can take from the default
+// worker budget (512 MiB: 2 x 128 + 100), so the limit that is advertised is one that can be reached.
+const ImportZipLimit = 128 << 20
 
 const (
 	importMaxAttempts = 3
@@ -395,9 +397,11 @@ type ImportWorker struct {
 	AfterEntry func(importID string, done int) bool
 	// BeforeEntry, for tests, runs before an entry is worked.
 	BeforeEntry func(importID string, seq int)
+	// BeforeCreate, for tests, runs before the version of an entry is made.
+	BeforeCreate func(importID string, seq int)
 	// BeforePut, for tests, runs after an entry's version is made and before its original is stored.
 	BeforePut func(importID string, seq int)
-	// MaxWall is the longest a job may run in all, from its first claim (default 2 hours and 5 minutes for each entry).
+	// MaxWall is the longest a job may run in all, from its first claim (default 2 hours and 30 seconds for each entry, at most 6 hours).
 	MaxWall time.Duration
 	// Budget holds the memory of the archive and the entries being worked (nil = not held).
 	Budget *ByteBudget
@@ -446,11 +450,13 @@ func jobHold(archive int64) int64 { return 2*archive + entryHold }
 // Capacity is the size of the budget.
 func (b *ByteBudget) Capacity() int64 { return b.total }
 
-// DefaultImportWall and DefaultImportWallPerEntry are how long a job may run: 2 hours and 5 minutes for each entry (a legitimate
-// archive of 1000 files of 50 MiB is not cut off; a job that has stalled is).
+// DefaultImportWall and DefaultImportWallPerEntry are how long a job may run: 2 hours and 30 seconds for each entry, at most 6 hours.
+// An entry is only stored here (the conversion runs later, in its own jobs), so a legitimate archive of 1000 files of 50 MiB is not cut
+// off, and a job that has stalled is.
 const (
 	DefaultImportWall         = 2 * time.Hour
-	DefaultImportWallPerEntry = 5 * time.Minute
+	DefaultImportWallPerEntry = 30 * time.Second
+	MaxImportWall             = 6 * time.Hour
 )
 
 // SweepImports ends what an import left behind (D81): an upload that never ended (older than an hour) fails; an archive of a job that is
@@ -951,12 +957,17 @@ func (w *ImportWorker) record(ctx context.Context, j *importJob, seq int, path, 
 	})
 }
 
-// setEntryDocument remembers the document an entry created, before its original is stored, so that a restart finds it.
-func (w *ImportWorker) setEntryDocument(ctx context.Context, j *importJob, seq int, doc string) {
+// setEntryDocument remembers the document an entry created, before its original is stored, so that a restart finds it. It is written only
+// while the job is still this worker's (the lease is checked in the same statement); false says it is not.
+func (w *ImportWorker) setEntryDocument(ctx context.Context, j *importJob, seq int, doc string) bool {
+	held := false
 	_ = w.Store.InTenant(ctx, j.tenant, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `UPDATE knowledge_import_entries SET document_id = $3::uuid WHERE import_id = $1 AND seq = $2`, j.id, seq, doc)
+		tag, err := tx.Exec(ctx, `UPDATE knowledge_import_entries e SET document_id = $3::uuid WHERE e.import_id = $1 AND e.seq = $2
+			AND EXISTS (SELECT 1 FROM knowledge_imports i WHERE i.id = $1 AND i.state = 'running' AND i.lease_owner = $4)`, j.id, seq, doc, w.Owner)
+		held = err == nil && tag.RowsAffected() == 1
 		return err
 	})
+	return held
 }
 
 // importEntry takes one file through the upload path. It never returns an error: what went wrong is the entry's error. lost says the
@@ -1021,18 +1032,23 @@ func (w *ImportWorker) importEntry(ctx context.Context, j *importJob, seq int, v
 			return r, false
 		}
 	} else {
-		var doc *cmi.Document
-		if kbzip.IsText(e.Media) { // a text file is its own text: the version waits, text and all, for its original
-			doc, err = s.CreateMemberDocumentPendingText(ctx, j.tenant, in, text, v)
-		} else {
-			doc, err = s.CreateMemberDocument(ctx, j.tenant, in, text, v)
+		if w.BeforeCreate != nil {
+			w.BeforeCreate(j.id, seq)
+		}
+		fence := &LeaseFence{JobID: j.id, Owner: w.Owner, Seq: seq}
+		// a text file is its own text: the version waits, text and all, for its original; fenced by the job's lease as the writes are
+		doc, err := s.CreateMemberDocumentFenced(ctx, j.tenant, in, text, v, kbzip.IsText(e.Media), fence)
+		if errors.Is(err, ErrLeaseLost) {
+			return res, true
 		}
 		if err != nil {
 			res.err = entryError(err)
 			return res, false
 		}
 		docID, created = doc.ID, true
-		w.setEntryDocument(ctx, j, seq, docID)
+		if !w.setEntryDocument(ctx, j, seq, docID) {
+			return res, true
+		}
 	}
 	res.doc = docID // an entry that fails from here keeps its version's id: erasing the document covers its path
 	if !w.holdsLease(ctx, j) {
@@ -1213,10 +1229,10 @@ func (w *ImportWorker) lease() time.Duration {
 	return w.Lease
 }
 
-// ImportWall is how long a job may run: what the worker was given, or 2 hours and 5 minutes for each entry.
+// ImportWall is how long a job may run: what the worker was given, or 2 hours and 30 seconds for each entry, at most 6 hours.
 func ImportWall(set time.Duration, entries int) time.Duration {
 	if set > 0 {
 		return set
 	}
-	return DefaultImportWall + time.Duration(entries)*DefaultImportWallPerEntry
+	return min(DefaultImportWall+time.Duration(entries)*DefaultImportWallPerEntry, MaxImportWall)
 }

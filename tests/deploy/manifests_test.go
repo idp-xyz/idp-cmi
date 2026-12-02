@@ -268,3 +268,18 @@ func TestServicesAndPoliciesMatchWorkloads(t *testing.T) {
 		}
 	}
 }
+
+// The memory the service is given and the memory it is told to stay under (the import's budgets are in the ADR, D81): a pod of 1.5 GiB, the
+// Go runtime held to 1300 MiB, and the two import budgets written out.
+func TestTheServiceIsSizedForImports(t *testing.T) {
+	raw, err := os.ReadFile("../../deploy/kubernetes/cmi.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	for _, want := range []string{"memory: 1.5Gi", "name: GOMEMLIMIT", `value: "1300MiB"`, "name: IDP_CMI_IMPORT_MEMORY_BYTES", `value: "536870912"`, "name: IDP_CMI_IMPORT_UPLOAD_BYTES", `value: "268435456"`} {
+		if !strings.Contains(text, want) {
+			t.Errorf("deploy/kubernetes/cmi.yaml has no %q", want)
+		}
+	}
+}

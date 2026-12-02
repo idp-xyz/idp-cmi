@@ -80,3 +80,13 @@ func TestAJobHoldsTwiceItsArchive(t *testing.T) {
 		t.Fatalf("%d", got)
 	}
 }
+
+// An archive of the largest size takes no more than the default memory budget of a worker: the advertised limit can be reached.
+func TestTheLargestArchiveFitsTheDefaultWorkerBudget(t *testing.T) {
+	if ImportZipLimit != 128<<20 {
+		t.Fatalf("the archive limit is %d", ImportZipLimit)
+	}
+	if need := jobHold(ImportZipLimit); need > DefaultImportMemory {
+		t.Fatalf("a job for the largest archive needs %d, the default budget is %d", need, DefaultImportMemory)
+	}
+}
