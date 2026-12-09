@@ -181,8 +181,8 @@ func TestA413OnAMemoryTextIsTriedOnceAtHalfTheBudget(t *testing.T) {
 	}
 }
 
-// D89: an endpoint that answers 400 to everything is found at the first text that fails alone, not after every text has failed
-func TestAnAll400EndpointCostsAtMostThreeRequestsPerRound(t *testing.T) {
+// D91 (D89): an endpoint that answers 400 to everything is found after three texts have failed alone, not after every text has
+func TestAnAll400EndpointCostsAtMostFiveRequestsPerRound(t *testing.T) {
 	e := newEnv(t)
 	ordersSource(e)
 	e.store.Embedder = nil
@@ -193,14 +193,14 @@ func TestAnAll400EndpointCostsAtMostThreeRequestsPerRound(t *testing.T) {
 	if _, err := e.store.Project(ctx, 200); err == nil {
 		t.Fatal("no error")
 	}
-	if n := em.calls(); n > 3 {
-		t.Fatalf("a projection round against an all-400 endpoint made %d requests, want at most 3", n)
+	if n := em.calls(); n > 5 {
+		t.Fatalf("a projection round against an all-400 endpoint made %d requests, want at most 5 (the batch, three single texts, the probe)", n)
 	}
 	before := em.calls()
 	if _, err := e.store.BackfillEmbeddings(ctx, 100); err == nil {
 		t.Fatal("no error")
 	}
-	if n := em.calls() - before; n > 3 {
-		t.Fatalf("a backfill round made %d requests, want at most 3", n)
+	if n := em.calls() - before; n > 5 {
+		t.Fatalf("a backfill round made %d requests, want at most 5", n)
 	}
 }

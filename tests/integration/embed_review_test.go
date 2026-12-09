@@ -119,8 +119,8 @@ func TestASingleBadTextWithAHealthyEndpointIsStillRecordedPermanently(t *testing
 	}
 }
 
-// D85, D88: a transient batch error does not turn into one request per text: one text of the batch is tried alone, and if that fails
-// too the batch is transient. 200 events are at most 8 requests (2 per batch), 100 backfilled rows at most 4.
+// D85, D91: a transient batch error does not turn into one request per text: the probe text is sent, and if that fails too the endpoint
+// is down and the pass stops. 200 events are 2 requests (the batch and the probe), 100 backfilled rows 2.
 func TestAnOutageIsNotAmplifiedIntoOneRequestPerText(t *testing.T) {
 	e := newEnv(t)
 	ordersSource(e)
@@ -132,15 +132,15 @@ func TestAnOutageIsNotAmplifiedIntoOneRequestPerText(t *testing.T) {
 	if _, err := e.store.Project(ctx, 200); err == nil {
 		t.Fatal("no error from a dead endpoint")
 	}
-	if n := em.calls(); n > 8 {
-		t.Fatalf("projecting 200 texts against a dead endpoint made %d requests (sizes %v), want at most 8 (two per batch, D88)", n, em.sizes)
+	if n := em.calls(); n > 2 {
+		t.Fatalf("projecting 200 texts against a dead endpoint made %d requests (sizes %v), want at most 2 (the batch and the probe, D91)", n, em.sizes)
 	}
 	before := em.calls()
 	if _, err := e.store.BackfillEmbeddings(ctx, 100); err == nil {
 		t.Fatal("no error from a dead endpoint")
 	}
-	if n := em.calls() - before; n > 4 {
-		t.Fatalf("backfilling 100 texts against a dead endpoint made %d requests, want at most 4", n)
+	if n := em.calls() - before; n > 2 {
+		t.Fatalf("backfilling 100 texts against a dead endpoint made %d requests, want at most 2", n)
 	}
 }
 

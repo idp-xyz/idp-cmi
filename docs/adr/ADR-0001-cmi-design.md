@@ -1127,10 +1127,18 @@ R04、R05 在评测测试（`TestRetrievalOnTheLargeSet`、`TestRetrievalOnTheHe
 | R681 | one text of a transiently failing batch is sent alone; if it works the rest of the batch goes text by text | `TestOneTextThatAlwaysGets500DoesNotStallTheOthers (11 and 130 texts)` |
 | R682 | the rest of the batch is tried text by text after that text worked; the bad text carries its attempts and retry time | `TestOneTextThatAlwaysGets500DoesNotStallTheOthers` |
 | R683 | an outage costs at most two requests per batch | `TestAnOutageIsNotAmplifiedIntoOneRequestPerText` |
-| R684 | the probe is made at the first text that fails alone while nothing has succeeded: at most 3 requests per round against an all-400 endpoint | `TestAnAll400EndpointCostsAtMostThreeRequestsPerRound`, `TestAnEndpointThatAnswers400ToEverythingRecordsNothing` |
+| R684 | the probe is made at the first text that fails alone while nothing has succeeded: at most 3 requests per round against an all-400 endpoint | `TestAnAll400EndpointCostsAtMostFiveRequestsPerRound`, `TestAnEndpointThatAnswers400ToEverythingRecordsNothing` |
 | R685 | an ASCII digit or punctuation mark is one estimated token (digits, UUIDs, JSON and code are cut so that the server does not refuse them) | `TestDigitsIdsJSONAndCodeAreCutSoThatTheServerDoesNotRefuseThem`, `TestEstimateTokensCountsCJKByRuneAndOtherTextByFourBytes` |
 | R686 | a 413 on a memory text is retried once (projection and backfill) | `TestA413OnAMemoryTextIsTriedOnceAtHalfTheBudget` |
 | R687 | the retry is at half the budget | `TestA413OnAMemoryTextIsTriedOnceAtHalfTheBudget` |
+| R688 | B: a batch that fails transiently, or returns the wrong count, is followed by the probe; a failing probe is an endpoint fault and nothing is recorded | `TestTheErrorMatrix (503 everywhere; outage: OK for one request, then 503)` |
+| R689 | D: three single texts failing in a row are followed by the probe; a failing probe discards the failures of the batch and stops the pass | `TestTheErrorMatrix (400 everywhere; quota: OK for one request, then 400)` |
+| R690 | D: a batch in which nothing succeeded is probed before its failures are recorded | `TestAnAll400EndpointWithTwoTextsRecordsNothing` |
+| R691 | E: the failures of a batch are recorded only when it ends without an endpoint fault | `TestTheErrorMatrix (400 everywhere; quota)` |
+| R692 | the backfill records only the texts embedEach settled | `TestTheErrorMatrix (503 everywhere; 400 everywhere; quota; outage)` |
+| R693 | the projection writes and finishes only the settled events; the others go back with their claim | `TestTheErrorMatrix (503 everywhere; 400 everywhere; quota; outage)` |
+| R694 | one text that always gets a 500, at the first, middle or last position of 11 and of 130: all the others get vectors, it carries attempts and a retry time | `TestTheErrorMatrix (one text always 500, ...)` |
+| R695 | one text that always gets a 413, at any position: the others get vectors, it is permanent after the half-budget try | `TestTheErrorMatrix (one text always 413, ...)` |
 
 **KB5（D81）：R365 到 R459**，2026-12-02 逐行在隔离的副本里删掉那一处控制、跑对应的测试、看到它失败（`tests/integration/kb5_*_test.go` 与 `internal/kbzip/kbzip_test.go`）；删除是把条件换成恒真或恒假、把语句换成什么也不做，换完要能编译。**两处原来的行被取消**：「已经完成的条目重启后不再做」与「擦除请求人时删他任务的条目」——前者由 `outcomeOf`（已有原件的版本直接得出结果）单独也保证幂等，后者由删任务行时的 `ON DELETE CASCADE` 兜底，各自删掉都不会让任何测试失败，所以不算控制。并发的相同上传那一行（库行的 `FOR UPDATE`）靠竞态失败，用 `-count=8` 跑。没有测试的控制：`dedupe` 里「规范版本没有被擦除」的条件（被擦除的版本同时是 revoked，已被状态条件挡住）、`findOrphan`（重启后找回崩溃前建好的版本，要在两个事务之间杀进程才造得出来）、导入失败的条目撤回它的半份版本。
 
@@ -1194,6 +1202,9 @@ R04、R05 在评测测试（`TestRetrievalOnTheLargeSet`、`TestRetrievalOnTheHe
 | D88 | **一条总是 5xx 的文本不再拖住同批的其他文本（2026-12-09，决策人委托维护方决定；改 D85）。** D85 之后，批错误是暂时的就整批记为暂时失败，于是只要有一条文本总让服务端回 500，同批的好文本也永远得不到向量（10 条好的加 1 条坏的，三轮之后 11 条里 0 条有向量；超过 64 条时同批另外 63 条一起永远重试）。现在批错误是暂时的时，**先把这一批的最后一条单独发一次**：成功，说明端点是通的、是某一条让批失败，这一批的其余文本逐条发；也暂时失败，这一批整批记为暂时失败，不再发。批只有一条时不再多发。端点整个挂掉时每批两个请求（200 条事件至多 8 个，回填 100 行至多 4 个）。坏文本自己带着暂时失败的次数和下次重试时间。 | 端点整个挂掉不放大成每条一个请求，一条坏文本也不拖住别的 |
 | D89 | **探测提前到第一条单独失败的文本（2026-12-09，决策人委托维护方决定；改 D84）。** 原来对一切回 400 的端点，要等每条文本都逐条失败之后才探测，一轮 205 个请求（回填 103）。现在只要这一轮里还没有任何成功，**第一条单独发出且永久失败的文本就触发一次探测**（每次调用至多一次）：探测也失败，整轮停下、返回错误、什么也不记录。一轮对全 400 的端点至多 3 个请求（批、一条、探测）。 | 一个坏掉的端点不该被每条文本各问一遍 |
 | D90 | **token 估计把数字与标点算一个；记忆文本被 413 之后用一半预算再试一次（2026-12-09，决策人委托维护方决定；改 D86）。** 用真实的 Qwen3 分词器量过（截到估计 1800 的文本）：数字 7201 token、十六进制 7201、UUID 7006、JSON 3962、代码 2271，全部超过 2048，会得到 413 而永久失败。自然语言（十种文字）没有问题。所以估计改为：汉字、假名、谚文每字 1 个，**ASCII 数字与 ASCII 标点、符号每个字符 1 个**，其余（字母、空格、别的文字）每 4 字节 1 个。估计仍不准的文本（十六进制里的字母），记忆文本得到 413 后**按预算的一半再截一次、再发一次**，成功就有向量，仍被拒才永久（块不走这条：它们已由切块定了大小）。投影与回填都做。 | 估计是留余量用的，不是精确计数；永久失败只留给真正放不下的文本 |
+| D91 | **一条规则分清“端点出错”与“某条文本出错”：用探测文本，不用成员的文本（2026-12-09，决策人委托维护方决定；取代 D84、D85、D88、D89 的做法，保留它们的目的与大部分测试）。** 逐个补丁（先发批里的某一条、第一条单独失败就探测）总会有新的缝：总是 500 的文本恰是被选中单发的那条，或额度用完发生在一轮中间。现在只有一处（`embedEach`，在 `search.go`）。**A** 发一批（至多 64 条），成功就写向量。**B** 批以暂时的错误失败（5xx、超时、401、403、429、连接）或向量个数不对：发一次探测文本；探测也失败，是端点的错，这一批什么也不记，整轮停下并返回错误；探测成功，逐条发。**C** 逐条发（永久的批错误：400、413、422 之后也一样）：每条自己的结果决定——成功写向量；暂时失败记次数与重试时间；永久失败，记忆文本先用一半预算再试一次（D90），然后记永久。**D** 逐条发时**连续 3 条失败（不论哪一类）且中间没有成功**，再发一次探测；一批里一条也没成功时，记录失败之前也发一次探测（只有一两条文本的批也受保护）。探测失败，是端点的错：这一批的失败全部丢弃，整轮停下。这涵盖全 400、一轮中间额度用完、一轮中间故障。**E** 一批的失败先放在一旁，批结束且没有端点错误才记录；端点错误之前已经成功的批与文本，向量照写，没有结论的文本（既无向量也无失败）什么也不记，投影里它们的事件连同认领一起放回。
+
+**已知的缺口，不处理**：①一批的最后一两条文本若恰在额度用完时失败，它们在批结束时被记录（至多每批 2 行），下一批的失败会探测出端点错误，已记的暂时失败按退避重试，永久的要等换模型或管理员清除；②token 估计对十六进制、base64、希腊文、印地文仍偏低（D90 的按一半预算重试兜住它们）。 | 端点的错与文本的错用同一个固定的探测来分，不看哪一条文本碰巧在哪个位置 |
 
 ### D82 的影响：平台验收路径要改的地方
 
@@ -1280,3 +1291,19 @@ R04、R05 在评测测试（`TestRetrievalOnTheLargeSet`、`TestRetrievalOnTheHe
 **D84 到 D87：R670 到 R680**（`tests/integration/embed_review_test.go`、`internal/cmi/tokens_test.go`、`internal/config`），2026-12-09 复核之后，先写测试、看到红，再改，再逐行删掉那一处控制看到红、还原：去掉探测（R671 红）；暂时的批错误又逐条重试（R670 红，204 个请求）；写入路径不截（R674 红）；汉字不按一字一个算（R675 红）；其余按 4 字节算改成一字符一个（R676 红）；永久失败的写入去掉“已有向量”守卫（R678 红）；暂时失败的同（R679 红）；审计详情改回只有总数（R680 红）。**没有单独一行的控制**：R672（单个坏文本仍记永久，是 D83 行为的回归保护）与 R673（逐条重试只限一批：删掉这一限制没有一行可删，它由 `to-from` 的循环结构保证，测试作回归保护）、R677（配置范围）没有逐行删。**D83 的 R665 一行的测试**现在把预算调到 8192，仍由字节上限起作用。**带来的行为变化**：`TestATransientMemoryFailureCarriesItsAttemptsAndRetryTime` 的假嵌入器改成“含坏文本的批回 413、单独的坏文本回 503”，因为 D85 之后一个 503 的批不再逐条重试。
 
 **D88 到 D90：R681 到 R687**（`tests/integration/embed_review2_test.go`、`internal/cmi/tokens_test.go`），2026-12-09 窄复核之后，先写测试、看到红（重现：10 好 1 坏回 500，三轮后 0 个向量；全 400 一轮 205 个请求；数字、UUID、JSON、代码得 413），再改，再逐行删掉那一处控制看到红、还原：批错误暂时时不单发一条（R681 红）；单发成功后不逐条发其余（R682 红）；不在第一条单独失败时探测（R684 红，D84 的那条也红）；数字与标点不算一个（R685 红）；413 之后不重试（R686 红，投影与回填各删一次，都红）；重试不减半（R687 红）。R683（一个批至多两个请求）由 `TestAnOutageIsNotAmplifiedIntoOneRequestPerText` 的上限验证，它在 D85 的实现下也是绿的，没有单独删。**D85 的断言放宽**：200 条至多 8 个请求、回填 100 条至多 4 个。
+
+**D91：R688 到 R695**（`tests/integration/embed_matrix_test.go`），2026-12-09。R681 到 R684（D88、D89 的做法）由 R688 到 R691 取代，它们的测试还在，界限改了。先写矩阵测试、对着 D88 到 D90 的实现跑，55 个子测试红；再改成一条规则，再逐行删掉那一处控制：B 的探测（503 与“先成功后 503”红）；D 的连续三条后探测（全 400 与额度红）；D 的“一条也没成功就先探测”（两条文本的全 400 红）；失败先放在一旁（全 400 与额度红）；回填只写有结论的（四行红）；投影只写有结论的（四行红）。**矩阵**每一行都对投影与回填、对只有记忆、只有块、两者混合各跑一次（共 102 个子测试），之后端点修好、下一轮把没嵌的全嵌完。**量到的请求数**（各组合的最小到最大）：
+
+| 场景 | 结果 | 请求数 |
+|---|---|---|
+| 一切正常，130 条 | 全部有向量 | 3（每批 1 个） |
+| 到处 503 | 什么也不记，整轮停下，报错 | 2（批、探测） |
+| 到处 400 | 什么也不记，整轮停下，报错 | 5（批、3 条、探测） |
+| 一个请求之后全 400（额度），130 条 | 第一批的 64 个向量写下，之后什么也不记 | 6（批 1、批 2、3 条、探测） |
+| 一个请求之后全 503，130 条 | 同上 | 3（批 1、批 2、探测） |
+| 一条总是 500，11 条，任一位置 | 其余 10 条有向量；它有暂时失败的次数与重试时间 | 13（批、探测、11 条） |
+| 同上，130 条，在第一批的任一位置 | 同上 | 68（3 批、探测、64 条）；在最后一批（2 条）时 6 |
+| 一条总是 413，11 条，任一位置 | 其余有向量；它先用一半预算再试，再记永久 | 12 到 13 |
+| 同上，130 条 | 同上 | 67 到 68；最后一批时 5 到 6 |
+
+先前几处断言随之改了：D85 的“200 条至多 4 个请求”现在是 2；D89 的“一轮至多 3 个”现在是至多 5；`TestAnEmbedderOutageIsCountedPerRole` 数到 3 次失败（写入、回填的批、探测）。**没有单独一行的控制**：一轮之内“批只有一条”时不再多发一次（直接用批的结果）；它由全 400 与单条文本的测试间接覆盖。

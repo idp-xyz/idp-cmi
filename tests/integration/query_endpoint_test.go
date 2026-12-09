@@ -315,7 +315,7 @@ func TestAnEmbedderOutageIsCountedPerRole(t *testing.T) {
 		t.Fatal("a dead endpoint is not an error")
 	}
 	m := metricsText(e)
-	if !strings.Contains(m, `idp_cmi_embed_failures_total{kind="unavailable",role="documents"} 2`) { // the write and the backfill
+	if !strings.Contains(m, `idp_cmi_embed_failures_total{kind="unavailable",role="documents"} 3`) { // the write, the backfill's batch and the probe (D91)
 		t.Fatalf("documents outage not counted once per request:\n%s", m)
 	}
 	conn, err := pgx.Connect(ctx, e.ownerURL)

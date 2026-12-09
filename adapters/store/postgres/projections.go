@@ -165,12 +165,14 @@ func (s *Store) Project(ctx context.Context, limit int) (int, error) {
 	if err != nil || len(toEmbed) == 0 {
 		return done, err
 	}
-	release := func() { // the claim goes back, the attempt is counted so a dead endpoint is visible
+	release := func(which func(i int) bool) { // the claim goes back (of the events which selects), the attempt is counted so a dead endpoint is visible
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
-		ids := make([]int64, len(toEmbed))
+		ids := make([]int64, 0, len(toEmbed))
 		for i, e := range toEmbed {
-			ids[i] = e.id
+			if which(i) {
+				ids = append(ids, e.id)
+			}
 		}
 		_ = pgx.BeginFunc(rctx, s.Pool, func(tx pgx.Tx) error {
 			if _, err := tx.Exec(rctx, `SELECT set_config('app.role', 'embedder', true)`); err != nil {
@@ -190,16 +192,13 @@ func (s *Store) Project(ctx context.Context, limit int) (int, error) {
 			texts[i] = cutUTF8(e.text, cmi.MaxIndexTextBytes)
 		}
 	}
-	vecs, fails, err := s.embedEach(ctx, texts)
-	if err != nil {
-		release()
-		return done, err
-	}
-	for i, e := range toEmbed { // a memory text refused with a 413 is tried once more at half the budget (D90)
+	originals := make([]string, len(toEmbed)) // the memory texts before the cut, for the half-budget retry (D90); "" for a chunk
+	for i, e := range toEmbed {
 		if e.kind == "memory" {
-			s.retryMemoryAtHalf(ctx, []string{e.text}, vecs[i:i+1], fails[i:i+1])
+			originals[i] = e.text
 		}
 	}
+	vecs, fails, embedErr := s.embedEach(ctx, texts, originals)
 	// step 3: write, under the guards
 	err = pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SELECT set_config('app.role', 'embedder', true)`); err != nil {
@@ -207,6 +206,9 @@ func (s *Store) Project(ctx context.Context, limit int) (int, error) {
 		}
 		b := &pgx.Batch{}
 		for i, e := range toEmbed {
+			if !settled(vecs, fails, i) { // an endpoint fault ended the pass before this one (D91): its event goes back with the claim
+				continue
+			}
 			if e.kind == "memory" {
 				s.queueMemoryEmbedding(b, e.objectID, e.version, vecs[i], fails[i], model)
 			} else if vecs[i] == nil { // a chunk the embedder did not take: recorded, its event is done, the backfill retries a transient one
@@ -223,8 +225,18 @@ func (s *Store) Project(ctx context.Context, limit int) (int, error) {
 		return tx.SendBatch(ctx, b).Close()
 	})
 	if err != nil {
-		release()
+		release(func(int) bool { return true })
 		return done, err
 	}
-	return done + len(toEmbed), nil
+	n := 0
+	for i := range toEmbed {
+		if settled(vecs, fails, i) {
+			n++
+		}
+	}
+	if embedErr != nil {
+		release(func(i int) bool { return !settled(vecs, fails, i) })
+		return done + n, embedErr
+	}
+	return done + n, nil
 }

@@ -2,7 +2,6 @@ package postgres
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
@@ -22,24 +21,6 @@ func (s *Store) memoryIndexTextAt(text string, divisor int) string {
 		n = cmi.DefaultMaxMemoryTokens
 	}
 	return cutUTF8(cmi.CutToTokens(text, n/divisor), cmi.MaxIndexTextBytes/divisor)
-}
-
-// retryMemoryAtHalf gives a memory text the embedder refused with a 413 one more try at half the budget (D90): the estimate is not
-// exact for every kind of text, and a text that can be cut to fit should not end as permanently failed. originals[i] is the text of
-// texts[i] before the cut; vecs and fails are embedEach's answer for the texts, and are updated in place.
-func (s *Store) retryMemoryAtHalf(ctx context.Context, originals []string, vecs [][]float32, fails []embedFail) {
-	for i := range originals {
-		var se *embedding.StatusError
-		if vecs[i] != nil || !fails[i].Permanent || !errors.As(fails[i].Err, &se) || se.Status != 413 {
-			continue
-		}
-		one, e := s.Embedder.Embed(ctx, []string{s.memoryIndexTextAt(originals[i], 2)})
-		if e == nil && len(one) == 1 {
-			vecs[i], fails[i] = one[0], embedFail{}
-		} else if e != nil {
-			fails[i] = embedFail{Reason: e.Error(), Permanent: embedding.Permanent(e), Err: e}
-		}
-	}
 }
 
 // shortReason bounds a recorded failure reason.
@@ -130,15 +111,11 @@ func (s *Store) BackfillEmbeddings(ctx context.Context, limit int) (int, error) 
 	for _, r := range chunks {
 		texts = append(texts, cutUTF8(r.text, cmi.MaxIndexTextBytes)) // rows written before the bound existed
 	}
-	vecs, fails, err := s.embedEach(ctx, texts)
-	if err != nil {
-		return 0, err
-	}
-	memTexts := make([]string, len(mem))
+	originals := make([]string, len(texts)) // the memory texts before the cut, for the half-budget retry (D90); "" for a chunk
 	for i, r := range mem {
-		memTexts[i] = r.text
+		originals[i] = r.text
 	}
-	s.retryMemoryAtHalf(ctx, memTexts, vecs[:len(mem)], fails[:len(mem)])
+	vecs, fails, embedErr := s.embedEach(ctx, texts, originals)
 	// step 3: write, in a short transaction, each row only if it still is what was embedded
 	err = pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SELECT set_config('app.role', 'embedder', true)`); err != nil {
@@ -146,11 +123,17 @@ func (s *Store) BackfillEmbeddings(ctx context.Context, limit int) (int, error) 
 		}
 		b := &pgx.Batch{}
 		for i, r := range mem {
+			if !settled(vecs, fails, i) { // an endpoint fault ended the pass before this one (D91): nothing is recorded for it
+				continue
+			}
 			// guarded by the version read and by the erasure barrier: the projection runs beside this loop (D79) and a row that moved on
 			// while the embedder worked is the projection's, not a stale vector's
 			s.queueMemoryEmbedding(b, r.id, r.version, vecs[i], fails[i], model)
 		}
 		for i, r := range chunks {
+			if !settled(vecs, fails, len(mem)+i) {
+				continue
+			}
 			text := r.text
 			s.queueChunkEmbedding(b, r.id, r.seq, vecs[len(mem)+i], fails[len(mem)+i], model, &text)
 		}
@@ -159,7 +142,13 @@ func (s *Store) BackfillEmbeddings(ctx context.Context, limit int) (int, error) 
 	if err != nil {
 		return 0, err
 	}
-	return len(mem) + len(chunks), nil
+	n := 0
+	for i := range texts {
+		if settled(vecs, fails, i) {
+			n++
+		}
+	}
+	return n, embedErr
 }
 
 // queueMemoryEmbedding queues what an embedding attempt of one memory record leaves, as queueChunkEmbedding does for a chunk (D83): the
