@@ -10,21 +10,14 @@ import (
 	"idp-cmi/internal/embedding"
 )
 
-// DefaultMaxMemoryRunes is the default of embedding.maxMemoryRunes: CJK runs about one token per rune, the embedding server refuses
-// more than 2048 tokens, and English is shorter in tokens than in runes (ADR-0001 D83).
-const DefaultMaxMemoryRunes = 1800
-
-// memoryIndexText is the text of a memory record that goes to the embedder: cut at a rune boundary to the rune budget, then to
-// MaxIndexTextBytes. Chunks are sized by the chunker and are only held to the byte bound.
+// memoryIndexText is the text of a memory record that goes to the embedder: cut at a rune boundary to the token budget (an estimate
+// that counts a CJK, kana or Hangul rune as one token and four other bytes as one, D86), then to MaxIndexTextBytes. Chunks are sized by the chunker and are only held to the byte bound.
 func (s *Store) memoryIndexText(text string) string {
-	n := s.MaxMemoryRunes
+	n := s.MaxMemoryTokens
 	if n <= 0 {
-		n = DefaultMaxMemoryRunes
+		n = cmi.DefaultMaxMemoryTokens
 	}
-	if r := []rune(text); len(r) > n {
-		text = string(r[:n])
-	}
-	return cutUTF8(text, cmi.MaxIndexTextBytes)
+	return cutUTF8(cmi.CutToTokens(text, n), cmi.MaxIndexTextBytes)
 }
 
 // shortReason bounds a recorded failure reason.
@@ -148,6 +141,11 @@ func (s *Store) BackfillEmbeddings(ctx context.Context, limit int) (int, error) 
 // attempt and sets the time of the next one (10 s, doubling, at most an hour). Every write is guarded by the version that was embedded.
 func (s *Store) queueMemoryEmbedding(b *pgx.Batch, id string, version int, vec []float32, f embedFail, model string) {
 	const guard = ` WHERE id = $1 AND version = $2 AND erasure_id IS NULL AND status = 'active'`
+	// a failure is not written over a record that has its vector of this model meanwhile (the projection runs beside the backfill, D79),
+	// as for a chunk: $model is the parameter after the others
+	noVector := func(n int) string {
+		return fmt.Sprintf(` AND (embedding IS NULL OR embedding_model IS DISTINCT FROM $%d)`, n)
+	}
 	switch {
 	case vec != nil:
 		b.Queue(`UPDATE memory_records SET embedding = $3, embedding_model = $4, embed_error = NULL, embed_error_model = NULL, embed_attempts = 0, embed_retry_at = NULL`+guard, id, version, vec, model)
@@ -155,7 +153,7 @@ func (s *Store) queueMemoryEmbedding(b *pgx.Batch, id string, version int, vec [
 		if s.OnEmbedFailure != nil {
 			s.OnEmbedFailure("permanent")
 		}
-		b.Queue(`UPDATE memory_records SET embed_error = $3, embed_error_model = $4, embed_attempts = embed_attempts + 1, embed_retry_at = NULL`+guard, id, version, shortReason(f.Reason), model)
+		b.Queue(`UPDATE memory_records SET embed_error = $3, embed_error_model = $4, embed_attempts = embed_attempts + 1, embed_retry_at = NULL`+guard+noVector(4), id, version, shortReason(f.Reason), model)
 		if s.Log != nil {
 			s.Log.Warn("a memory record cannot be embedded and is skipped", "record", id, "reason", shortReason(f.Reason))
 		}
@@ -170,7 +168,7 @@ func (s *Store) queueMemoryEmbedding(b *pgx.Batch, id string, version int, vec [
 		if s.OnEmbedFailure != nil {
 			s.OnEmbedFailure(kind)
 		}
-		b.Queue(`UPDATE memory_records SET embed_attempts = embed_attempts + 1, embed_retry_at = now() + least(interval '1 hour', interval '10 seconds' * power(2, least(embed_attempts, 12)))`+guard, id, version)
+		b.Queue(`UPDATE memory_records SET embed_attempts = embed_attempts + 1, embed_retry_at = now() + least(interval '1 hour', interval '10 seconds' * power(2, least(embed_attempts, 12)))`+guard+noVector(3), id, version, model)
 		if s.Log != nil {
 			s.Log.Warn("a memory record could not be embedded this time; it will be tried again", "record", id, "reason", shortReason(f.Reason))
 		}
@@ -233,13 +231,14 @@ func (s *Store) ClearEmbedErrors(ctx context.Context, tenant, by string) (int, e
 		if err != nil {
 			return err
 		}
-		n = int(tag.RowsAffected())
+		chunks := int(tag.RowsAffected())
 		tag, err = tx.Exec(ctx, `UPDATE memory_records SET embed_error = NULL, embed_error_model = NULL, embed_attempts = 0, embed_retry_at = NULL WHERE embed_error IS NOT NULL OR embed_retry_at IS NOT NULL`)
 		if err != nil {
 			return err
 		}
-		n += int(tag.RowsAffected())
-		return Audit(ctx, tx, tenant, by, "knowledge.embed_errors_cleared", "", map[string]any{"chunks": n})
+		memories := int(tag.RowsAffected())
+		n = chunks + memories
+		return Audit(ctx, tx, tenant, by, "knowledge.embed_errors_cleared", "", map[string]any{"chunks": chunks, "memories": memories})
 	})
 	return n, err
 }

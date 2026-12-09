@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"idp-cmi/adapters/store/postgres"
+	"idp-cmi/internal/embedding"
 )
 
 // D79: an erasure retires the queued projection events of the objects it erases, in its own transaction.
@@ -344,7 +345,8 @@ type failingHook struct {
 
 func (f *failingHook) Embed(ctx context.Context, texts []string) ([][]float32, error) {
 	f.during()
-	if f.err != nil {
+	probe := len(texts) == 1 && texts[0] == embedding.ProbeText // the endpoint answers the probe of D84: it is the text that is refused
+	if f.err != nil && !probe {
 		return nil, f.err
 	}
 	return f.inner.Embed(ctx, texts)

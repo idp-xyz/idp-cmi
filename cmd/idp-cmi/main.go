@@ -344,7 +344,7 @@ func serve(log *slog.Logger) error {
 		}
 		wired := embedwire.Build(embedwire.Options{Config: e, Main: embedder, Query: queryBase, Store: store, Metrics: metrics, Log: log})
 		store.Embedder = wired.Documents
-		store.MaxMemoryRunes = e.MaxMemoryRunes
+		store.MaxMemoryTokens = e.MaxMemoryTokens
 		// D80: the lease of a projection claim covers one embedding pass: ten times one call's timeout (the default 30 s is what
 		// OpenAI applies when embedding.timeout is 0), and at least ten minutes. A lease that runs out early only means a second
 		// worker embeds the same events again, which the write guards and the claim token make harmless

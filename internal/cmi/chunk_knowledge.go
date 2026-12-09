@@ -17,6 +17,9 @@ const KnowledgeChunkBytes = 1500
 // KnowledgeChunkBytes, so this bound is never reached by a body.
 const MaxIndexTextBytes = 8192
 
+// DefaultMaxMemoryTokens is the default of embedding.maxMemoryTokens (ADR-0001 D83, D86): the embedding server refuses more than 2048 tokens.
+const DefaultMaxMemoryTokens = 1800
+
 const headingJoin = " › "
 
 var (

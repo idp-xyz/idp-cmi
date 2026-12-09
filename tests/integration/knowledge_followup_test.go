@@ -204,7 +204,8 @@ func (s *storeAway) ListKeys(ctx context.Context, p string) ([]string, error) {
 	return s.Mem.ListKeys(ctx, p)
 }
 
-// flaky embedder: batches of several texts fail with a 503, and the text holding "flakyword" fails once alone with a 503 too.
+// flaky embedder: batches of several texts are refused (413: for their content, so that the texts are tried one by one; a 503 on a batch
+// is not retried text by text, D85), and the text holding "flakyword" fails once alone with a 503.
 type flakyEmbedder struct {
 	inner embedding.Embedder
 	mu    sync.Mutex
@@ -223,7 +224,7 @@ func (f *flakyEmbedder) Embed(ctx context.Context, texts []string) ([][]float32,
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.on && len(texts) > 1 {
-		return nil, &embedding.StatusError{Status: 503}
+		return nil, &embedding.StatusError{Status: 413}
 	}
 	if f.on && len(texts) == 1 && strings.Contains(texts[0], "flakyword") && !f.once {
 		f.once = true

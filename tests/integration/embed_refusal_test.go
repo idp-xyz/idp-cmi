@@ -14,7 +14,7 @@ import (
 )
 
 // refusingEmbedder behaves like the embedding server of the platform: a batch of more than 64 texts is refused (413), and so is
-// any call that holds the text marked badMemory (413, or 503 while transient is set). It records the size of every call.
+// any call that holds the text marked badMemory (413, or while transient is set 413 for a batch and 503 for the text alone). It records the size of every call.
 type refusingEmbedder struct {
 	inner     embedding.Embedder
 	model     string
@@ -51,7 +51,7 @@ func (r *refusingEmbedder) Embed(ctx context.Context, texts []string) ([][]float
 		return nil, &embedding.StatusError{Status: 413}
 	}
 	if bad {
-		if transient {
+		if transient && len(texts) == 1 { // a batch with the text is refused for its content; alone, the text meets a busy server (D85: a 503 on a batch is not retried text by text)
 			return nil, &embedding.StatusError{Status: 503}
 		}
 		return nil, &embedding.StatusError{Status: 413}
@@ -110,7 +110,9 @@ func readRefusalState(t *testing.T, conn *pgx.Conn) refusalState {
 		Scan(&s.badAttempts, &s.badError, &s.badErrorModel, &s.badHasVector, &s.badHasRetry); err != nil {
 		t.Fatalf("the memory record carries no embedding bookkeeping: %v", err)
 	}
-	_ = conn.QueryRow(ctx, `SELECT count(*) FILTER (WHERE processed_at IS NOT NULL), count(*) FILTER (WHERE processed_at IS NULL) FROM projection_events`).Scan(&s.processedEvents, &s.pendingEvents)
+	if err := conn.QueryRow(ctx, `SELECT count(*) FILTER (WHERE processed_at IS NOT NULL), count(*) FILTER (WHERE processed_at IS NULL) FROM projection_events`).Scan(&s.processedEvents, &s.pendingEvents); err != nil {
+		t.Fatal(err)
+	}
 	return s
 }
 
@@ -202,6 +204,13 @@ func TestAMemoryTextThatCanNeverFitIsSkippedUntilTheModelChanges(t *testing.T) {
 	if n, err := e.store.ClearEmbedErrors(ctx, e.tenantA, "alice"); err != nil || n < 1 {
 		t.Fatalf("cleared %d %v", n, err)
 	}
+	var auditChunks, auditMemories string
+	if err := conn.QueryRow(ctx, `SELECT coalesce(detail->>'chunks', 'missing'), coalesce(detail->>'memories', 'missing') FROM audit_events WHERE action = 'knowledge.embed_errors_cleared' ORDER BY at DESC LIMIT 1`).Scan(&auditChunks, &auditMemories); err != nil {
+		t.Fatal(err)
+	}
+	if auditChunks != "0" || auditMemories != "1" {
+		t.Fatalf("the audit detail names chunks=%s memories=%s, want 0 and 1", auditChunks, auditMemories)
+	}
 	if _, err := e.store.BackfillEmbeddings(ctx, 100); err != nil {
 		t.Fatal(err)
 	}
@@ -236,7 +245,7 @@ func aLongMemoryTextIsCut(t *testing.T, pass string) {
 	e.store.Embedder = nil
 	long := strings.Repeat("记", 4000) // 12000 bytes
 	e.must(201, "POST", "/v1/memory/records", "bob", memory("orders", "order:8000", "subject", "carol", long, "internal", e.now))
-	e.store.MaxMemoryRunes = 8192 // so that the byte bound, not the rune budget, is what cuts here
+	e.store.MaxMemoryTokens = 8192 // so that the byte bound, not the rune budget, is what cuts here
 	m := &maxLenEmbedder{inner: e.embedder}
 	e.store.Embedder = m
 	var err error
@@ -314,7 +323,8 @@ func TestEmbeddingRequestsAreSplitIntoBatchesOfAtMost64(t *testing.T) {
 }
 
 // the write path (a document of more than 64 chunks, embedded as it is written) is split as well: the server would refuse the whole
-// batch, and the document would be left for the backfill.
+// batch, and the document would be left for the backfill. This is a regression guard: the write path already split into batches of 64
+// before D83, so it is not red against the old code (no removal row for it other than R667).
 func TestADocumentOfManyChunksIsEmbeddedAtWriteInBatchesOfAtMost64(t *testing.T) {
 	e := newEnv(t)
 	kbSources(e)

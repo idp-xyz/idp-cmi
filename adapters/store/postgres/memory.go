@@ -168,7 +168,7 @@ func (s *Store) insertMemory(ctx context.Context, tx pgx.Tx, tenant string, in c
 	}
 	var vec, vecModel any
 	if cmi.Within(in.Sensitivity, policy.ExternalModelCeiling) { // D29: above the ceiling nothing goes to the embedding endpoint
-		if vecs, model := s.embed(ctx, []string{in.Content}); vecs != nil {
+		if vecs, model := s.embed(ctx, []string{s.memoryIndexText(in.Content)}); vecs != nil {
 			vec, vecModel = vecs[0], model
 		}
 	}
