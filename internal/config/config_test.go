@@ -171,3 +171,22 @@ func TestConversionSettingsAreChecked(t *testing.T) {
 		t.Errorf("a disabled section needs nothing: %v", err)
 	}
 }
+
+func TestMaxMemoryRunesDefaultsAndIsRangeChecked(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "cmi.yaml")
+	write := func(extra string) (*File, error) {
+		_ = os.WriteFile(p, []byte("embedding:\n  baseUrl: http://127.0.0.1:8080/v1\n  model: e5\n"+extra), 0o600)
+		return Load(p)
+	}
+	if f, err := write(""); err != nil || f.Embedding.MaxMemoryRunes != 1800 {
+		t.Fatalf("%+v %v", f, err)
+	}
+	if f, err := write("  maxMemoryRunes: 900\n"); err != nil || f.Embedding.MaxMemoryRunes != 900 {
+		t.Fatalf("%+v %v", f, err)
+	}
+	for _, v := range []string{"-1", "10", "9000"} {
+		if _, err := write("  maxMemoryRunes: " + v + "\n"); err == nil {
+			t.Fatalf("%s accepted", v)
+		}
+	}
+}

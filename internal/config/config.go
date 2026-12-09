@@ -143,6 +143,9 @@ type Embedding struct {
 	CAFile     string        `yaml:"caFile"`
 	Timeout    time.Duration `yaml:"timeout"`
 	Backfill   time.Duration `yaml:"backfill"` // how often rows without a vector are embedded (default 30s)
+	// MaxMemoryRunes: a memory text is cut to this many runes before it is embedded (default 1800, within [64, 8192]); CJK runs about one
+	// token per rune and the embedding server refuses more than 2048 tokens (ADR-0001 D83). Chunks are sized by the chunker and not cut here.
+	MaxMemoryRunes int `yaml:"maxMemoryRunes"`
 	// Retrieval calibration (ADR-0001 D37), per model and measured on the labelled set (tests/eval, docs/eval/LARGE.md):
 	QueryPrefix    string  `yaml:"queryPrefix"`    // instruction in front of every query, e.g. "Instruct: Given a user question, retrieve the passages that answer it\nQuery: "
 	DocumentPrefix string  `yaml:"documentPrefix"` // in front of every stored text (E5 models: "passage: "); changing it re-embeds everything
@@ -243,6 +246,12 @@ func Load(path string) (*File, error) {
 		}
 		if e.Floor < 0 || e.Floor >= 1 || e.MemoryFloor < 0 || e.MemoryFloor >= 1 || e.LexicalBlend < 0 || e.LexicalBlend > 1 {
 			return nil, errors.New("embedding: floor and memoryFloor must be within [0, 1) and lexicalBlend within [0, 1]")
+		}
+		if e.MaxMemoryRunes == 0 {
+			e.MaxMemoryRunes = 1800
+		}
+		if e.MaxMemoryRunes < 64 || e.MaxMemoryRunes > 8192 {
+			return nil, errors.New("embedding: maxMemoryRunes must be within [64, 8192]")
 		}
 		if e.Backfill == 0 {
 			e.Backfill = 30 * time.Second

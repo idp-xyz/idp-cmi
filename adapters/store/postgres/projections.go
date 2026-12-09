@@ -184,7 +184,11 @@ func (s *Store) Project(ctx context.Context, limit int) (int, error) {
 	// embedder cannot take does not keep every other event pending: it is recorded on its own row (D83) and its event is done.
 	texts := make([]string, len(toEmbed))
 	for i, e := range toEmbed {
-		texts[i] = cutUTF8(e.text, cmi.MaxIndexTextBytes) // the bound on index texts (D49), for memory too (D83)
+		if e.kind == "memory" {
+			texts[i] = s.memoryIndexText(e.text) // the rune budget, then the bound on index texts (D49, D83)
+		} else {
+			texts[i] = cutUTF8(e.text, cmi.MaxIndexTextBytes)
+		}
 	}
 	vecs, fails, err := s.embedEach(ctx, texts)
 	if err != nil {

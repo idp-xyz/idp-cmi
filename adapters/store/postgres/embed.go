@@ -10,6 +10,23 @@ import (
 	"idp-cmi/internal/embedding"
 )
 
+// DefaultMaxMemoryRunes is the default of embedding.maxMemoryRunes: CJK runs about one token per rune, the embedding server refuses
+// more than 2048 tokens, and English is shorter in tokens than in runes (ADR-0001 D83).
+const DefaultMaxMemoryRunes = 1800
+
+// memoryIndexText is the text of a memory record that goes to the embedder: cut at a rune boundary to the rune budget, then to
+// MaxIndexTextBytes. Chunks are sized by the chunker and are only held to the byte bound.
+func (s *Store) memoryIndexText(text string) string {
+	n := s.MaxMemoryRunes
+	if n <= 0 {
+		n = DefaultMaxMemoryRunes
+	}
+	if r := []rune(text); len(r) > n {
+		text = string(r[:n])
+	}
+	return cutUTF8(text, cmi.MaxIndexTextBytes)
+}
+
 // shortReason bounds a recorded failure reason.
 func shortReason(s string) string {
 	if s == "" {
@@ -93,7 +110,7 @@ func (s *Store) BackfillEmbeddings(ctx context.Context, limit int) (int, error) 
 	// memory texts and chunks go through one embedEach: a text the embedder cannot take is skipped with its reason and the others go on
 	texts := make([]string, 0, len(mem)+len(chunks))
 	for _, r := range mem {
-		texts = append(texts, cutUTF8(r.text, cmi.MaxIndexTextBytes)) // the bound on index texts (D49) holds for memory too (D83)
+		texts = append(texts, s.memoryIndexText(r.text)) // the rune budget, then the bound on index texts (D49, D83)
 	}
 	for _, r := range chunks {
 		texts = append(texts, cutUTF8(r.text, cmi.MaxIndexTextBytes)) // rows written before the bound existed

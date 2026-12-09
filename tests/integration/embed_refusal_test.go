@@ -236,6 +236,7 @@ func aLongMemoryTextIsCut(t *testing.T, pass string) {
 	e.store.Embedder = nil
 	long := strings.Repeat("记", 4000) // 12000 bytes
 	e.must(201, "POST", "/v1/memory/records", "bob", memory("orders", "order:8000", "subject", "carol", long, "internal", e.now))
+	e.store.MaxMemoryRunes = 8192 // so that the byte bound, not the rune budget, is what cuts here
 	m := &maxLenEmbedder{inner: e.embedder}
 	e.store.Embedder = m
 	var err error
@@ -342,5 +343,66 @@ func TestADocumentOfManyChunksIsEmbeddedAtWriteInBatchesOfAtMost64(t *testing.T)
 		if n > 64 {
 			t.Fatalf("request sizes %v", sizes)
 		}
+	}
+}
+
+// tokenLimitEmbedder refuses (413) any single text of more than 2048 "tokens", one per CJK rune and one per ASCII word, as the
+// documents instance does for Chinese; it records the longest text it was sent, in runes.
+type tokenLimitEmbedder struct {
+	inner   embedding.Embedder
+	longest int
+	refused int
+}
+
+func (m *tokenLimitEmbedder) Model() string { return m.inner.Model() }
+func (m *tokenLimitEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	for _, t := range texts {
+		tokens := len(strings.Fields(t))
+		for _, r := range t {
+			if r >= 0x4e00 && r <= 0x9fff {
+				tokens++
+			}
+		}
+		m.longest = max(m.longest, len([]rune(t)))
+		if tokens > 2048 {
+			m.refused++
+			return nil, &embedding.StatusError{Status: 413}
+		}
+	}
+	return m.inner.Embed(ctx, texts)
+}
+
+func TestALongChineseMemoryTextIsCutToTheRuneBudgetAndNotRefused(t *testing.T) {
+	for _, pass := range []string{"projection", "backfill"} {
+		t.Run(pass, func(t *testing.T) {
+			e := newEnv(t)
+			e.must(201, "POST", "/api/v1/sources", "alice", map[string]any{"name": "orders", "displayName": "Orders", "kind": "domain-system", "trust": "authoritative"})
+			e.store.Embedder = nil
+			e.must(201, "POST", "/v1/memory/records", "bob", memory("orders", "order:8100", "subject", "carol", strings.Repeat("记", 3000), "internal", e.now))
+			m := &tokenLimitEmbedder{inner: e.embedder}
+			e.store.Embedder = m
+			var err error
+			if pass == "projection" {
+				_, err = e.store.Project(context.Background(), 100)
+			} else {
+				_, err = e.store.BackfillEmbeddings(context.Background(), 100)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if m.refused != 0 || m.longest == 0 || m.longest > 1800 {
+				t.Fatalf("refused %d times, longest text %d runes (want at most 1800)", m.refused, m.longest)
+			}
+			conn, err := pgx.Connect(context.Background(), e.ownerURL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close(context.Background())
+			var withVector, withError int
+			_ = conn.QueryRow(context.Background(), `SELECT count(*) FILTER (WHERE embedding IS NOT NULL), count(*) FILTER (WHERE embed_error IS NOT NULL) FROM memory_records`).Scan(&withVector, &withError)
+			if withVector != 1 || withError != 0 {
+				t.Fatalf("%d with a vector, %d with an error", withVector, withError)
+			}
+		})
 	}
 }
