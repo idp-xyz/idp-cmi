@@ -2,7 +2,6 @@ package postgres
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
@@ -134,8 +133,8 @@ func (s *Store) Project(ctx context.Context, limit int) (int, error) {
 				// D29: content above the tenant's external-model ceiling is never embedded; the event is done
 				ceiling := sensitivityRankSQL("coalesce(tp.external_model_ceiling, 'internal')")
 				if e.kind == "memory" {
-					err = tx.QueryRow(ctx, `SELECT m.content, m.version, m.status = 'active' AND m.erasure_id IS NULL AND `+sensitivityRankSQL("m.sensitivity")+` <= `+ceiling+`
-						FROM memory_records m LEFT JOIN tenant_policies tp ON tp.tenant_id = m.tenant_id WHERE m.id = $1`, e.objectID).Scan(&text, &current, &active)
+					err = tx.QueryRow(ctx, `SELECT m.content, m.version, m.status = 'active' AND m.erasure_id IS NULL AND (m.embed_error IS NULL OR m.embed_error_model IS DISTINCT FROM $2) AND `+sensitivityRankSQL("m.sensitivity")+` <= `+ceiling+`
+						FROM memory_records m LEFT JOIN tenant_policies tp ON tp.tenant_id = m.tenant_id WHERE m.id = $1`, e.objectID, model).Scan(&text, &current, &active)
 				} else {
 					err = tx.QueryRow(ctx, `SELECT c.index_text, d.revision, d.status IN ('active', 'superseded') AND (c.embed_error IS NULL OR c.embed_error_model IS DISTINCT FROM $3) AND d.erasure_id IS NULL AND `+sensitivityRankSQL("d.sensitivity")+` <= `+ceiling+`
 						FROM knowledge_chunks c JOIN knowledge_documents d ON d.id = c.document_id LEFT JOIN tenant_policies tp ON tp.tenant_id = d.tenant_id WHERE c.document_id = $1 AND c.seq = $2`, e.objectID, e.seq, model).Scan(&text, &current, &active)
@@ -181,41 +180,16 @@ func (s *Store) Project(ctx context.Context, limit int) (int, error) {
 			return err
 		})
 	}
-	// step 2: embed, with no transaction and no connection held. Memory texts go in one call: a failure there is the endpoint's.
-	// Chunks go through embedEach, so one chunk the embedder cannot take does not keep every other event pending.
-	vecs := make([][]float32, len(toEmbed))
-	fails := make([]embedFail, len(toEmbed))
-	var memIdx, chunkIdx []int
-	var memTexts, chunkTexts []string
+	// step 2: embed, with no transaction and no connection held. Memory texts and chunks go through one embedEach, so one text the
+	// embedder cannot take does not keep every other event pending: it is recorded on its own row (D83) and its event is done.
+	texts := make([]string, len(toEmbed))
 	for i, e := range toEmbed {
-		if e.kind == "memory" {
-			memIdx, memTexts = append(memIdx, i), append(memTexts, e.text)
-		} else {
-			chunkIdx, chunkTexts = append(chunkIdx, i), append(chunkTexts, cutUTF8(e.text, cmi.MaxIndexTextBytes))
-		}
+		texts[i] = cutUTF8(e.text, cmi.MaxIndexTextBytes) // the bound on index texts (D49), for memory too (D83)
 	}
-	if len(memTexts) > 0 {
-		mv, err := s.Embedder.Embed(ctx, memTexts)
-		if err == nil && len(mv) != len(memTexts) {
-			err = errors.New("the embedder returned the wrong number of vectors")
-		}
-		if err != nil {
-			release()
-			return done, err
-		}
-		for j, i := range memIdx {
-			vecs[i] = mv[j]
-		}
-	}
-	if len(chunkTexts) > 0 {
-		cv, cr, err := s.embedEach(ctx, chunkTexts)
-		if err != nil {
-			release()
-			return done, err
-		}
-		for j, i := range chunkIdx {
-			vecs[i], fails[i] = cv[j], cr[j]
-		}
+	vecs, fails, err := s.embedEach(ctx, texts)
+	if err != nil {
+		release()
+		return done, err
 	}
 	// step 3: write, under the guards
 	err = pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
@@ -225,7 +199,7 @@ func (s *Store) Project(ctx context.Context, limit int) (int, error) {
 		b := &pgx.Batch{}
 		for i, e := range toEmbed {
 			if e.kind == "memory" {
-				b.Queue(`UPDATE memory_records SET embedding = $2, embedding_model = $3 WHERE id = $1 AND version = $4 AND erasure_id IS NULL AND status = 'active'`, e.objectID, vecs[i], model, e.version)
+				s.queueMemoryEmbedding(b, e.objectID, e.version, vecs[i], fails[i], model)
 			} else if vecs[i] == nil { // a chunk the embedder did not take: recorded, its event is done, the backfill retries a transient one
 				text := e.text
 				s.queueChunkEmbedding(b, e.objectID, e.seq, nil, fails[i], model, &text)

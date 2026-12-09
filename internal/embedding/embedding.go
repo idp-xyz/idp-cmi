@@ -28,6 +28,27 @@ type Embedder interface {
 	Model() string
 }
 
+// MaxBatch is the most texts that go to the embedding server in one request (ADR-0001 D49, D83): the server refuses a larger batch.
+const MaxBatch = 64
+
+// EmbedAll embeds texts with e in requests of at most MaxBatch texts and returns the vectors in the order of the texts. It is the one
+// place that splits; callers that embed more than one text go through it. The first failing request fails the call.
+func EmbedAll(ctx context.Context, e Embedder, texts []string) ([][]float32, error) {
+	out := make([][]float32, 0, len(texts))
+	for i := 0; i < len(texts); i += MaxBatch {
+		end := min(i+MaxBatch, len(texts))
+		vecs, err := e.Embed(ctx, texts[i:end])
+		if err == nil && len(vecs) != end-i {
+			err = errors.New("the embedder returned the wrong number of vectors")
+		}
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, vecs...)
+	}
+	return out, nil
+}
+
 // StatusError is an HTTP answer other than 200 from the embeddings endpoint.
 type StatusError struct{ Status int }
 

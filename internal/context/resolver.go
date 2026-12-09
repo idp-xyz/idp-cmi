@@ -291,7 +291,7 @@ func (r *Resolver) Resolve(ctx context.Context, tenant string, v postgres.Visibi
 	}
 	q := postgres.Query{TSQuery: TSQuery(req.Query), Entities: cmi.EntityKeys(req.Entities), IncludeFlagged: policy.IncludeFlagged, Limit: 200, AsOf: req.AsOf, KnowledgeBases: req.KnowledgeBases, DocTypes: req.DocTypes}
 	if r.Embedder != nil {
-		if vecs, err := r.Embedder.Embed(ctx, []string{req.Query}); err == nil && len(vecs) == 1 {
+		if vecs, err := embedding.EmbedAll(ctx, r.Embedder, []string{req.Query}); err == nil && len(vecs) == 1 {
 			q.Vector, q.Model = vecs[0], r.Embedder.Model()
 		} else if r.Log != nil {
 			if errors.Is(err, embedding.ErrQueryEndpointUnavailable) {

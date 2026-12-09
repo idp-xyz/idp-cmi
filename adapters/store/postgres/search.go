@@ -115,24 +115,17 @@ func insertEntities(ctx context.Context, tx pgx.Tx, tenant, kind, id string, es 
 
 // embed vectorizes texts with the store's embedder; nil (and no error) when none is configured or
 // the endpoint fails - the write goes through without vectors and the backfill fills them later.
-// EmbedBatch is how many texts go to the embedder in one call.
-const EmbedBatch = 64
-
+// The requests are split by embedding.EmbedAll (at most embedding.MaxBatch texts each).
 func (s *Store) embed(ctx context.Context, texts []string) ([][]float32, string) {
 	if s.Embedder == nil || len(texts) == 0 {
 		return nil, ""
 	}
-	out := make([][]float32, 0, len(texts))
-	for i := 0; i < len(texts); i += EmbedBatch {
-		end := min(i+EmbedBatch, len(texts))
-		vecs, err := s.Embedder.Embed(ctx, texts[i:end])
-		if err != nil || len(vecs) != end-i {
-			if s.Log != nil {
-				s.Log.Warn("embedding failed; rows left for the backfill", "error", err)
-			}
-			return nil, ""
+	out, err := embedding.EmbedAll(ctx, s.Embedder, texts)
+	if err != nil {
+		if s.Log != nil {
+			s.Log.Warn("embedding failed; rows left for the backfill", "error", err)
 		}
-		out = append(out, vecs...)
+		return nil, ""
 	}
 	return out, s.Embedder.Model()
 }
@@ -159,48 +152,47 @@ type embedFail struct {
 	Err       error
 }
 
-// embedEach embeds texts so that one text the embedder cannot take does not keep the others from being embedded. It tries
-// the batch; on a failure it tries each text alone. vecs[i] is nil for a text that failed, with its failure in fails[i].
-// When no text succeeds alone and some failure is transient the endpoint is taken to be down, and the error is returned:
+// embedEach embeds texts so that one text the embedder cannot take does not keep the others from being embedded. It sends them in
+// batches of at most embedding.MaxBatch; when a batch fails it tries each of its texts alone (the fallback is per batch, so one bad text
+// costs one batch, not the whole call). vecs[i] is nil for a text that failed, with its failure in fails[i].
+// When no text succeeds and some failure is transient the endpoint is taken to be down, and the error is returned:
 // nothing is recorded for that. (When every failure is permanent they are all recorded: the texts are the problem.)
 func (s *Store) embedEach(ctx context.Context, texts []string) (vecs [][]float32, fails []embedFail, err error) {
 	vecs = make([][]float32, len(texts))
 	fails = make([]embedFail, len(texts))
-	if len(texts) == 0 {
-		return vecs, fails, nil
-	}
-	got, berr := s.Embedder.Embed(ctx, texts)
-	if berr == nil && len(got) == len(texts) {
-		return got, fails, nil
-	}
-	if berr == nil {
-		berr = errors.New("the embedder returned the wrong number of vectors")
-	}
-	if len(texts) == 1 && !embedding.Permanent(berr) {
-		s.noteEndpointDown(berr)
-		return nil, nil, berr
-	}
 	ok, transient := 0, 0
 	var last error
-	for i, t := range texts {
-		if len(texts) == 1 {
-			fails[i] = embedFail{Reason: berr.Error(), Permanent: true, Err: berr}
-			break
-		}
-		one, e := s.Embedder.Embed(ctx, []string{t})
-		if e == nil && len(one) != 1 {
-			e = errors.New("the embedder returned no vector")
-		}
-		if e != nil {
-			fails[i] = embedFail{Reason: e.Error(), Permanent: embedding.Permanent(e), Err: e}
-			if !fails[i].Permanent {
-				transient++
-			}
-			last = e
+	for from := 0; from < len(texts); from += embedding.MaxBatch {
+		to := min(from+embedding.MaxBatch, len(texts))
+		got, berr := s.Embedder.Embed(ctx, texts[from:to])
+		if berr == nil && len(got) == to-from {
+			copy(vecs[from:to], got)
+			ok += to - from
 			continue
 		}
-		vecs[i] = one[0]
-		ok++
+		if berr == nil {
+			berr = errors.New("the embedder returned the wrong number of vectors")
+		}
+		for i := from; i < to; i++ {
+			var one [][]float32
+			e := berr
+			if to-from > 1 { // a batch of one has just been tried alone
+				one, e = s.Embedder.Embed(ctx, []string{texts[i]})
+				if e == nil && len(one) != 1 {
+					e = errors.New("the embedder returned no vector")
+				}
+			}
+			if e != nil {
+				fails[i] = embedFail{Reason: e.Error(), Permanent: embedding.Permanent(e), Err: e}
+				if !fails[i].Permanent {
+					transient++
+				}
+				last = e
+				continue
+			}
+			vecs[i] = one[0]
+			ok++
+		}
 	}
 	if ok == 0 && transient > 0 {
 		s.noteEndpointDown(last)

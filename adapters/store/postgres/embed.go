@@ -2,7 +2,6 @@ package postgres
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
@@ -55,7 +54,7 @@ func (s *Store) BackfillEmbeddings(ctx context.Context, limit int) (int, error) 
 		}
 		ceiling := sensitivityRankSQL("coalesce(tp.external_model_ceiling, 'internal')")
 		rows, err := tx.Query(ctx, `SELECT m.id::text, m.content, m.version FROM memory_records m LEFT JOIN tenant_policies tp ON tp.tenant_id = m.tenant_id
-			WHERE m.status = 'active' AND m.erasure_id IS NULL AND (m.embedding IS NULL OR m.embedding_model IS DISTINCT FROM $1) AND `+sensitivityRankSQL("m.sensitivity")+` <= `+ceiling+` ORDER BY m.created_at LIMIT $2`, model, limit)
+			WHERE m.status = 'active' AND m.erasure_id IS NULL AND (m.embed_error IS NULL OR m.embed_error_model IS DISTINCT FROM $1) AND (m.embed_retry_at IS NULL OR m.embed_retry_at <= now()) AND (m.embedding IS NULL OR m.embedding_model IS DISTINCT FROM $1) AND `+sensitivityRankSQL("m.sensitivity")+` <= `+ceiling+` ORDER BY m.created_at LIMIT $2`, model, limit)
 		if err != nil {
 			return err
 		}
@@ -91,28 +90,17 @@ func (s *Store) BackfillEmbeddings(ctx context.Context, limit int) (int, error) 
 		return 0, err
 	}
 	// step 2: embed, with no transaction and no connection held
-	var memVecs, chunkVecs [][]float32
-	var chunkFails []embedFail
-	if len(mem) > 0 {
-		texts := make([]string, len(mem))
-		for i, r := range mem {
-			texts[i] = r.text
-		}
-		if memVecs, err = s.Embedder.Embed(ctx, texts); err != nil {
-			return 0, err
-		}
-		if len(memVecs) != len(mem) {
-			return 0, errors.New("the embedder returned the wrong number of vectors")
-		}
+	// memory texts and chunks go through one embedEach: a text the embedder cannot take is skipped with its reason and the others go on
+	texts := make([]string, 0, len(mem)+len(chunks))
+	for _, r := range mem {
+		texts = append(texts, cutUTF8(r.text, cmi.MaxIndexTextBytes)) // the bound on index texts (D49) holds for memory too (D83)
 	}
-	if len(chunks) > 0 { // a chunk the embedder cannot take is skipped with its reason, and the others go on
-		texts := make([]string, len(chunks))
-		for i, r := range chunks {
-			texts[i] = cutUTF8(r.text, cmi.MaxIndexTextBytes) // rows written before the bound existed
-		}
-		if chunkVecs, chunkFails, err = s.embedEach(ctx, texts); err != nil {
-			return 0, err
-		}
+	for _, r := range chunks {
+		texts = append(texts, cutUTF8(r.text, cmi.MaxIndexTextBytes)) // rows written before the bound existed
+	}
+	vecs, fails, err := s.embedEach(ctx, texts)
+	if err != nil {
+		return 0, err
 	}
 	// step 3: write, in a short transaction, each row only if it still is what was embedded
 	err = pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
@@ -123,11 +111,11 @@ func (s *Store) BackfillEmbeddings(ctx context.Context, limit int) (int, error) 
 		for i, r := range mem {
 			// guarded by the version read and by the erasure barrier: the projection runs beside this loop (D79) and a row that moved on
 			// while the embedder worked is the projection's, not a stale vector's
-			b.Queue(`UPDATE memory_records SET embedding = $2, embedding_model = $3 WHERE id = $1 AND version = $4 AND erasure_id IS NULL AND status = 'active'`, r.id, memVecs[i], model, r.version)
+			s.queueMemoryEmbedding(b, r.id, r.version, vecs[i], fails[i], model)
 		}
 		for i, r := range chunks {
 			text := r.text
-			s.queueChunkEmbedding(b, r.id, r.seq, chunkVecs[i], chunkFails[i], model, &text)
+			s.queueChunkEmbedding(b, r.id, r.seq, vecs[len(mem)+i], fails[len(mem)+i], model, &text)
 		}
 		return tx.SendBatch(ctx, b).Close()
 	})
@@ -135,6 +123,41 @@ func (s *Store) BackfillEmbeddings(ctx context.Context, limit int) (int, error) 
 		return 0, err
 	}
 	return len(mem) + len(chunks), nil
+}
+
+// queueMemoryEmbedding queues what an embedding attempt of one memory record leaves, as queueChunkEmbedding does for a chunk (D83): the
+// vector (clearing any earlier failure); a permanent failure, recorded with the model it was for, which counts the attempt and sets
+// no retry time (the record is skipped until the model changes or an administrator clears it); or a transient failure, which counts an
+// attempt and sets the time of the next one (10 s, doubling, at most an hour). Every write is guarded by the version that was embedded.
+func (s *Store) queueMemoryEmbedding(b *pgx.Batch, id string, version int, vec []float32, f embedFail, model string) {
+	const guard = ` WHERE id = $1 AND version = $2 AND erasure_id IS NULL AND status = 'active'`
+	switch {
+	case vec != nil:
+		b.Queue(`UPDATE memory_records SET embedding = $3, embedding_model = $4, embed_error = NULL, embed_error_model = NULL, embed_attempts = 0, embed_retry_at = NULL`+guard, id, version, vec, model)
+	case f.Permanent:
+		if s.OnEmbedFailure != nil {
+			s.OnEmbedFailure("permanent")
+		}
+		b.Queue(`UPDATE memory_records SET embed_error = $3, embed_error_model = $4, embed_attempts = embed_attempts + 1, embed_retry_at = NULL`+guard, id, version, shortReason(f.Reason), model)
+		if s.Log != nil {
+			s.Log.Warn("a memory record cannot be embedded and is skipped", "record", id, "reason", shortReason(f.Reason))
+		}
+	default:
+		kind := "transient"
+		if embedding.Refused(f.Err) {
+			kind = "refused"
+			if s.Log != nil {
+				s.Log.Error("the embedding endpoint is refusing requests (check its credential and address); records wait and are retried", "record", id, "error", shortReason(f.Reason))
+			}
+		}
+		if s.OnEmbedFailure != nil {
+			s.OnEmbedFailure(kind)
+		}
+		b.Queue(`UPDATE memory_records SET embed_attempts = embed_attempts + 1, embed_retry_at = now() + least(interval '1 hour', interval '10 seconds' * power(2, least(embed_attempts, 12)))`+guard, id, version)
+		if s.Log != nil {
+			s.Log.Warn("a memory record could not be embedded this time; it will be tried again", "record", id, "reason", shortReason(f.Reason))
+		}
+	}
 }
 
 // queueChunkEmbedding queues what an embedding attempt of one chunk leaves: the vector (clearing any earlier failure), a
@@ -184,7 +207,7 @@ func (s *Store) queueChunkEmbedding(b *pgx.Batch, doc string, seq int, vec []flo
 	}
 }
 
-// ClearEmbedErrors makes the chunks that were skipped for a permanent embedding error, or are waiting out a retry, eligible
+// ClearEmbedErrors makes the chunks and memory records that were skipped for a permanent embedding error, or are waiting out a retry, eligible
 // again at once (an administrator's way to retry after fixing the embedder or its input limit). It returns how many.
 func (s *Store) ClearEmbedErrors(ctx context.Context, tenant, by string) (int, error) {
 	n := 0
@@ -194,6 +217,11 @@ func (s *Store) ClearEmbedErrors(ctx context.Context, tenant, by string) (int, e
 			return err
 		}
 		n = int(tag.RowsAffected())
+		tag, err = tx.Exec(ctx, `UPDATE memory_records SET embed_error = NULL, embed_error_model = NULL, embed_attempts = 0, embed_retry_at = NULL WHERE embed_error IS NOT NULL OR embed_retry_at IS NOT NULL`)
+		if err != nil {
+			return err
+		}
+		n += int(tag.RowsAffected())
 		return Audit(ctx, tx, tenant, by, "knowledge.embed_errors_cleared", "", map[string]any{"chunks": n})
 	})
 	return n, err
