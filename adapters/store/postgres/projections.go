@@ -195,6 +195,11 @@ func (s *Store) Project(ctx context.Context, limit int) (int, error) {
 		release()
 		return done, err
 	}
+	for i, e := range toEmbed { // a memory text refused with a 413 is tried once more at half the budget (D90)
+		if e.kind == "memory" {
+			s.retryMemoryAtHalf(ctx, []string{e.text}, vecs[i:i+1], fails[i:i+1])
+		}
+	}
 	// step 3: write, under the guards
 	err = pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SELECT set_config('app.role', 'embedder', true)`); err != nil {

@@ -17,6 +17,11 @@ func TestEstimateTokensCountsCJKByRuneAndOtherTextByFourBytes(t *testing.T) {
 		{"한국어", 3},
 		{"abcd", 1},
 		{"abcde", 2},
+		{"1234", 4},      // an ASCII digit is a token of its own
+		{"a.b", 2},       // so is an ASCII punctuation mark or symbol; "ab" is one
+		{`{"id":42}`, 8}, // five punctuation marks, two digits, "id" is one
+		{"3f2b-7d4a", 6}, // hex: the four digits and the hyphen are one each, the four letters share one
+		{"for(;;){}", 7},
 		{"记忆 abcd", 2 + 1 + 1}, // the space and "abcd" are 5 bytes: ceil(5/4) = 2
 	} {
 		if got := EstimateTokens(c.text); got != c.want {

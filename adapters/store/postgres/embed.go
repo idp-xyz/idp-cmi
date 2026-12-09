@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
@@ -10,14 +11,35 @@ import (
 	"idp-cmi/internal/embedding"
 )
 
-// memoryIndexText is the text of a memory record that goes to the embedder: cut at a rune boundary to the token budget (an estimate
-// that counts a CJK, kana or Hangul rune as one token and four other bytes as one, D86), then to MaxIndexTextBytes. Chunks are sized by the chunker and are only held to the byte bound.
-func (s *Store) memoryIndexText(text string) string {
+// memoryIndexText is the text of a memory record that goes to the embedder: cut at a rune boundary to the token budget (an estimate,
+// D86, D90), then to MaxIndexTextBytes. Chunks are sized by the chunker and are only held to the byte bound.
+func (s *Store) memoryIndexText(text string) string { return s.memoryIndexTextAt(text, 1) }
+
+// memoryIndexTextAt is memoryIndexText at 1/divisor of the budget and of the byte bound.
+func (s *Store) memoryIndexTextAt(text string, divisor int) string {
 	n := s.MaxMemoryTokens
 	if n <= 0 {
 		n = cmi.DefaultMaxMemoryTokens
 	}
-	return cutUTF8(cmi.CutToTokens(text, n), cmi.MaxIndexTextBytes)
+	return cutUTF8(cmi.CutToTokens(text, n/divisor), cmi.MaxIndexTextBytes/divisor)
+}
+
+// retryMemoryAtHalf gives a memory text the embedder refused with a 413 one more try at half the budget (D90): the estimate is not
+// exact for every kind of text, and a text that can be cut to fit should not end as permanently failed. originals[i] is the text of
+// texts[i] before the cut; vecs and fails are embedEach's answer for the texts, and are updated in place.
+func (s *Store) retryMemoryAtHalf(ctx context.Context, originals []string, vecs [][]float32, fails []embedFail) {
+	for i := range originals {
+		var se *embedding.StatusError
+		if vecs[i] != nil || !fails[i].Permanent || !errors.As(fails[i].Err, &se) || se.Status != 413 {
+			continue
+		}
+		one, e := s.Embedder.Embed(ctx, []string{s.memoryIndexTextAt(originals[i], 2)})
+		if e == nil && len(one) == 1 {
+			vecs[i], fails[i] = one[0], embedFail{}
+		} else if e != nil {
+			fails[i] = embedFail{Reason: e.Error(), Permanent: embedding.Permanent(e), Err: e}
+		}
+	}
 }
 
 // shortReason bounds a recorded failure reason.
@@ -112,6 +134,11 @@ func (s *Store) BackfillEmbeddings(ctx context.Context, limit int) (int, error) 
 	if err != nil {
 		return 0, err
 	}
+	memTexts := make([]string, len(mem))
+	for i, r := range mem {
+		memTexts[i] = r.text
+	}
+	s.retryMemoryAtHalf(ctx, memTexts, vecs[:len(mem)], fails[:len(mem)])
 	// step 3: write, in a short transaction, each row only if it still is what was embedded
 	err = pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SELECT set_config('app.role', 'embedder', true)`); err != nil {

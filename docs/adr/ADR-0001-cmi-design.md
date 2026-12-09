@@ -1124,6 +1124,13 @@ R04、R05 在评测测试（`TestRetrievalOnTheLargeSet`、`TestRetrievalOnTheHe
 | R678 | a permanent failure is not written over a record that has its vector of this model | `TestAFailureIsNotRecordedOnARecordThatGotItsVectorMeanwhile/permanent` |
 | R679 | a transient failure is not written over a record that has its vector of this model | `TestAFailureIsNotRecordedOnARecordThatGotItsVectorMeanwhile/transient` |
 | R680 | the audit of clearing the embedding errors names chunks and memories separately | `TestAMemoryTextThatCanNeverFitIsSkippedUntilTheModelChanges` |
+| R681 | one text of a transiently failing batch is sent alone; if it works the rest of the batch goes text by text | `TestOneTextThatAlwaysGets500DoesNotStallTheOthers (11 and 130 texts)` |
+| R682 | the rest of the batch is tried text by text after that text worked; the bad text carries its attempts and retry time | `TestOneTextThatAlwaysGets500DoesNotStallTheOthers` |
+| R683 | an outage costs at most two requests per batch | `TestAnOutageIsNotAmplifiedIntoOneRequestPerText` |
+| R684 | the probe is made at the first text that fails alone while nothing has succeeded: at most 3 requests per round against an all-400 endpoint | `TestAnAll400EndpointCostsAtMostThreeRequestsPerRound`, `TestAnEndpointThatAnswers400ToEverythingRecordsNothing` |
+| R685 | an ASCII digit or punctuation mark is one estimated token (digits, UUIDs, JSON and code are cut so that the server does not refuse them) | `TestDigitsIdsJSONAndCodeAreCutSoThatTheServerDoesNotRefuseThem`, `TestEstimateTokensCountsCJKByRuneAndOtherTextByFourBytes` |
+| R686 | a 413 on a memory text is retried once (projection and backfill) | `TestA413OnAMemoryTextIsTriedOnceAtHalfTheBudget` |
+| R687 | the retry is at half the budget | `TestA413OnAMemoryTextIsTriedOnceAtHalfTheBudget` |
 
 **KB5（D81）：R365 到 R459**，2026-12-02 逐行在隔离的副本里删掉那一处控制、跑对应的测试、看到它失败（`tests/integration/kb5_*_test.go` 与 `internal/kbzip/kbzip_test.go`）；删除是把条件换成恒真或恒假、把语句换成什么也不做，换完要能编译。**两处原来的行被取消**：「已经完成的条目重启后不再做」与「擦除请求人时删他任务的条目」——前者由 `outcomeOf`（已有原件的版本直接得出结果）单独也保证幂等，后者由删任务行时的 `ON DELETE CASCADE` 兜底，各自删掉都不会让任何测试失败，所以不算控制。并发的相同上传那一行（库行的 `FOR UPDATE`）靠竞态失败，用 `-count=8` 跑。没有测试的控制：`dedupe` 里「规范版本没有被擦除」的条件（被擦除的版本同时是 revoked，已被状态条件挡住）、`findOrphan`（重启后找回崩溃前建好的版本，要在两个事务之间杀进程才造得出来）、导入失败的条目撤回它的半份版本。
 
@@ -1184,6 +1191,9 @@ R04、R05 在评测测试（`TestRetrievalOnTheLargeSet`、`TestRetrievalOnTheHe
 | D85 | **暂时的批错误不放大成每条一个请求（2026-12-09，决策人委托维护方决定）。** 只有批的错误是永久的（400、413、422）或向量个数不对时，才对这一批逐条重试；批错误是暂时的（无应答、5xx、超时）时，这一批的文本都记为暂时失败，不再逐条请求。端点整个挂掉时，200 个事件至多 4 个请求（64、64、64、8），回填 100 行至多 2 个，而不是 200 与 100 个。 | 端点已经吃紧时，每条一个请求只会添乱 |
 | D86 | **记忆文本的预算按估计的 token 数，不按字数（2026-12-09，决策人委托维护方决定；取代 D83 补记的 `embedding.maxMemoryRunes`）。** 配置 `embedding.maxMemoryTokens`，缺省 1800（`cmi.DefaultMaxMemoryTokens`，只此一处），范围 64 到 8192，超出启动即拒绝。估计：汉字、假名、谚文每字 1 个，其余每 4 字节 1 个（向上取整）；估计超过预算就在 rune 边界上截，之后仍受 8192 字节上限。3000 个汉字截成估计不超过 1800；6000 个英文字符约 1500，整条发送。**写入路径同样截**（`insertMemory` 嵌入的是 `memoryIndexText`，原来发整段）。块不受它管。 | 按字数 1800 对英文太紧（浪费上下文）、对别的文字没有依据；估计偏保守，让文本在 2048 token 的服务端上限之下留有余量 |
 | D87 | **失败不写在已经有向量的记忆上；清除错误的审计分开写（2026-12-09，决策人委托维护方决定）。** 记忆的永久与暂时失败写入都加上块早已有的守卫 `embedding IS NULL OR embedding_model IS DISTINCT FROM 本模型`：投影与回填并行（D79），一方已经写好向量时，另一方的失败不得盖上错误与重试时间。`ClearEmbedErrors` 的审计详情由 `{chunks: 总数}` 改为 `{chunks, memories}`。 | 与块同形；审计要看得出清的是什么 |
+| D88 | **一条总是 5xx 的文本不再拖住同批的其他文本（2026-12-09，决策人委托维护方决定；改 D85）。** D85 之后，批错误是暂时的就整批记为暂时失败，于是只要有一条文本总让服务端回 500，同批的好文本也永远得不到向量（10 条好的加 1 条坏的，三轮之后 11 条里 0 条有向量；超过 64 条时同批另外 63 条一起永远重试）。现在批错误是暂时的时，**先把这一批的最后一条单独发一次**：成功，说明端点是通的、是某一条让批失败，这一批的其余文本逐条发；也暂时失败，这一批整批记为暂时失败，不再发。批只有一条时不再多发。端点整个挂掉时每批两个请求（200 条事件至多 8 个，回填 100 行至多 4 个）。坏文本自己带着暂时失败的次数和下次重试时间。 | 端点整个挂掉不放大成每条一个请求，一条坏文本也不拖住别的 |
+| D89 | **探测提前到第一条单独失败的文本（2026-12-09，决策人委托维护方决定；改 D84）。** 原来对一切回 400 的端点，要等每条文本都逐条失败之后才探测，一轮 205 个请求（回填 103）。现在只要这一轮里还没有任何成功，**第一条单独发出且永久失败的文本就触发一次探测**（每次调用至多一次）：探测也失败，整轮停下、返回错误、什么也不记录。一轮对全 400 的端点至多 3 个请求（批、一条、探测）。 | 一个坏掉的端点不该被每条文本各问一遍 |
+| D90 | **token 估计把数字与标点算一个；记忆文本被 413 之后用一半预算再试一次（2026-12-09，决策人委托维护方决定；改 D86）。** 用真实的 Qwen3 分词器量过（截到估计 1800 的文本）：数字 7201 token、十六进制 7201、UUID 7006、JSON 3962、代码 2271，全部超过 2048，会得到 413 而永久失败。自然语言（十种文字）没有问题。所以估计改为：汉字、假名、谚文每字 1 个，**ASCII 数字与 ASCII 标点、符号每个字符 1 个**，其余（字母、空格、别的文字）每 4 字节 1 个。估计仍不准的文本（十六进制里的字母），记忆文本得到 413 后**按预算的一半再截一次、再发一次**，成功就有向量，仍被拒才永久（块不走这条：它们已由切块定了大小）。投影与回填都做。 | 估计是留余量用的，不是精确计数；永久失败只留给真正放不下的文本 |
 
 ### D82 的影响：平台验收路径要改的地方
 
@@ -1268,3 +1278,5 @@ R04、R05 在评测测试（`TestRetrievalOnTheLargeSet`、`TestRetrievalOnTheHe
 **D83 补（字数预算，被 D86 取代：按估计的 token 数）：**R669 在隔离的副本里把按字截断换成不截，两个子测试（投影、回填）红，还原后绿；字节上限那一行（R665）的测试把预算调到 8192，仍由字节上限起作用。`embedding.maxMemoryRunes` 的缺省与范围有 `TestMaxMemoryTokensDefaultsAndIsRangeChecked`。
 
 **D84 到 D87：R670 到 R680**（`tests/integration/embed_review_test.go`、`internal/cmi/tokens_test.go`、`internal/config`），2026-12-09 复核之后，先写测试、看到红，再改，再逐行删掉那一处控制看到红、还原：去掉探测（R671 红）；暂时的批错误又逐条重试（R670 红，204 个请求）；写入路径不截（R674 红）；汉字不按一字一个算（R675 红）；其余按 4 字节算改成一字符一个（R676 红）；永久失败的写入去掉“已有向量”守卫（R678 红）；暂时失败的同（R679 红）；审计详情改回只有总数（R680 红）。**没有单独一行的控制**：R672（单个坏文本仍记永久，是 D83 行为的回归保护）与 R673（逐条重试只限一批：删掉这一限制没有一行可删，它由 `to-from` 的循环结构保证，测试作回归保护）、R677（配置范围）没有逐行删。**D83 的 R665 一行的测试**现在把预算调到 8192，仍由字节上限起作用。**带来的行为变化**：`TestATransientMemoryFailureCarriesItsAttemptsAndRetryTime` 的假嵌入器改成“含坏文本的批回 413、单独的坏文本回 503”，因为 D85 之后一个 503 的批不再逐条重试。
+
+**D88 到 D90：R681 到 R687**（`tests/integration/embed_review2_test.go`、`internal/cmi/tokens_test.go`），2026-12-09 窄复核之后，先写测试、看到红（重现：10 好 1 坏回 500，三轮后 0 个向量；全 400 一轮 205 个请求；数字、UUID、JSON、代码得 413），再改，再逐行删掉那一处控制看到红、还原：批错误暂时时不单发一条（R681 红）；单发成功后不逐条发其余（R682 红）；不在第一条单独失败时探测（R684 红，D84 的那条也红）；数字与标点不算一个（R685 红）；413 之后不重试（R686 红，投影与回填各删一次，都红）；重试不减半（R687 红）。R683（一个批至多两个请求）由 `TestAnOutageIsNotAmplifiedIntoOneRequestPerText` 的上限验证，它在 D85 的实现下也是绿的，没有单独删。**D85 的断言放宽**：200 条至多 8 个请求、回填 100 条至多 4 个。

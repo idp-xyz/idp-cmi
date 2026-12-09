@@ -153,19 +153,52 @@ type embedFail struct {
 }
 
 // embedEach embeds texts so that one text the embedder cannot take does not keep the others from being embedded. It sends them in
-// batches of at most embedding.MaxBatch. When a batch fails because of its content (a permanent error such as 413, or the wrong number of
-// vectors) it tries each text of that batch alone, so one bad text costs one batch and not the whole call. When a batch fails
-// transiently (no answer, 5xx, a timeout) its texts are marked transient and no text is tried alone: the endpoint is in trouble and
-// one request per text would only add to it (D85). vecs[i] is nil for a text that failed, with its failure in fails[i].
-// When no text succeeds and some failure is transient the endpoint is taken to be down, and the error is returned: nothing is
-// recorded for that. When no text succeeds and every failure is permanent, a fixed probe text is embedded once: if that fails too the
-// endpoint is the problem (it answers 400 to everything, a wrong path or model) and the error is returned with nothing recorded; if it
-// succeeds the texts are the problem and all the failures are recorded (D84).
+// batches of at most embedding.MaxBatch.
+//   - A batch that fails because of its content (a permanent error such as 413, or the wrong number of vectors) is retried text by text.
+//   - A batch that fails transiently (no answer, 5xx, a timeout) is not retried text by text at once, which would add a request per text
+//     to an endpoint in trouble (D85). One text of the batch, the last, is sent alone (D88): if that works the endpoint is up and it is
+//     one text that makes the batch fail, so the rest of the batch goes text by text; if it fails transiently too the whole batch is
+//     marked transient and nothing more is sent for it. An outage costs two requests per batch.
+//   - While nothing in the call has succeeded, the first text that fails permanently alone makes the fixed probe text be embedded once
+//     (D84, D89): if the probe fails too the endpoint is the problem (it answers 400 to everything, a wrong path or model), the call
+//     stops and returns the error with nothing recorded.
+//
+// vecs[i] is nil for a text that failed, with its failure in fails[i]. When no text succeeds and some failure is transient the endpoint
+// is taken to be down, and the error is returned: nothing is recorded for that.
 func (s *Store) embedEach(ctx context.Context, texts []string) (vecs [][]float32, fails []embedFail, err error) {
 	vecs = make([][]float32, len(texts))
 	fails = make([]embedFail, len(texts))
-	ok, transient, permanent := 0, 0, 0
+	ok, transient := 0, 0
+	probed := false
 	var last error
+	// record keeps what an attempt at texts[i] alone left; a permanent failure while nothing has succeeded probes the endpoint once
+	record := func(i int, one [][]float32, e error) error {
+		if e == nil && len(one) != 1 {
+			e = errors.New("the embedder returned no vector")
+		}
+		if e == nil {
+			vecs[i] = one[0]
+			ok++
+			return nil
+		}
+		fails[i] = embedFail{Reason: e.Error(), Permanent: embedding.Permanent(e), Err: e}
+		last = e
+		if !fails[i].Permanent {
+			transient++
+			return nil
+		}
+		if ok == 0 && !probed {
+			probed = true
+			if perr := s.probeEndpoint(ctx); perr != nil {
+				return perr
+			}
+		}
+		return nil
+	}
+	single := func(i int) error {
+		one, e := s.Embedder.Embed(ctx, []string{texts[i]})
+		return record(i, one, e)
+	}
 	for from := 0; from < len(texts); from += embedding.MaxBatch {
 		to := min(from+embedding.MaxBatch, len(texts))
 		got, berr := s.Embedder.Embed(ctx, texts[from:to])
@@ -174,56 +207,68 @@ func (s *Store) embedEach(ctx context.Context, texts []string) (vecs [][]float32
 			ok += to - from
 			continue
 		}
+		content := berr == nil || embedding.Permanent(berr) // the wrong number of vectors is the batch's content too
 		if berr == nil {
 			berr = errors.New("the embedder returned the wrong number of vectors")
-		} else if !embedding.Permanent(berr) {
+		}
+		markTransient := func() {
 			for i := from; i < to; i++ {
 				fails[i] = embedFail{Reason: berr.Error(), Err: berr}
 			}
 			transient += to - from
 			last = berr
-			continue
 		}
-		for i := from; i < to; i++ {
-			var one [][]float32
-			e := berr
-			if to-from > 1 { // a batch of one has just been tried alone
-				one, e = s.Embedder.Embed(ctx, []string{texts[i]})
-				if e == nil && len(one) != 1 {
-					e = errors.New("the embedder returned no vector")
+		switch {
+		case to-from == 1: // the batch was the text alone
+			if !content {
+				markTransient()
+			} else if e := record(from, nil, berr); e != nil {
+				return nil, nil, e
+			}
+		case content:
+			for i := from; i < to; i++ {
+				if e := single(i); e != nil {
+					return nil, nil, e
 				}
 			}
-			if e != nil {
-				fails[i] = embedFail{Reason: e.Error(), Permanent: embedding.Permanent(e), Err: e}
-				if fails[i].Permanent {
-					permanent++
-				} else {
-					transient++
-				}
-				last = e
+		default: // transient: one text of the batch alone
+			pi := to - 1
+			one, e := s.Embedder.Embed(ctx, []string{texts[pi]})
+			if e != nil && !embedding.Permanent(e) || e == nil && len(one) != 1 {
+				markTransient()
 				continue
 			}
-			vecs[i] = one[0]
-			ok++
+			if re := record(pi, one, e); re != nil {
+				return nil, nil, re
+			}
+			for i := from; i < pi; i++ {
+				if e := single(i); e != nil {
+					return nil, nil, e
+				}
+			}
 		}
 	}
 	if ok == 0 && transient > 0 {
 		s.noteEndpointDown(last)
 		return nil, nil, last
 	}
-	if ok == 0 && permanent > 0 {
-		if one, perr := s.Embedder.Embed(ctx, []string{embedding.ProbeText}); perr != nil || len(one) != 1 {
-			if perr == nil {
-				perr = errors.New("the embedder returned no vector for the probe text")
-			}
-			s.noteEndpointDown(perr)
-			if s.Log != nil {
-				s.Log.Warn("every text was refused and the probe text is refused too: the endpoint is failing, nothing is recorded", "error", shortReason(perr.Error()))
-			}
-			return nil, nil, perr
-		}
-	}
 	return vecs, fails, nil
+}
+
+// probeEndpoint embeds the fixed probe text: nil when the endpoint takes it.
+func (s *Store) probeEndpoint(ctx context.Context) error {
+	one, perr := s.Embedder.Embed(ctx, []string{embedding.ProbeText})
+	if perr == nil && len(one) != 1 {
+		perr = errors.New("the embedder returned no vector for the probe text")
+	}
+	if perr == nil {
+		return nil
+	}
+	s.noteEndpointDown(perr)
+	if s.Log != nil {
+		s.Log.Warn("a text was refused and the probe text is refused too: the endpoint is failing, nothing is recorded", "error", shortReason(perr.Error()))
+	}
+	return perr
 }
 
 var _ embedding.Embedder = (*embedding.Fake)(nil)
