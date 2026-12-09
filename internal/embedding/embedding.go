@@ -14,6 +14,7 @@ import (
 	"math"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -50,7 +51,10 @@ func EmbedAll(ctx context.Context, e Embedder, texts []string) ([][]float32, err
 }
 
 // StatusError is an HTTP answer other than 200 from the embeddings endpoint.
-type StatusError struct{ Status int }
+type StatusError struct {
+	Status     int
+	RetryAfter time.Duration // the Retry-After header of a 429 or 503, when it had one
+}
 
 func (e *StatusError) Error() string { return fmt.Sprintf("embeddings: HTTP %d", e.Status) }
 
@@ -67,6 +71,36 @@ func Permanent(err error) bool {
 		return se.Status == 400 || se.Status == 413 || se.Status == 422
 	}
 	return false
+}
+
+// RateLimited says whether err is the endpoint answering 429: it asks the caller to stop, not to probe or to try the texts one by one.
+func RateLimited(err error) bool {
+	var se *StatusError
+	return errors.As(err, &se) && se.Status == http.StatusTooManyRequests
+}
+
+// RetryAfterOf is the wait a 429 or 503 asked for with its Retry-After header, 0 when there was none.
+func RetryAfterOf(err error) time.Duration {
+	var se *StatusError
+	if errors.As(err, &se) {
+		return se.RetryAfter
+	}
+	return 0
+}
+
+// parseRetryAfter reads a Retry-After header: a number of seconds or an HTTP date; 0 when it is missing or unreadable, never more than an hour.
+func parseRetryAfter(h string, now time.Time) time.Duration {
+	h = strings.TrimSpace(h)
+	if h == "" {
+		return 0
+	}
+	var d time.Duration
+	if n, err := strconv.Atoi(h); err == nil && n > 0 {
+		d = time.Duration(n) * time.Second
+	} else if t, err := http.ParseTime(h); err == nil {
+		d = t.Sub(now)
+	}
+	return min(max(d, 0), time.Hour)
 }
 
 // Refused says whether err is the endpoint refusing the caller rather than the text or its own trouble (a 4xx that is not an
@@ -125,7 +159,7 @@ func (o *OpenAI) Embed(ctx context.Context, texts []string) ([][]float32, error)
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
 	if resp.StatusCode != http.StatusOK {
-		return nil, &StatusError{Status: resp.StatusCode}
+		return nil, &StatusError{Status: resp.StatusCode, RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())}
 	}
 	var out struct {
 		Data []struct {

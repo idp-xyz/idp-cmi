@@ -190,6 +190,8 @@ func (a *API) registerGauges() {
 	}
 	embedFailures := a.Metrics.Counter("idp_cmi_embed_failures_total", embedwire.FailuresHelp, "kind", "role")
 	a.Store.OnEmbedFailure = func(kind string) { embedFailures.Inc(kind, "documents") }
+	probeFailures := a.Metrics.Counter("idp_cmi_embed_probe_failures_total", "Probe texts the embedding endpoint refused (by role): the endpoint is failing, or the probe text is refused by its configuration.", "role")
+	a.Store.OnProbeFailure = func() { probeFailures.Inc("documents") }
 	a.Metrics.GaugeFunc("idp_cmi_erasures_waiting_for_store", "Erasures held up because the object store of the originals cannot be reached.", nil, func() []observability.LabeledValue {
 		n, _ := a.Store.WaitingErasures()
 		return []observability.LabeledValue{{Value: float64(n)}}

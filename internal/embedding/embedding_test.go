@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 func TestFakeAndCosine(t *testing.T) {
@@ -77,5 +78,29 @@ func TestRefused(t *testing.T) {
 		if got := Refused(&StatusError{Status: status}); got != want {
 			t.Errorf("HTTP %d: refused %v, want %v", status, got, want)
 		}
+	}
+}
+
+func TestRetryAfterIsReadFromSecondsOrADateAndCapped(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		h    string
+		want time.Duration
+	}{
+		{"", 0}, {"30", 30 * time.Second}, {"junk", 0}, {"-5", 0}, {"999999", time.Hour},
+		{now.Add(90 * time.Second).Format(http.TimeFormat), 90 * time.Second}, {now.Add(-time.Minute).Format(http.TimeFormat), 0},
+	} {
+		if got := parseRetryAfter(c.h, now); got != c.want {
+			t.Errorf("%q: %v, want %v", c.h, got, c.want)
+		}
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "7")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+	_, err := (&OpenAI{BaseURL: srv.URL, ModelName: "m"}).Embed(context.Background(), []string{"x"})
+	if !RateLimited(err) || RetryAfterOf(err) != 7*time.Second || Permanent(err) {
+		t.Fatalf("%v", err)
 	}
 }

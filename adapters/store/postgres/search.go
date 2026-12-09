@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -153,22 +154,29 @@ type embedFail struct {
 }
 
 // embedEach embeds texts so that one text the embedder cannot take does not keep the others from being embedded, and so that a
-// failing endpoint is never mistaken for a failing text (D91, which replaces the mechanics of D84, D85, D88 and D89). One rule decides
-// between "endpoint fault" and "item fault": the fixed probe text, never a member's text. originals[i] is the text of texts[i] before
-// it was cut when it is a memory text (it gets one more try at half the budget after a 413, D90), "" for a chunk.
+// failing endpoint is never mistaken for a failing text (D91, completed by D92). One rule decides between "endpoint fault" and
+// "item fault": the fixed probe text, never a member's text. originals[i] is the text of texts[i] before it was cut when it is a
+// memory text (a 413 on it is answered with one more try at half the budget, D90), "" for a chunk.
 //
 //	A. A batch of at most embedding.MaxBatch is sent. On success its vectors are kept.
-//	B. The batch fails transiently (no answer, 5xx, a timeout, 401, 403, 429...) or returns the wrong number of vectors: the probe text
+//	B. The batch fails transiently (no answer, 5xx, a timeout, 401, 403...) or returns the wrong number of vectors: the probe text
 //	   is sent. If that fails it is an endpoint fault: nothing is recorded for the batch and the pass stops. If it works, go per text.
-//	C. Per text (also after a permanent batch error: 400, 413, 422): each text's own answer decides: a vector; a transient failure
-//	   (attempts and retry time); a permanent one (after the half-budget try for a memory text).
-//	D. The probe is sent again when 3 single texts in a row have failed, whatever the class, with no success between, and also before
-//	   the failures of a batch in which nothing succeeded are recorded (a lone refused text is not taken for the endpoint's fault). A
-//	   failing probe is an endpoint fault: the failures of this batch are discarded and the pass stops. This covers an endpoint that
-//	   answers 400 to everything, and a quota or an outage that starts in the middle of a pass.
-//	E. The first endpoint fault ends the call. The vectors of the batches (and texts) that succeeded before it are returned with
-//	   the error; a text that is neither in vecs nor has a failure in fails was not attempted or not decided (settled says which),
-//	   and nothing is recorded for it. The failures of a batch are kept aside and recorded only when the batch ends without an endpoint fault.
+//	C. Per text (also after a permanent batch error: 400, 413, 422). Each text's own answer decides: a vector; a transient failure
+//	   (attempts and retry time); a permanent one, which is recorded only when the same text is refused a second time, after the
+//	   rest of the batch has been tried (for a memory text refused with a 413 the second try is the half-budget one) (D92).
+//	D. The probe is sent again when 3 single texts in a row have failed, whatever the class, with no success between; and at the end of
+//	   each round of single texts, when the last of them failed and no success or probe has followed it (so that a quota that runs out on
+//	   the last texts is not taken for their fault). A failing probe is an endpoint fault: the failures of this batch are discarded (what
+//	   succeeded is kept) and the pass stops. This covers an endpoint that answers 400 to everything, and a quota or an outage that starts
+//	   in the middle of a pass.
+//	E. When the probe has passed but 3 single texts in a row fail transiently, the endpoint is up and the texts are not served: the rest
+//	   of the batch is marked transient without being sent (it waits out its retry time) and the pass stops with an error (D92).
+//	F. A 429 is the endpoint asking for a stop: no probe, nothing recorded for the batch, the pass stops; its Retry-After keeps the
+//	   workers from making another request before it has passed (D92).
+//
+// The failures of a batch are kept aside and recorded only when it ends without an endpoint fault. embedEach returns the vectors and
+// failures it has, with the error that ended it: a text that is neither in vecs nor has a failure in fails is not decided
+// (settled says which), and nothing is recorded for it.
 func (s *Store) embedEach(ctx context.Context, texts, originals []string) (vecs [][]float32, fails []embedFail, err error) {
 	vecs = make([][]float32, len(texts))
 	fails = make([]embedFail, len(texts))
@@ -194,63 +202,145 @@ func is413(err error) bool {
 // consecutiveFailuresBeforeProbe is D91's D: how many single texts in a row may fail before the endpoint is asked for the probe text.
 const consecutiveFailuresBeforeProbe = 3
 
+// holdOff keeps the workers from making a request until the Retry-After of a 429 has passed (nothing when it had none).
+func (s *Store) holdOff(err error) {
+	if d := embedding.RetryAfterOf(err); d > 0 {
+		s.holdUntil.Store(time.Now().Add(d).UnixNano())
+	}
+}
+
+// held says whether a Retry-After is still running.
+func (s *Store) held() bool { return time.Now().UnixNano() < s.holdUntil.Load() }
+
 func (s *Store) embedBatch(ctx context.Context, texts, originals []string, vecs [][]float32, fails []embedFail, from, to int) error {
 	got, berr := s.Embedder.Embed(ctx, texts[from:to])
 	if berr == nil && len(got) == to-from { // A
 		copy(vecs[from:to], got)
 		return nil
 	}
+	if embedding.RateLimited(berr) { // F
+		s.holdOff(berr)
+		return berr
+	}
 	wrong := berr == nil
 	if wrong {
 		berr = errors.New("the embedder returned the wrong number of vectors")
 	}
 	n := to - from
-	probed := false                          // a probe has passed since the last success of this batch
+	probed := false                          // the last thing that happened in this batch is a probe that passed
 	if wrong || !embedding.Permanent(berr) { // B
 		if perr := s.probeEndpoint(ctx); perr != nil {
 			return perr
 		}
 		probed = true
 	}
-	buffer := make([]embedFail, n) // C: the failures of this batch, recorded only if it ends without an endpoint fault
-	succeeded, consecutive := 0, 0
-	for i := from; i < to; i++ {
+	buffer := make([]embedFail, n)    // the failures of this batch, recorded only if it ends without an endpoint fault
+	first := make([]error, n)         // the first permanent refusal of a text, until its second attempt
+	consecutive, transientRun := 0, 0 // single texts failed in a row; of them, transient
+	var lastTransient error
+	// attempt sends texts[i] alone (second: for the second time) and says what became of it; a non-nil error ends the batch and the pass
+	attempt := func(i int, second bool) (stop error, storm bool) {
+		probed = false
 		var one [][]float32
 		var e error
-		if n == 1 && !wrong && embedding.Permanent(berr) {
+		switch {
+		case !second && n == 1 && !wrong && embedding.Permanent(berr):
 			e = berr // the batch was the text alone
-		} else {
+		case second && originals[i] != "" && is413(first[i-from]):
+			one, e = s.Embedder.Embed(ctx, []string{s.memoryIndexTextAt(originals[i], 2)}) // the half-budget try is the second attempt (D90, D92)
+		default:
 			one, e = s.Embedder.Embed(ctx, []string{texts[i]})
-		}
-		if e != nil && originals[i] != "" && is413(e) { // a memory text the server refuses for its length: once more at half the budget (D90)
-			one, e = s.Embedder.Embed(ctx, []string{s.memoryIndexTextAt(originals[i], 2)})
 		}
 		if e == nil && len(one) != 1 {
 			e = errors.New("the embedder returned no vector")
 		}
 		if e == nil {
 			vecs[i] = one[0]
-			succeeded++
-			consecutive, probed = 0, false
-			continue
+			consecutive, transientRun = 0, 0
+			return nil, false
 		}
-		buffer[i-from] = embedFail{Reason: e.Error(), Permanent: embedding.Permanent(e), Err: e}
+		if embedding.RateLimited(e) { // F
+			s.holdOff(e)
+			return e, false
+		}
+		if !second && embedding.Permanent(e) {
+			first[i-from] = e // not recorded until it is refused again
+			transientRun = 0
+		} else {
+			buffer[i-from] = embedFail{Reason: e.Error(), Permanent: embedding.Permanent(e), Err: e}
+			if embedding.Permanent(e) {
+				transientRun = 0
+			} else {
+				transientRun++
+				lastTransient = e
+			}
+		}
 		if consecutive++; consecutive >= consecutiveFailuresBeforeProbe { // D
+			if perr := s.probeEndpoint(ctx); perr != nil {
+				return perr, false
+			}
+			consecutive, probed = 0, true
+			if transientRun >= consecutiveFailuresBeforeProbe { // E: the endpoint answers the probe and not these texts
+				return nil, true
+			}
+		}
+		return nil, false
+	}
+	endCheck := func() error { // D: the last texts failed and nothing has followed them
+		if consecutive > 0 && !probed {
 			if perr := s.probeEndpoint(ctx); perr != nil {
 				return perr
 			}
-			consecutive, probed = 0, true
+			probed = true
+		}
+		return nil
+	}
+	var tentative []int
+	run := func(idx []int, second bool) (storm bool, err error) {
+		for _, i := range idx {
+			stop, st := attempt(i, second)
+			if stop != nil {
+				return false, stop
+			}
+			if st {
+				return true, nil
+			}
+		}
+		return false, endCheck()
+	}
+	all := make([]int, 0, n)
+	for i := from; i < to; i++ {
+		all = append(all, i)
+	}
+	storm, err := run(all, false)
+	if err != nil {
+		return err
+	}
+	if !storm {
+		for i := from; i < to; i++ {
+			if first[i-from] != nil {
+				tentative = append(tentative, i)
+			}
+		}
+		storm, err = run(tentative, true)
+		if err != nil {
+			return err
 		}
 	}
-	if succeeded == 0 && !probed { // D: nothing succeeded in this batch and no probe has vouched for the endpoint since
-		if perr := s.probeEndpoint(ctx); perr != nil {
-			return perr
+	if storm { // E: what has no result yet waits, with the failures so far
+		for i := from; i < to; i++ {
+			if vecs[i] == nil && buffer[i-from].Err == nil {
+				buffer[i-from] = embedFail{Reason: lastTransient.Error(), Err: lastTransient}
+			}
 		}
 	}
 	for i := from; i < to; i++ {
 		if buffer[i-from].Err != nil {
 			fails[i] = buffer[i-from]
 		}
+	}
+	if storm {
+		return lastTransient
 	}
 	return nil
 }
@@ -265,6 +355,10 @@ func (s *Store) probeEndpoint(ctx context.Context) error {
 		return nil
 	}
 	s.noteEndpointDown(perr)
+	s.holdOff(perr)
+	if s.OnProbeFailure != nil {
+		s.OnProbeFailure()
+	}
 	if s.Log != nil {
 		s.Log.Warn("a text was refused and the probe text is refused too: the endpoint is failing, nothing is recorded", "error", shortReason(perr.Error()))
 	}

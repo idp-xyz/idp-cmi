@@ -1139,6 +1139,13 @@ R04、R05 在评测测试（`TestRetrievalOnTheLargeSet`、`TestRetrievalOnTheHe
 | R693 | the projection writes and finishes only the settled events; the others go back with their claim | `TestTheErrorMatrix (503 everywhere; 400 everywhere; quota; outage)` |
 | R694 | one text that always gets a 500, at the first, middle or last position of 11 and of 130: all the others get vectors, it carries attempts and a retry time | `TestTheErrorMatrix (one text always 500, ...)` |
 | R695 | one text that always gets a 413, at any position: the others get vectors, it is permanent after the half-budget try | `TestTheErrorMatrix (one text always 413, ...)` |
+| R696 | at the end of a round of single texts, when the last ones failed and nothing followed them, the probe comes before recording; a failing probe records nothing | `TestTheErrorMatrix (quota ends on the last 1 / 2 texts of a batch going text by text)` |
+| R697 | a permanent refusal is recorded only when the same text is refused a second time; the half-budget try of a memory text is that second attempt | `TestTheErrorMatrix (15% random 400s and one bad text); TestTheErrorMatrix (one text always 413, ...)` |
+| R698 | three transient single failures after a passing probe stop the batch: the rest is marked transient unsent, the pass stops | `TestTheErrorMatrix (probe OK, every member text 503)` |
+| R699 | a 429 is an endpoint fault: no probe, nothing recorded, the pass stops | `TestTheErrorMatrix (429 on batches; 429 on everything)` |
+| R700 | a Retry-After holds the projection and the backfill until it has passed | `TestARateLimitWithRetryAfterHoldsTheNextPass` |
+| R701 | the Retry-After header (seconds or a date, at most an hour) is read into the status error | `TestRetryAfterIsReadFromSecondsOrADateAndCapped` |
+| R702 | a refused probe is counted in `idp_cmi_embed_probe_failures_total{role}` | `TestAFailedProbeIsCounted` |
 
 **KB5（D81）：R365 到 R459**，2026-12-02 逐行在隔离的副本里删掉那一处控制、跑对应的测试、看到它失败（`tests/integration/kb5_*_test.go` 与 `internal/kbzip/kbzip_test.go`）；删除是把条件换成恒真或恒假、把语句换成什么也不做，换完要能编译。**两处原来的行被取消**：「已经完成的条目重启后不再做」与「擦除请求人时删他任务的条目」——前者由 `outcomeOf`（已有原件的版本直接得出结果）单独也保证幂等，后者由删任务行时的 `ON DELETE CASCADE` 兜底，各自删掉都不会让任何测试失败，所以不算控制。并发的相同上传那一行（库行的 `FOR UPDATE`）靠竞态失败，用 `-count=8` 跑。没有测试的控制：`dedupe` 里「规范版本没有被擦除」的条件（被擦除的版本同时是 revoked，已被状态条件挡住）、`findOrphan`（重启后找回崩溃前建好的版本，要在两个事务之间杀进程才造得出来）、导入失败的条目撤回它的半份版本。
 
@@ -1203,6 +1210,7 @@ R04、R05 在评测测试（`TestRetrievalOnTheLargeSet`、`TestRetrievalOnTheHe
 | D89 | **探测提前到第一条单独失败的文本（2026-12-09，决策人委托维护方决定；改 D84）。** 原来对一切回 400 的端点，要等每条文本都逐条失败之后才探测，一轮 205 个请求（回填 103）。现在只要这一轮里还没有任何成功，**第一条单独发出且永久失败的文本就触发一次探测**（每次调用至多一次）：探测也失败，整轮停下、返回错误、什么也不记录。一轮对全 400 的端点至多 3 个请求（批、一条、探测）。 | 一个坏掉的端点不该被每条文本各问一遍 |
 | D90 | **token 估计把数字与标点算一个；记忆文本被 413 之后用一半预算再试一次（2026-12-09，决策人委托维护方决定；改 D86）。** 用真实的 Qwen3 分词器量过（截到估计 1800 的文本）：数字 7201 token、十六进制 7201、UUID 7006、JSON 3962、代码 2271，全部超过 2048，会得到 413 而永久失败。自然语言（十种文字）没有问题。所以估计改为：汉字、假名、谚文每字 1 个，**ASCII 数字与 ASCII 标点、符号每个字符 1 个**，其余（字母、空格、别的文字）每 4 字节 1 个。估计仍不准的文本（十六进制里的字母），记忆文本得到 413 后**按预算的一半再截一次、再发一次**，成功就有向量，仍被拒才永久（块不走这条：它们已由切块定了大小）。投影与回填都做。 | 估计是留余量用的，不是精确计数；永久失败只留给真正放不下的文本 |
 | D91 | **一条规则分清“端点出错”与“某条文本出错”：用探测文本，不用成员的文本（2026-12-09，决策人委托维护方决定；取代 D84、D85、D88、D89 的做法，保留它们的目的与大部分测试）。** 逐个补丁（先发批里的某一条、第一条单独失败就探测）总会有新的缝：总是 500 的文本恰是被选中单发的那条，或额度用完发生在一轮中间。现在只有一处（`embedEach`，在 `search.go`）。**A** 发一批（至多 64 条），成功就写向量。**B** 批以暂时的错误失败（5xx、超时、401、403、429、连接）或向量个数不对：发一次探测文本；探测也失败，是端点的错，这一批什么也不记，整轮停下并返回错误；探测成功，逐条发。**C** 逐条发（永久的批错误：400、413、422 之后也一样）：每条自己的结果决定——成功写向量；暂时失败记次数与重试时间；永久失败，记忆文本先用一半预算再试一次（D90），然后记永久。**D** 逐条发时**连续 3 条失败（不论哪一类）且中间没有成功**，再发一次探测；一批里一条也没成功时，记录失败之前也发一次探测（只有一两条文本的批也受保护）。探测失败，是端点的错：这一批的失败全部丢弃，整轮停下。这涵盖全 400、一轮中间额度用完、一轮中间故障。**E** 一批的失败先放在一旁，批结束且没有端点错误才记录；端点错误之前已经成功的批与文本，向量照写，没有结论的文本（既无向量也无失败）什么也不记，投影里它们的事件连同认领一起放回。
+| D92 | **D91 的四处补全，加一个指标（2026-12-09，决策人委托维护方决定）。①** 一批逐条发完时，**最后几条失败、之后没有成功也没有探测**，先探测再记录；探测失败是端点的错，这一批的失败一概不记（额度恰在最后一两条用完，原来它们被记成永久，额度回来后仍是失败）。**②** 逐条发时永久的拒绝（400、413、422）**要同一条文本被拒第二次才记**：这一批其余文本发完之后，对这些文本各再发一次（记忆文本被 413 时，第二次就是 D90 的一半预算，不再多发一次）；随机回 400 的端点不再把健康文本记成永久（原来 15% 随机 400 记了 12 条，现在每条文本连续两次都被随机拒绝才会误记，约 2.25%）。**③** 探测通过、但**连续 3 条成员文本暂时失败**：端点是通的、文本却得不到服务，这一批余下的（含还没有定论的）记为暂时失败而不发，整轮停下并返回错误（原来 200 个事件 273 个请求，约一百分钟一轮，超过 10 分钟的认领租约）。**④ 429 是端点要求停下**：不探测、什么也不记、整轮停下；`Retry-After`（秒数或日期，至多一小时）读进 `StatusError.RetryAfter`，到期之前投影与回填都不发请求（`Store.held`）；没有 `Retry-After` 就只是下一轮再来。**⑤ 指标 `idp_cmi_embed_probe_failures_total{role}`**：探测文本被拒的次数，持续增长说明端点出了问题，或者探测文本被配置拒绝（模型、前缀改了），可以告警。 | 同一条规则的四个缝：额度在批尾用完、随机失败的端点、通但不服务的端点、限流 |
 
 **已知的缺口，不处理**：①一批的最后一两条文本若恰在额度用完时失败，它们在批结束时被记录（至多每批 2 行），下一批的失败会探测出端点错误，已记的暂时失败按退避重试，永久的要等换模型或管理员清除；②token 估计对十六进制、base64、希腊文、印地文仍偏低（D90 的按一半预算重试兜住它们）。 | 端点的错与文本的错用同一个固定的探测来分，不看哪一条文本碰巧在哪个位置 |
 
@@ -1307,3 +1315,24 @@ R04、R05 在评测测试（`TestRetrievalOnTheLargeSet`、`TestRetrievalOnTheHe
 | 同上，130 条 | 同上 | 67 到 68；最后一批时 5 到 6 |
 
 先前几处断言随之改了：D85 的“200 条至多 4 个请求”现在是 2；D89 的“一轮至多 3 个”现在是至多 5；`TestAnEmbedderOutageIsCountedPerRole` 数到 3 次失败（写入、回填的批、探测）。**没有单独一行的控制**：一轮之内“批只有一条”时不再多发一次（直接用批的结果）；它由全 400 与单条文本的测试间接覆盖。
+
+**D92：R696 到 R702**，2026-12-09。先给矩阵加行、对着 D91 的实现跑（对投影与回填、记忆、块、混合各跑，十个行种里 5 个红：批尾额度两行、15% 随机 400、探测通过但全 503、429 批；另有两个新测试红），再改，再逐行删掉那一处控制看到红、还原：批尾的探测（额度两行红）；永久的拒绝第一次就记（随机 400 行红）；探测通过后连续三条暂时失败就停（全 503 行红）；批上的 429 不探测（两处红，含 Retry-After 的测试）；回填前的 `held` 检查（Retry-After 测试红）；读 `Retry-After` 头（单元测试红）；失败的探测计数（指标测试红）。**随机 400 行**用固定的种子（2），因为每条文本被随机拒绝两次的概率是 2.25%，种子是不发生的那一个，并断言至少注入了 2 次随机 400，否则这一行什么也证明不了。**量到的请求数**（各组合最小到最大；括号里是上限）：
+
+| 场景 | 结果 | 请求数 |
+|---|---|---|
+| 一切正常，130 条 | 全部有向量 | 3 |
+| 到处 503 | 什么也不记，整轮停下 | 2 |
+| 到处 400 | 什么也不记，整轮停下 | 5 |
+| 一个请求之后全 400，130 条 | 第一批的 64 个向量写下，之后什么也不记 | 6 |
+| 一个请求之后全 503，130 条 | 同上 | 3 |
+| 额度恰在逐条发的最后 1 条、最后 2 条用完（第一批有一条总是 413） | 先成功的 62、61 个向量写下，什么也不记（包括那条 413），修好后全部嵌完 | 66（批、64 条、探测） |
+| 15% 随机 400 加一条真坏文本，11 条 | 健康文本一条也没有被记成永久，真坏的记永久 | 16（第一轮） |
+| 探测通过、每条成员文本都 503，200 条 | 第一批 64 条记为暂时失败，整轮停下，没有永久；清掉重试时间后全部嵌完 | 6 |
+| 批上的 429，130 条 | 什么也不记，整轮停下 | 1 |
+| 到处 429，130 条 | 同上 | 1 |
+| 一条总是 500，11 条（第一、中间、最后） | 其余有向量；它有暂时失败的次数与重试时间 | 13、13、14 |
+| 同上，130 条（第一批的第一、中间；最后一批 2 条里的最后） | 同上 | 68、68、7 |
+| 一条总是 413，11 条 | 其余有向量；它第二次（记忆：一半预算）仍被拒，记永久 | 14、14、15 |
+| 同上，130 条 | 同上 | 69、69、8 |
+
+先前断言随之改的：总是 500 的上限加了一个批尾探测（`批数 + 1 + 64 + 1`），总是 413 的上限是 `批数 + 64 + 3`。**没有处理的**：429 没有 `Retry-After` 时只是下一轮再来；`Retry-After` 在进程内（重启后清零）。

@@ -85,7 +85,7 @@ type projEvent struct {
 // processed only if the claim is still its own and the event was not retired meanwhile. Without an embedder nothing is processed
 // and the backlog stays visible. A claim whose lease has run out (a worker that died) is taken again by a later pass.
 func (s *Store) Project(ctx context.Context, limit int) (int, error) {
-	if s.Embedder == nil {
+	if s.Embedder == nil || s.held() {
 		return 0, nil
 	}
 	if limit <= 0 || limit > 500 {

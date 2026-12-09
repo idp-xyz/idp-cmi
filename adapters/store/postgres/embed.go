@@ -46,7 +46,7 @@ func cutUTF8(s string, n int) string {
 // model (D11): rows written while the endpoint was down or before it was configured, and rows
 // embedded by a previous model. Runs across tenants under the embedder policy; returns rows updated.
 func (s *Store) BackfillEmbeddings(ctx context.Context, limit int) (int, error) {
-	if s.Embedder == nil {
+	if s.Embedder == nil || s.held() {
 		return 0, nil
 	}
 	if limit <= 0 || limit > 500 {

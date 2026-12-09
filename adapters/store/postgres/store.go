@@ -6,6 +6,7 @@ package postgres
 import (
 	"log/slog"
 	"sync"
+	"sync/atomic"
 
 	"context"
 	"crypto/rand"
@@ -60,8 +61,12 @@ type Store struct {
 	ClaimLease time.Duration
 	// MaxMemoryTokens is the token budget of a memory text sent to the embedder (D83); zero means cmi.DefaultMaxMemoryTokens.
 	MaxMemoryTokens int
-	Knowledge       KnowledgeSettings  // the operator's knowledge-base settings (config file section knowledge)
-	Conversion      ConversionSettings // the conversion of originals into text (D61 to D70)
+	// OnProbeFailure is called when the probe text is refused: the endpoint is failing, or the probe text is refused by its configuration (D92).
+	OnProbeFailure func()
+	// holdUntil (unix nanoseconds) is the end of a Retry-After the endpoint asked for with a 429 (D92): no pass makes a request before it.
+	holdUntil  atomic.Int64
+	Knowledge  KnowledgeSettings  // the operator's knowledge-base settings (config file section knowledge)
+	Conversion ConversionSettings // the conversion of originals into text (D61 to D70)
 	// OnChunkContents, when set, runs before a read fetches the text of chunks: the tests change the document there, as a
 	// conversion that commits between the two statements of a read would (D77).
 	OnChunkContents func()
