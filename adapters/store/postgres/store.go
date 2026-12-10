@@ -59,6 +59,9 @@ type Store struct {
 	OnEmbedFailure func(kind string)
 	// ClaimLease is how long a projection pass owns the events it claimed (D80); zero means DefaultClaimLease. It must cover one embedding pass.
 	ClaimLease time.Duration
+	// ProjectionGrace is how long a waiting projection event keeps its row from the backfill (D93); zero means DefaultProjectionGrace, negative
+	// switches the rule off (tests that run the backfill alone on rows that were just written).
+	ProjectionGrace time.Duration
 	// MaxMemoryTokens is the token budget of a memory text sent to the embedder (D83); zero means cmi.DefaultMaxMemoryTokens.
 	MaxMemoryTokens int
 	// OnProbeFailure is called when the probe text is refused: the endpoint is failing, or the probe text is refused by its configuration (D92).

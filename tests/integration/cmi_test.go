@@ -141,6 +141,7 @@ func newEnvOn(t *testing.T, ownerURL, serviceURL string) *env {
 	}
 	e := &env{t: t, store: store, tenantA: tenantA, tenantB: tenantB, now: time.Now(), ownerURL: ownerURL}
 	store.Now = func() time.Time { return e.now }
+	store.ProjectionGrace = -1 // D93: the tests run the backfill on rows that were just written; the rule has its own test (embed_vectors_test.go)
 	// the deterministic bag-of-words embedder (D11): "collection(s)" means "pickup" to it
 	e.embedder = &embedding.Fake{Dims: 64, Synonyms: map[string]string{"collection": "pickup", "collections": "pickup"}}
 	store.Embedder = e.embedder

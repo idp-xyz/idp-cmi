@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -42,6 +43,21 @@ func cutUTF8(s string, n int) string {
 	return s[:cut]
 }
 
+// DefaultProjectionGrace is how long a waiting projection event keeps its row from the backfill (D93): the projection ticks beside the backfill and
+// embeds a new row itself, so the backfill leaves it alone; an event that has waited longer than this is stuck (an endpoint down for an hour, a dead
+// worker) and its row is the backfill's again.
+const DefaultProjectionGrace = 10 * time.Minute
+
+func (s *Store) projectionGraceSeconds() float64 {
+	if s.ProjectionGrace < 0 {
+		return -1
+	}
+	if s.ProjectionGrace == 0 {
+		return DefaultProjectionGrace.Seconds()
+	}
+	return s.ProjectionGrace.Seconds()
+}
+
 // BackfillEmbeddings vectorizes up to limit records and chunks that have no vector of the current
 // model (D11): rows written while the endpoint was down or before it was configured, and rows
 // embedded by a previous model. Runs across tenants under the embedder policy; returns rows updated.
@@ -53,6 +69,7 @@ func (s *Store) BackfillEmbeddings(ctx context.Context, limit int) (int, error) 
 		limit = 100
 	}
 	model := s.Embedder.Model()
+	grace := s.projectionGraceSeconds()
 	type row struct {
 		id      string
 		seq     int
@@ -67,7 +84,7 @@ func (s *Store) BackfillEmbeddings(ctx context.Context, limit int) (int, error) 
 		}
 		ceiling := sensitivityRankSQL("coalesce(tp.external_model_ceiling, 'internal')")
 		rows, err := tx.Query(ctx, `SELECT m.id::text, m.content, m.version FROM memory_records m LEFT JOIN tenant_policies tp ON tp.tenant_id = m.tenant_id
-			WHERE m.status = 'active' AND m.erasure_id IS NULL AND (m.embed_error IS NULL OR m.embed_error_model IS DISTINCT FROM $1) AND (m.embed_retry_at IS NULL OR m.embed_retry_at <= now()) AND (m.embedding IS NULL OR m.embedding_model IS DISTINCT FROM $1) AND `+sensitivityRankSQL("m.sensitivity")+` <= `+ceiling+` ORDER BY m.created_at LIMIT $2`, model, limit)
+			WHERE m.status = 'active' AND m.erasure_id IS NULL AND (m.embed_error IS NULL OR m.embed_error_model IS DISTINCT FROM $1) AND (m.embed_retry_at IS NULL OR m.embed_retry_at <= now()) AND (m.embedding IS NULL OR m.embedding_model IS DISTINCT FROM $1) AND NOT ($3::float8 >= 0 AND EXISTS (SELECT 1 FROM projection_events pe WHERE pe.kind = 'memory' AND pe.object_id = m.id AND pe.processed_at IS NULL AND pe.created_at > now() - $3::float8 * interval '1 second')) AND `+sensitivityRankSQL("m.sensitivity")+` <= `+ceiling+` ORDER BY m.created_at LIMIT $2`, model, limit, grace)
 		if err != nil {
 			return err
 		}
@@ -84,7 +101,7 @@ func (s *Store) BackfillEmbeddings(ctx context.Context, limit int) (int, error) 
 			return err
 		}
 		rows, err = tx.Query(ctx, `SELECT c.document_id::text, c.seq, c.index_text FROM knowledge_chunks c JOIN knowledge_documents d ON d.id = c.document_id LEFT JOIN tenant_policies tp ON tp.tenant_id = d.tenant_id
-			WHERE d.status IN ('active', 'superseded') AND d.erasure_id IS NULL AND (c.embed_error IS NULL OR c.embed_error_model IS DISTINCT FROM $1) AND (c.embed_retry_at IS NULL OR c.embed_retry_at <= now()) AND (c.embedding IS NULL OR c.embedding_model IS DISTINCT FROM $1) AND `+sensitivityRankSQL("d.sensitivity")+` <= `+ceiling+` ORDER BY d.created_at, c.seq LIMIT $2`, model, limit-len(mem))
+			WHERE d.status IN ('active', 'superseded') AND d.erasure_id IS NULL AND (c.embed_error IS NULL OR c.embed_error_model IS DISTINCT FROM $1) AND (c.embed_retry_at IS NULL OR c.embed_retry_at <= now()) AND (c.embedding IS NULL OR c.embedding_model IS DISTINCT FROM $1) AND NOT ($3::float8 >= 0 AND EXISTS (SELECT 1 FROM projection_events pe WHERE pe.kind = 'chunk' AND pe.object_id = c.document_id AND pe.seq = c.seq AND pe.processed_at IS NULL AND pe.created_at > now() - $3::float8 * interval '1 second')) AND `+sensitivityRankSQL("d.sensitivity")+` <= `+ceiling+` ORDER BY d.created_at, c.seq LIMIT $2`, model, limit-len(mem), grace)
 		if err != nil {
 			return err
 		}
