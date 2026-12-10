@@ -6,6 +6,7 @@
 | `dataset_large.json`, `large_test.go` | the larger labelled set for choosing and calibrating embedding models (D37, results in `docs/eval/LARGE.md`) |
 | `longmemeval_test.go`, `longmemeval.sh` | LongMemEval, the public long-term memory benchmark: retrieval over each question's own history (results in `docs/eval/LONGMEMEVAL.md`); the data is fetched, not committed |
 | `longmemeval_reader.py` | the same packages given to a reader model in several orders, with and without dates: does the order matter? |
+| `smoke_test.go` | CI guard (D94): the memory and large sets seeded with the fake embedder; every row must hold a vector, and a tiny fixture only the vector can answer must be found by hybrid and not by lexical. Runs in `make test-eval` |
 | `embedding-server.sh` | a local embedding endpoint (text-embeddings-inference) on CPU or GPU |
 
 Measure a model:

@@ -316,6 +316,7 @@ func TestLongMemEval(t *testing.T) {
 					break
 				}
 			}
+			requireVectors(t, store)
 		}
 		// evidenceIn: which evidence sessions are among the first 5 and 10 items, whether a round that holds the answer is
 		// (and whether the turn that holds it is in the item's excerpt, which is what a reader sees: the CMI cuts a memory

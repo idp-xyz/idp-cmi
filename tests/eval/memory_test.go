@@ -22,6 +22,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"idp-cmi/adapters/store/postgres"
 	"idp-cmi/internal/authorization"
 	"idp-cmi/internal/cmi"
@@ -154,62 +156,11 @@ func TestMemoryDialogues(t *testing.T) {
 		store, tenant, owner := scratch(t)
 		store.Now = func() time.Time { return now }
 		ctx := context.Background()
-		if _, err := store.CreateSource(ctx, tenant, cmi.Source{Name: "idp-host", DisplayName: "idp-host", Kind: "agent", Trust: "informational"}, "eval"); err != nil {
-			t.Fatal(err)
-		}
-		write := func(subject, ref, kind, content string, day, until int) {
-			rec := cmi.MemoryRecord{Scope: cmi.Scope{Kind: cmi.ScopeSubject, ID: subject}, Kind: kind, Content: content, Sensitivity: cmi.SensitivityInternal,
-				Provenance: cmi.Provenance{Source: "idp-host", Ref: ref, ObservedAt: at(day), RecordedBy: "eval"}, Validity: cmi.Validity{ValidFrom: at(day)}}
-			if until > 0 {
-				rec.Validity.ValidUntil = at(until)
-			}
-			if _, err := store.CreateMemory(ctx, tenant, rec, "eval", cmi.SensitivityRestricted); err != nil {
-				t.Fatal(ref, err)
-			}
-		}
-		for _, p := range ds.Personas {
-			for _, r := range p.Raw {
-				write(p.ID+"-raw", r.Ref, cmi.KindEpisodic, r.Content, r.Day, 0)
-			}
-			// facts go through the CMI's own primitive (D41), oldest first: it closes the earlier value of a key itself
-			facts := append([]memFact{}, p.Facts...)
-			sort.SliceStable(facts, func(i, j int) bool { return facts[i].Day < facts[j].Day })
-			for _, f := range facts {
-				rec := cmi.MemoryRecord{Scope: cmi.Scope{Kind: cmi.ScopeSubject, ID: p.ID + "-facts"}, Content: f.Content, Sensitivity: cmi.SensitivityInternal,
-					Provenance: cmi.Provenance{Source: "idp-host", Ref: f.Ref, ObservedAt: at(f.Day), RecordedBy: "eval"}, Validity: cmi.Validity{ValidFrom: at(f.Day)}}
-				if _, err := store.UpsertFact(ctx, tenant, rec, f.Key, f.Value, "eval", cmi.SensitivityRestricted); err != nil {
-					t.Fatal(f.Ref, err)
-				}
-			}
-		}
-		if ex != nil {
-			for _, p := range ex.Personas {
-				for _, f := range p.Facts { // the extractor's own order: oldest first, as the HOST would have written them
-					rec := cmi.MemoryRecord{Scope: cmi.Scope{Kind: cmi.ScopeSubject, ID: p.ID + "-extracted"}, Content: f.Statement, Sensitivity: cmi.SensitivityInternal,
-						Provenance: cmi.Provenance{Source: "idp-host", Ref: fmt.Sprintf("%s-x-%s-%d", p.ID, f.Key, f.Day), ObservedAt: at(f.Day), RecordedBy: "eval"}, Validity: cmi.Validity{ValidFrom: at(f.Day)}}
-					if _, err := store.UpsertFact(ctx, tenant, rec, f.Key, f.Value, "eval", cmi.SensitivityRestricted); err != nil {
-						var se *postgres.Error
-						if errors.As(err, &se) && se.Code == "CONFLICT" { // a statement older than the current value: the HOST gets 409 too
-							continue
-						}
-						t.Fatal(p.ID, f.Key, err)
-					}
-				}
-			}
-		}
+		seedMemory(t, store, tenant, ds, ex, at)
 		// pin created_at to the evaluation's clock (freshness would otherwise follow the wall clock)
 		if cfg.emb != nil {
-			store.Embedder = cfg.emb
-			store.ProjectionGrace = -1 // the rows were written without an embedder and no projection runs here: the backfill must take them (D93 grace off)
-			for {
-				n, err := store.BackfillEmbeddings(ctx, 50)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if n == 0 {
-					break
-				}
-			}
+			stored := embedStored(t, store, cfg.emb)
+			t.Logf("%s: %d vectors stored", cfg.name, stored)
 		}
 		resolver := &cmictx.Resolver{Store: store, Embedder: cfg.query, Now: func() time.Time { return now }, SemanticFloor: 0.40, MemoryFloor: cfg.floor, Blend: cfg.blend}
 		type acc struct{ n, top1, in5, stale, empty int }
@@ -300,6 +251,113 @@ func TestMemoryDialogues(t *testing.T) {
 		if err := os.WriteFile(filepath.Join("..", "..", "docs", "eval", "MEMORY.md"), []byte(memoryReport(ds.Version)), 0o644); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// seedMemory writes the dataset the way the memory evaluation stores it (and the CI smoke test, memory_smoke_test.go, reuses it): raw turns
+// one record each, facts through UpsertFact, and, with ex, the extractor's facts.
+func seedMemory(t *testing.T, store *postgres.Store, tenant string, ds memoryDataset, ex *extractedFile, at func(day int) time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := store.CreateSource(ctx, tenant, cmi.Source{Name: "idp-host", DisplayName: "idp-host", Kind: "agent", Trust: "informational"}, "eval"); err != nil {
+		t.Fatal(err)
+	}
+	write := func(subject, ref, kind, content string, day, until int) {
+		rec := cmi.MemoryRecord{Scope: cmi.Scope{Kind: cmi.ScopeSubject, ID: subject}, Kind: kind, Content: content, Sensitivity: cmi.SensitivityInternal,
+			Provenance: cmi.Provenance{Source: "idp-host", Ref: ref, ObservedAt: at(day), RecordedBy: "eval"}, Validity: cmi.Validity{ValidFrom: at(day)}}
+		if until > 0 {
+			rec.Validity.ValidUntil = at(until)
+		}
+		if _, err := store.CreateMemory(ctx, tenant, rec, "eval", cmi.SensitivityRestricted); err != nil {
+			t.Fatal(ref, err)
+		}
+	}
+	for _, p := range ds.Personas {
+		for _, r := range p.Raw {
+			write(p.ID+"-raw", r.Ref, cmi.KindEpisodic, r.Content, r.Day, 0)
+		}
+		// facts go through the CMI's own primitive (D41), oldest first: it closes the earlier value of a key itself
+		facts := append([]memFact{}, p.Facts...)
+		sort.SliceStable(facts, func(i, j int) bool { return facts[i].Day < facts[j].Day })
+		for _, f := range facts {
+			rec := cmi.MemoryRecord{Scope: cmi.Scope{Kind: cmi.ScopeSubject, ID: p.ID + "-facts"}, Content: f.Content, Sensitivity: cmi.SensitivityInternal,
+				Provenance: cmi.Provenance{Source: "idp-host", Ref: f.Ref, ObservedAt: at(f.Day), RecordedBy: "eval"}, Validity: cmi.Validity{ValidFrom: at(f.Day)}}
+			if _, err := store.UpsertFact(ctx, tenant, rec, f.Key, f.Value, "eval", cmi.SensitivityRestricted); err != nil {
+				t.Fatal(f.Ref, err)
+			}
+		}
+	}
+	if ex != nil {
+		for _, p := range ex.Personas {
+			for _, f := range p.Facts { // the extractor's own order: oldest first, as the HOST would have written them
+				rec := cmi.MemoryRecord{Scope: cmi.Scope{Kind: cmi.ScopeSubject, ID: p.ID + "-extracted"}, Content: f.Statement, Sensitivity: cmi.SensitivityInternal,
+					Provenance: cmi.Provenance{Source: "idp-host", Ref: fmt.Sprintf("%s-x-%s-%d", p.ID, f.Key, f.Day), ObservedAt: at(f.Day), RecordedBy: "eval"}, Validity: cmi.Validity{ValidFrom: at(f.Day)}}
+				if _, err := store.UpsertFact(ctx, tenant, rec, f.Key, f.Value, "eval", cmi.SensitivityRestricted); err != nil {
+					var se *postgres.Error
+					if errors.As(err, &se) && se.Code == "CONFLICT" { // a statement older than the current value: the HOST gets 409 too
+						continue
+					}
+					t.Fatal(p.ID, f.Key, err)
+				}
+			}
+		}
+	}
+}
+
+// embedStored attaches the embedder to a store whose rows were written without one and vectorizes every row, as a deployment's projection
+// would. Since D93 the backfill leaves rows with a young projection event to the projection, and no projection runs here, so the grace is
+// off; without that no vector is stored and "hybrid" silently measures lexical (what happened until 1210a48). It returns the number of
+// vectors stored under the embedder's model identity and fails when that is not every active memory row.
+func embedStored(t *testing.T, store *postgres.Store, emb embedding.Embedder) int {
+	t.Helper()
+	ctx := context.Background()
+	store.Embedder = emb
+	store.ProjectionGrace = -1
+	for {
+		n, err := store.BackfillEmbeddings(ctx, 50)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n == 0 {
+			break
+		}
+	}
+	stored, active := countVectors(t, store, emb.Model())
+	if stored == 0 || stored != active {
+		t.Fatalf("%d of %d active memory records hold a vector of model %q: the hybrid configuration would measure lexical retrieval", stored, active, emb.Model())
+	}
+	return stored
+}
+
+// countVectors counts the active memory records and the chunks of active or superseded documents that hold a vector of the model, and all of them.
+func countVectors(t *testing.T, store *postgres.Store, model string) (stored, active int) {
+	t.Helper()
+	ctx := context.Background()
+	err := pgx.BeginFunc(ctx, store.Pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT set_config('app.role', 'embedder', true)`); err != nil {
+			return err
+		}
+		return tx.QueryRow(ctx, `SELECT
+			(SELECT count(*) FROM memory_records WHERE status = 'active' AND embedding IS NOT NULL AND embedding_model = $1)
+			+ (SELECT count(*) FROM knowledge_chunks c JOIN knowledge_documents d ON d.id = c.document_id WHERE d.status IN ('active', 'superseded') AND c.embedding IS NOT NULL AND c.embedding_model = $1),
+			(SELECT count(*) FROM memory_records WHERE status = 'active')
+			+ (SELECT count(*) FROM knowledge_chunks c JOIN knowledge_documents d ON d.id = c.document_id WHERE d.status IN ('active', 'superseded'))`, model).Scan(&stored, &active)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return stored, active
+}
+
+// requireVectors fails when a store with an embedder holds no vector of its model: the evaluations that embed at write (large, LongMemEval)
+// would otherwise measure lexical retrieval under a hybrid name if a change stopped the write path from embedding.
+func requireVectors(t *testing.T, store *postgres.Store) {
+	t.Helper()
+	if store.Embedder == nil {
+		return
+	}
+	if stored, active := countVectors(t, store, store.Embedder.Model()); stored == 0 {
+		t.Fatalf("no row holds a vector of model %q after seeding (%d active rows): the hybrid configuration would measure lexical retrieval", store.Embedder.Model(), active)
 	}
 }
 

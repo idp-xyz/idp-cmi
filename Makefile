@@ -5,7 +5,8 @@ PGVECTOR_IMAGE ?= ghcr.io/idp-xyz/mirror:docker.io__pgvector__pgvector__0.8.7-pg
 
 .PHONY: build test vet test-integration test-integration-pgvector test-eval test-longmemeval e2e test-live pg-up pg-down
 
-# Retrieval evaluation on the labelled set (ADR-0001 D27); UPDATE=1 regenerates docs/eval
+# Retrieval evaluation on the labelled set (ADR-0001 D27); UPDATE=1 regenerates docs/eval. Also runs the smoke guard of the hybrid
+# configurations (D94, tests/eval/smoke_test.go: vectors are stored, hybrid uses them) with a fake embedder
 test-eval: pg-up
 	@PORT=$$(docker port $(PG_NAME) 5432/tcp | head -1 | sed 's/.*://'); \
 	IDP_TEST_PG_OWNER_URL="postgres://postgres:test@127.0.0.1:$$PORT/postgres?sslmode=disable" \

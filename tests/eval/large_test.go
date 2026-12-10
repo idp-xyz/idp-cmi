@@ -129,6 +129,7 @@ func runFile(t *testing.T, set, file string, external bool) {
 					break
 				}
 			}
+			requireVectors(t, store)
 		}
 		for _, vr := range variantsFor(cfg.doc != nil) {
 			name := cfg.name + vr.suffix
