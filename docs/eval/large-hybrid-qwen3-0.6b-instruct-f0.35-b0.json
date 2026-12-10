@@ -2,12 +2,12 @@
   "configuration": "hybrid-qwen3-0.6b-instruct-f0.35-b0",
   "queries": 88,
   "scoredQueries": 78,
-  "recallAt1": 0.6154,
+  "recallAt1": 0.6026,
   "recallAt3": 0.8013,
   "recallAt5": 0.891,
   "recallAt10": 0.9679,
-  "mrr": 0.7596,
-  "ndcgAt10": 0.8054,
+  "mrr": 0.7504,
+  "ndcgAt10": 0.7987,
   "noAnswerQueries": 10,
   "noAnswerReturnedNothing": 3,
   "forbiddenReturned": 0,
@@ -40,7 +40,7 @@
     "paraphrase": {
       "queries": 20,
       "recallAt5": 0.825,
-      "mrr": 0.6558
+      "mrr": 0.62
     },
     "personal": {
       "queries": 8,

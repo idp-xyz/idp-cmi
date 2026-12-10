@@ -200,6 +200,7 @@ func TestMemoryDialogues(t *testing.T) {
 		// pin created_at to the evaluation's clock (freshness would otherwise follow the wall clock)
 		if cfg.emb != nil {
 			store.Embedder = cfg.emb
+			store.ProjectionGrace = -1 // the rows were written without an embedder and no projection runs here: the backfill must take them (D93 grace off)
 			for {
 				n, err := store.BackfillEmbeddings(ctx, 50)
 				if err != nil {

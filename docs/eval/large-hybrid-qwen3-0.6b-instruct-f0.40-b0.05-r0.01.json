@@ -1,0 +1,62 @@
+{
+  "configuration": "hybrid-qwen3-0.6b-instruct-f0.40-b0.05-r0.01",
+  "queries": 88,
+  "scoredQueries": 78,
+  "recallAt1": 0.8654,
+  "recallAt3": 0.9872,
+  "recallAt5": 1,
+  "recallAt10": 1,
+  "mrr": 0.9509,
+  "ndcgAt10": 0.9608,
+  "noAnswerQueries": 10,
+  "noAnswerReturnedNothing": 9,
+  "forbiddenReturned": 0,
+  "byCategory": {
+    "cross_lingual": {
+      "queries": 14,
+      "recallAt5": 1,
+      "mrr": 0.9286
+    },
+    "distractor": {
+      "queries": 6,
+      "recallAt5": 1,
+      "mrr": 1
+    },
+    "exact_id": {
+      "queries": 10,
+      "recallAt5": 1,
+      "mrr": 1
+    },
+    "keyword": {
+      "queries": 10,
+      "recallAt5": 1,
+      "mrr": 1
+    },
+    "multi": {
+      "queries": 6,
+      "recallAt5": 1,
+      "mrr": 0.9167
+    },
+    "paraphrase": {
+      "queries": 20,
+      "recallAt5": 1,
+      "mrr": 0.9667
+    },
+    "personal": {
+      "queries": 8,
+      "recallAt5": 1,
+      "mrr": 0.875
+    },
+    "tenant": {
+      "queries": 2,
+      "recallAt5": 1,
+      "mrr": 1
+    },
+    "thread": {
+      "queries": 2,
+      "recallAt5": 1,
+      "mrr": 0.6667
+    }
+  },
+  "missesAt5": []
+}

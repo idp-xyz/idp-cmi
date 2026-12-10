@@ -18,8 +18,8 @@
       },
       "updated": {
         "questions": 170,
-        "currentFirst": 0.7941,
-        "currentInTop5": 0.8882,
+        "currentFirst": 0.8059,
+        "currentInTop5": 0.9118,
         "staleInTop5": 0.0588,
         "returnedNothing": 0
       }

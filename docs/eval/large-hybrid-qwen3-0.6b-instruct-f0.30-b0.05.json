@@ -1,15 +1,15 @@
 {
-  "configuration": "hybrid-qwen3-0.6b-instruct-f0.4-b0.05",
+  "configuration": "hybrid-qwen3-0.6b-instruct-f0.30-b0.05",
   "queries": 88,
   "scoredQueries": 78,
-  "recallAt1": 0.75,
-  "recallAt3": 0.9295,
-  "recallAt5": 0.9615,
+  "recallAt1": 0.7372,
+  "recallAt3": 0.9167,
+  "recallAt5": 0.9487,
   "recallAt10": 0.9872,
-  "mrr": 0.8644,
-  "ndcgAt10": 0.8945,
+  "mrr": 0.8538,
+  "ndcgAt10": 0.8863,
   "noAnswerQueries": 10,
-  "noAnswerReturnedNothing": 7,
+  "noAnswerReturnedNothing": 0,
   "forbiddenReturned": 0,
   "byCategory": {
     "cross_lingual": {
@@ -54,13 +54,14 @@
     },
     "thread": {
       "queries": 2,
-      "recallAt5": 0.5,
-      "mrr": 0.5
+      "recallAt5": 0,
+      "mrr": 0.0833
     }
   },
   "missesAt5": [
     "L31 [cross_lingual]: zh-returns",
     "L40 [cross_lingual]: en-sla",
+    "L77 [thread]: m-thread-1",
     "L78 [thread]: m-thread-2"
   ]
 }

@@ -8,12 +8,12 @@
 #   embedding-server.sh start cpu|gpu MODEL_DIR  start (or replace) the server; waits until it answers
 #   embedding-server.sh stop | status
 #
-# Environment: PORT (default 18091), TEI_NAME (container, default idp-eval-tei), TEI_VERSION (default 1.9.4),
+# Environment: PORT (default 18091), TEI_NAME (container, default idp-eval-tei), TEI_VERSION (default 1.10.1; evaluations up to 2026-12 ran on 1.9.4, which has upstream bug 882),
 # MODELS (download root, default ~/.cache/idp-eval/models), GPU_MIN_FREE_MIB (default 2500; the GPU is refused
 # below it), DRY_RUN=1 (print the docker command only).
 # Evaluate against it:  IDP_EVAL_EMBEDDING_URL=http://127.0.0.1:$PORT/v1 IDP_EVAL_EMBEDDING_MODEL=<name> make test-eval
 set -euo pipefail
-PORT="${PORT:-18091}"; NAME="${TEI_NAME:-idp-eval-tei}"; V="${TEI_VERSION:-1.9.4}"
+PORT="${PORT:-18091}"; NAME="${TEI_NAME:-idp-eval-tei}"; V="${TEI_VERSION:-1.10.1}"
 MODELS="${MODELS:-$HOME/.cache/idp-eval/models}"; MIN_FREE="${GPU_MIN_FREE_MIB:-2500}"
 img() { echo "ghcr.io/huggingface/text-embeddings-inference:$1-$V"; }   # mirror:upstream (a GPU image of the evaluation only, deliberately not mirrored)
 die() { echo "embedding-server: $*" >&2; exit 1; }

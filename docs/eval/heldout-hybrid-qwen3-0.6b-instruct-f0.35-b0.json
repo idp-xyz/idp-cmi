@@ -2,12 +2,12 @@
   "configuration": "hybrid-qwen3-0.6b-instruct-f0.35-b0",
   "queries": 321,
   "scoredQueries": 291,
-  "recallAt1": 0.3814,
+  "recallAt1": 0.378,
   "recallAt3": 0.5326,
-  "recallAt5": 0.5773,
-  "recallAt10": 0.6942,
-  "mrr": 0.4735,
-  "ndcgAt10": 0.5258,
+  "recallAt5": 0.5842,
+  "recallAt10": 0.6907,
+  "mrr": 0.4731,
+  "ndcgAt10": 0.5249,
   "noAnswerQueries": 30,
   "noAnswerReturnedNothing": 5,
   "forbiddenReturned": 0,
@@ -19,13 +19,13 @@
     },
     "keyword": {
       "queries": 97,
-      "recallAt5": 0.9588,
-      "mrr": 0.8651
+      "recallAt5": 0.9691,
+      "mrr": 0.857
     },
     "paraphrase": {
       "queries": 97,
-      "recallAt5": 0.7113,
-      "mrr": 0.5093
+      "recallAt5": 0.7216,
+      "mrr": 0.5161
     }
   },
   "missesAt5": [
@@ -72,7 +72,6 @@
     "H097 [paraphrase]: h033",
     "H099 [cross_lingual]: h033",
     "H102 [cross_lingual]: h034",
-    "H104 [keyword]: h035",
     "H105 [cross_lingual]: h035",
     "H108 [cross_lingual]: h036",
     "H111 [cross_lingual]: h037",
@@ -84,7 +83,6 @@
     "H126 [cross_lingual]: h042",
     "H129 [cross_lingual]: h043",
     "H132 [cross_lingual]: h044",
-    "H133 [paraphrase]: h045",
     "H135 [cross_lingual]: h045",
     "H138 [cross_lingual]: h046",
     "H141 [cross_lingual]: h047",
