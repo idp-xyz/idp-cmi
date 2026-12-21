@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -168,6 +169,104 @@ func (s *Store) Sweep(ctx context.Context) (int, error) {
 		return nil
 	})
 	return n, err
+}
+
+// ReapBatch is the most versions one tick withdraws.
+const ReapBatch = 500
+
+// ReaperActor is who the audit and revoked_by name for a withdrawal the sweeper makes: the service itself, in the form of the
+// erasure worker's actor ("idp-cmi/erasure").
+const ReaperActor = "idp-cmi/sweeper"
+
+// pendingExpiredSQL is the predicate of the rule (ADR-0001 D95) over knowledge_documents d, with $1 the ttl as an interval: the
+// version is pending, not under erasure, and nothing has happened to it since now() - ttl. What happened is the later of its creation
+// and its jobs' creation (the original was stored: that is when a job is queued) and end; a running job whose lease has not lapsed
+// is happening now, whatever the times say. The database's clock only.
+const pendingExpiredSQL = `d.status = 'pending' AND d.erasure_id IS NULL AND d.created_at < now() - $1::interval
+	AND NOT EXISTS (SELECT 1 FROM knowledge_conversions j WHERE j.document_id = d.id AND (
+		j.created_at >= now() - $1::interval
+		OR j.finished_at >= now() - $1::interval
+		OR (j.state = 'running' AND j.lease_until > now())))`
+
+// ReapPending withdraws the versions that wait for their original and have seen no activity for ttl (ADR-0001 D95), at most
+// ReapBatch (or s.ReapBatchSize) a call, and returns how many. ttl <= 0 does nothing. It is the sweeper's, under its role, in one
+// transaction and with no call to anything outside the database:
+//   - the candidates are locked FOR UPDATE SKIP LOCKED: a version that a commit, an upload of its original or a retry holds is not
+//     waited for, it is left for the next tick; all of them take the version's row lock before they change anything;
+//   - the rule is judged again, in a new statement, over the rows now held, so that what was committed between the first look and
+//     the lock is seen;
+//   - each is withdrawn by the same core as a member's withdrawal (withdrawVersion), which names status = 'pending' itself.
+func (s *Store) ReapPending(ctx context.Context, ttl time.Duration) (int, error) {
+	if ttl <= 0 {
+		return 0, nil
+	}
+	limit := ReapBatch
+	if s.ReapBatchSize > 0 {
+		limit = s.ReapBatchSize
+	}
+	iv := fmt.Sprintf("%d milliseconds", ttl.Milliseconds())
+	n := 0
+	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+		n = 0
+		if _, err := tx.Exec(ctx, `SELECT set_config('app.role', 'sweeper', true)`); err != nil {
+			return err
+		}
+		locked, err := tx.Query(ctx, `SELECT d.id::text FROM knowledge_documents d WHERE `+pendingExpiredSQL+` ORDER BY d.created_at, d.id LIMIT $2 FOR UPDATE OF d SKIP LOCKED`, iv, limit)
+		if err != nil {
+			return err
+		}
+		var ids []string
+		for locked.Next() {
+			var id string
+			if err := locked.Scan(&id); err != nil {
+				locked.Close()
+				return err
+			}
+			ids = append(ids, id)
+		}
+		locked.Close()
+		if err := locked.Err(); err != nil || len(ids) == 0 {
+			return err
+		}
+		held, err := tx.Query(ctx, `SELECT d.id::text, d.tenant_id::text FROM knowledge_documents d WHERE d.id = ANY($2::uuid[]) AND `+pendingExpiredSQL+` ORDER BY d.created_at, d.id`, iv, ids)
+		if err != nil {
+			return err
+		}
+		type victim struct{ id, tenant string }
+		var victims []victim
+		for held.Next() {
+			var v victim
+			if err := held.Scan(&v.id, &v.tenant); err != nil {
+				held.Close()
+				return err
+			}
+			victims = append(victims, v)
+		}
+		held.Close()
+		if err := held.Err(); err != nil {
+			return err
+		}
+		for _, v := range victims {
+			// the tenant of the row, for the audit and the alias delete, which the tenant's policy guards
+			if _, err := tx.Exec(ctx, `SELECT set_config('app.tenant_id', $1, true)`, v.tenant); err != nil {
+				return err
+			}
+			if ok, err := withdrawVersion(ctx, tx, v.id, ReaperActor, "pending_expired", 0, []string{"pending"}); err != nil {
+				return err
+			} else if !ok {
+				continue
+			}
+			if err := Audit(ctx, tx, v.tenant, ReaperActor, "knowledge.revoke", v.id, map[string]any{"reason": "pending_expired"}); err != nil {
+				return err
+			}
+			n++
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 // auditPackageRead records that an administrator read or verified a package somebody else requested (ADR-0001 D78): the one

@@ -515,17 +515,11 @@ func auditPersonalBase(ctx context.Context, tx pgx.Tx, tenant string, v Visibili
 // revoke withdraws a document: it leaves retrieval, packages citing it read as stale (D6). A stale If-Match
 // is a conflict, on every path (D19).
 func revokeDocument(ctx context.Context, tx pgx.Tx, id, by, reason string, ifMatch int) error {
-	tag, err := tx.Exec(ctx, `UPDATE knowledge_documents SET status = 'revoked', revoked_at = now(), revoked_by = $2, revoked_reason = $3, revision = revision + 1
-		WHERE id = $1 AND status IN ('active', 'superseded', 'pending', 'duplicate') AND ($4 = 0 OR revision = $4)`, id, by, reason, ifMatch)
+	ok, err := withdrawVersion(ctx, tx, id, by, reason, ifMatch, []string{"active", "superseded", "pending", "duplicate"})
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() > 0 { // withdrawing a duplicate version takes its alias away (D81)
-		if _, err := tx.Exec(ctx, `DELETE FROM knowledge_aliases WHERE duplicate_document_id = $1`, id); err != nil {
-			return err
-		}
-	}
-	if tag.RowsAffected() == 0 {
+	if !ok {
 		if ifMatch != 0 {
 			var current int
 			var status string
@@ -536,6 +530,23 @@ func revokeDocument(ctx context.Context, tx pgx.Tx, id, by, reason string, ifMat
 		return fail("NOT_FOUND", "no revocable document %s", id)
 	}
 	return nil
+}
+
+// withdrawVersion is the one state change behind every withdrawal, a member's and the sweeper's (ADR-0001 D95): the version leaves the
+// statuses it is allowed to leave (from) for revoked, with who and why, and a duplicate version's aliases go with it (D81). It reports
+// whether a row changed; ifMatch is 0 for no check. The caller has authorised it, and audits it.
+func withdrawVersion(ctx context.Context, tx pgx.Tx, id, by, reason string, ifMatch int, from []string) (bool, error) {
+	tag, err := tx.Exec(ctx, `UPDATE knowledge_documents SET status = 'revoked', revoked_at = now(), revoked_by = $2, revoked_reason = $3, revision = revision + 1
+		WHERE id = $1 AND status = ANY($5::text[]) AND ($4 = 0 OR revision = $4)`, id, by, reason, ifMatch, from)
+	if err != nil {
+		return false, err
+	}
+	if tag.RowsAffected() > 0 { // withdrawing a duplicate version takes its alias away (D81)
+		if _, err := tx.Exec(ctx, `DELETE FROM knowledge_aliases WHERE duplicate_document_id = $1`, id); err != nil {
+			return false, err
+		}
+	}
+	return tag.RowsAffected() > 0, nil
 }
 
 // RevokeDocument withdraws a document (administrators).

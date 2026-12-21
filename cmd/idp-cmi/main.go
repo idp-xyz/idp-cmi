@@ -275,6 +275,12 @@ func serve(log *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("IDP_CMI_SWEEP: %w", err)
 	}
+	cfg, err := config.Load(env("IDP_CMI_CONFIG", ""))
+	if err != nil {
+		return fmt.Errorf("IDP_CMI_CONFIG: %w", err)
+	}
+	pendingTTL := cfg.PendingTTLValue() // ADR-0001 D95: versions that wait for their original and see nothing for this long are withdrawn
+	expired := metrics.Counter("idp_cmi_pending_expired_total", "Versions waiting for their original that were withdrawn after pendingTTL without activity.")
 	if sweep > 0 {
 		go func() {
 			t := time.NewTicker(sweep)
@@ -289,13 +295,15 @@ func serve(log *slog.Logger) error {
 					} else if n > 0 {
 						log.Info("expired content", "rows", n)
 					}
+					if n, err := store.ReapPending(ctx, pendingTTL); err != nil && ctx.Err() == nil {
+						log.Warn("withdrawing the versions that wait for their original failed", "error", err)
+					} else if n > 0 {
+						expired.Add(float64(n))
+						log.Info("withdrew versions that waited too long for their original", "versions", n)
+					}
 				}
 			}
 		}()
-	}
-	cfg, err := config.Load(env("IDP_CMI_CONFIG", ""))
-	if err != nil {
-		return fmt.Errorf("IDP_CMI_CONFIG: %w", err)
 	}
 	store.Log = log
 	if k := cfg.Knowledge; k != nil { // ADR-0001 D55, D56

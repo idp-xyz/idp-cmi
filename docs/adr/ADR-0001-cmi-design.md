@@ -1348,3 +1348,38 @@ R04、R05 在评测测试（`TestRetrievalOnTheLargeSet`、`TestRetrievalOnTheHe
 **D93：R703 到 R707**（`tests/integration/embed_vectors_test.go`），2026-12-09。先写测试：**R703 对着原来的回填红**（20 条新行，回填拿走 20 条、嵌 20 个文本，再加投影又 20 个）；R705 一开始就绿（换身份本来就重嵌，测试把它钉住）；R706、R707 对着当时的代码绿，所以用三处植入的错来证明它们能红：①一批整批写回之后把第一、第二个向量对调（`search.go` 的 `copy(vecs[from:to], got)` 之后）——48 个子测试红；②逐条发时把向量写到下一个下标（`vecs[i] = one[0]` 改成 `vecs[min(i+1, to-1)]`）——30 个子测试红；③回填写块时用 `vecs[i]` 而不是 `vecs[len(mem)+i]`（`embed.go`）——11 个子测试红，都是混合场景，只有记忆或只有块时下标相同、测不出，所以混合场景是必要的。每处还原后全绿。实现之后，**逐行删掉那一处控制**：R703（跳过未处理事件的条件换成恒假）红；R704（去掉“等待超过缓冲期”的条件，事件永远挡住行）红（“回填把事件卡住的行留下了”）。**其它已有测试随之改的**：许多测试在“没有嵌入器时写入、之后直接跑回填”，那些行都有未处理的投影事件，现在回填会让给投影，所以测试的环境把 `ProjectionGrace` 设成 -1（关闭），只有 R703、R704 用缺省值。**全套**：集成测试（PostgreSQL 17，一个容器，`-race`）通过，`go test -race ./...` 通过。**平台一侧**：嵌入镜像升到 TEI 1.10.1，配置里的身份加 `+tei1.10`，升级顺序与重嵌的耗时见平台 RUNBOOK（“嵌入服务升到 text-embeddings-inference 1.10.1”）；顺序是先换嵌入服务、后改 CMI 的身份，反过来会把 1.9.4 算的错向量标成新身份。
 
 **D94：R708、R709**（`tests/eval/smoke_test.go`），2026-12-10。R708（每一行都有向量）：把 `embedStored` 里的 `store.ProjectionGrace = -1` 注释掉，`TestSmokeMemoryVectorsAreStored` 红（“0 of 2018 active memory records hold a vector”），`TestSmokeHybridFindsWhatLexicalCannot` 红（0 of 2），还原后绿。R709（混合真的用了向量）：把替身的同义词表去掉，同一个小夹具红（混合什么也没找到），还原后绿。大集的冒烟测试在去掉 grace 之后仍绿，因为它的行在写入时就有向量，回填不起作用，符合预期。
+
+**D95：等原件的版本超期自动撤回（第 5 批）**，2026-12-21，**决策人委托维护方决定**。设计在平台仓库 `docs/adr/cmi-pending-ttl-design.md`。
+
+**为什么**：带 `awaitsOriginal` 写的版本从 `pending` 开始（D77），占一个文档名额和原件的字节（`usageOf` 把它与现行版本一起算，D64），而没有任何东西让它超期：转换失败只结束任务（D64），提交时配额不够是永久失败，转换关着时 PDF、Office 原件被拒而已排队的任务没有 worker，压缩包导入在“写版本”和“存原件”之间崩溃且任务不再恢复时留下没有原件的孤儿（D81）。唯一的出口是写入方或管理者撤回，或擦除。
+
+**规则**：一个 `pending` 版本，**最后一次活动**早于 `now() - pendingTTL`，**并且**没有一个转换任务处在 `running` 且租约未到期，就被撤回；版本在擦除中（`erasure_id` 不为空）的不动。时间只用数据库的 `now()`。“最后一次活动”是这几列里最晚的：版本的 `created_at`，它的转换任务的 `created_at` 与 `finished_at`。**数据里没有“原件存入的时间”这一列**，不新增：一个 `pending` 版本存进可转换的原件时必定排一个转换任务（`putOriginal`，转换关着则 `NOT_CONFIGURED`，文本原件存入即让版本生效），所以任务的创建时间就是原件存入的时间；手动重试（`RetryConversion`）也建新任务。没有把任务的 `updated_at` 算进去：它在插入时就等于 `created_at`，算进去会让“去掉原件存入时间”的移除行测不出来；领用与重试的间隔远小于一周，覆盖的是 `running` 与租约这一项。
+
+**配置** `knowledge.pendingTTL`：缺省 7 天；带单位（整天写 `7d`，其余按 `time.ParseDuration`，如 `36h`），1 小时到 90 天；字面的 `0` 关闭这条规则（缺省不是 0）。严格解析：`7`（没有单位）、`59m`、`91d`、`0s`、`0d`、`1d12h`、`""`、负数、拼写错都让服务拒绝启动。7 天远大于导入租约与转换的重试窗口（6 次尝试），给失败的转换留出手动重试的时间。
+
+**副作用与撤回完全相同**：撤回走成员撤回的同一个内部状态转换 `withdrawVersion`（`revokeDocument` 也调它，只多了成员的授权与 If-Match；清掉重复版本的别名也在里面），状态 `revoked`、`revoked_by = idp-cmi/sweeper`（沿用擦除 worker 的系统主体形式 `idp-cmi/erasure`）、`revoked_reason = pending_expired`，`revision` 加一。审计一条 `knowledge.revoke`，`reason: pending_expired`，主体 `idp-cmi/sweeper`。配额随之释放（`usageOf` 不再数它）。排队的任务被领用时以 “document changed” 失败（现有行为），已领用的任务提交时见到 `revoked` 返回 `ErrNotCommittable`，**撤回的版本不会被激活**。指标 `idp_cmi_pending_expired_total`；每轮有撤回时一行 INFO（`withdrew versions that waited too long for their original`，只写条数）。契约一字节未改（`api/contracts/*`、`api/openapi.yaml`）：`pending → revoked` 本来就存在，契约文字里 `pending` 没有写超时，只在 ADR 与平台 RUNBOOK 里写明。
+
+**在哪里跑**：`Sweep` 的同一个循环（`IDP_CMI_SWEEP`），每轮在 `Sweep` 之后调 `ReapPending`，用 `sweeper` 角色，一个事务，不碰库外的任何东西。`FOR UPDATE OF d SKIP LOCKED`，每轮最多 500 条（`ReapBatch`），被提交、存原件或重试锁着的行这一轮跳过；锁住之后用**新的一条语句**把规则对锁住的行再判一次，再逐行撤回，UPDATE 里硬写 `status = 'pending'`。所有写“活动”的路径（提交、存原件、重试）都先锁文档行，所以锁住之后没有活动能插进来。**迁移 0025**：部分索引 `(created_at) WHERE status = 'pending'`（普通的 CREATE INDEX，不改旧二进制的任何语句，可以在上一个发布还在服务时执行；建索引时 `knowledge_documents` 的写入阻塞几秒，与此前各个索引一样）。
+
+**`sweeper` 角色的权限（P5 的发现）**：此前 `sweeper_docs` 是 `FOR ALL USING (app.role = 'sweeper')`，没有检查：`sweeper` 对 `knowledge_documents` 能读、能改、能插任何一行任何一列。迁移 0025 把它收窄：读；改“现行或等原件的行”到“过期或撤回”的状态（`USING status IN ('active','pending')`、`WITH CHECK status IN ('expired','revoked')`），不能插；再加触发器 `knowledge_documents_sweeper_guard`（只对 `app.role = 'sweeper'` 触发）：只允许 `active → expired` 与 `pending → revoked`（且没有 `erasure_id`），除 `status`、`revision`、`revoked_*`（与触发器自己照管的 `in_force_since`）外任何列不得变。RLS 的 `WITH CHECK` 看不到旧行，所以“哪一个状态到哪一个状态”只能由触发器守。`knowledge_conversions` 给 `sweeper` 一个只读策略（看有没有在跑的任务）。上一个发布的 `Sweep`（`active → expired`，只改 `status` 与 `revision`）仍被允许。**没有改的**：`memory_records` 与 `idempotency_keys` 的 `sweeper` 策略原样（不在这一批）。
+
+**攻击表（先写测试、先跑红，再写实现）**：
+
+| # | 竞态 / 失误 | 防线 | 测试 |
+|---|---|---|---|
+| P1 | 清理与提交、存原件同时 | 两边锁同一行；清理 `SKIP LOCKED`，锁后再判，UPDATE 只改 `pending`；提交见到 `revoked` 返回 `ErrNotCommittable`（`conversions.go` 的状态检查） | `TestACommitAndTheReaperNeverBothWin`（两个连接、持锁的事务与清理交错，用 `pg_stat_activity` 看清理是否在等锁，不睡等；两个子测试：提交使版本生效、存原件排了任务）；`TestAConversionNeverActivatesAVersionTheReaperWithdrew`（先撤回，后提交） |
+| P2 | 原件刚到，清理用旧的创建时间 | “最后一次活动”含任务的创建与结束 | `TestAVersionWhoseOriginalJustArrivedIsKept`、`TestAVersionWhoseJobJustFailedIsKept` |
+| P3 | 转换在跑，只是慢 | `running` 且租约有效的任务不撤；租约过了就不保护 | `TestAVersionBeingConvertedIsKept` |
+| P4 | 谓词写错，批量撤回现行文档 | 硬写 `status = 'pending'`；触发器再拦一层 | `TestTheReaperTouchesOnlyExpiredPendingVersions`（现行、被取代、重复、过期、已撤回、擦除中的等原件的版本，一个不动，包括 `revision`；审计与 `revoked_*` 的值） |
+| P5 | `sweeper` 角色太宽 | 上一节 | `TestTheSweeperRoleCannotChangeAnythingElse`（别的状态、别的列、改租户、清擦除标记、插入、改转换任务都失败；允许的两种与读任务成功） |
+| P6 | 配置越界、拼写错 | 严格解析 | `TestPendingTTLIsParsedStrictly` |
+| P7 | 擦除进行中 | 谓词含 `erasure_id IS NULL`，触发器再拦 | P4 的表里一行 |
+| P8 | 导入恢复时找到被撤回的孤儿 | `findOrphan` 只看 `pending`、`active`，撤回的不会被当成“自己写过的版本”，恢复时写新版本 | `TestAnImportThatResumesAfterTheReaperWritesANewVersion` |
+| P9 | 撤回之后同一个库还能写 | `usageOf` 不数 `revoked` | `TestTheQuotaIsFreedWhenAPendingVersionExpires` |
+| P10 | 每轮条数无界 | 500 条与 `SKIP LOCKED` | `TestTheReaperTakesAtMostABatch`（批大小可调到 2，断言常量是 500） |
+
+另有 `TestAZeroTTLWithdrawsNothing`（0 与负数什么也不做）与 `TestAWithdrawnPendingVersionKeepsItsOriginalAndItsJobEnds`（原件对象留着，排队的任务以失败结束）。
+
+**移除行（拿掉那一处控制，看到红，还原）**：① 去掉 `status = 'pending'`（选择与 UPDATE 两处）：`TestTheReaperTouchesOnlyExpiredPendingVersions` 红（现行版本被改，触发器以 `the sweeper may only expire an active version or withdraw a pending one (active -> revoked)` 拒绝；没有触发器时这就是静默的批量撤回）。② 去掉对 `running` 任务的保护：`TestAVersionBeingConvertedIsKept` 红（“a running job with a live lease keeps the version: 1, revoked”）。③ 去掉任务的创建时间：`TestAVersionWhoseOriginalJustArrivedIsKept` 红（“got 2”）与存原件子测试红。④ 去掉 `FOR UPDATE SKIP LOCKED` 与锁后的再判（先查后改）：`TestACommitAndTheReaperNeverBothWin` 两个子测试红（“the reaper waited for the row lock”）；存原件的子测试里版本被撤回（“status revoked, wanted pending”）。提交使版本生效的子测试在这一行只红在“等了锁”，因为 UPDATE 里硬写的 `pending` 兜住了结果：三层防线（锁、再判、`pending`）各自独立，这一行只拿掉前两层。
+
+**残余**：原件对象不删（同 D54，对象只在擦除时清除；撤回后删对象另议）；不通知上传者（以后随 KB11 的报告）；`duplicate` 等其他状态不在这一批；7 天内一直有活动（比如每隔几天手动重试）的版本不会被撤回，这是有意的；`memory_records` 的 `sweeper` 策略仍是 `FOR ALL`（不属于这一批）。

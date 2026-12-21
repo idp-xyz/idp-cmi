@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -45,6 +47,46 @@ type Knowledge struct {
 	TransferTimeout time.Duration `yaml:"transferTimeout"`
 	// Conversion turns the PDF and Office originals into text in a dedicated sandbox instance (ADR-0001 D61 to D70). Off when absent.
 	Conversion *Conversion `yaml:"conversion"`
+	// PendingTTL is how long a version that waits for its original may see no activity before it is withdrawn (ADR-0001 D95).
+	PendingTTL *string `yaml:"pendingTTL"`
+}
+
+// DefaultPendingTTL is the pendingTTL when the file does not name one.
+const DefaultPendingTTL = 7 * 24 * time.Hour
+
+// PendingTTLValue is the effective pendingTTL: 7 days when unset, 0 when the rule is switched off. Load has checked it.
+func (f *File) PendingTTLValue() time.Duration {
+	if f == nil || f.Knowledge == nil || f.Knowledge.PendingTTL == nil {
+		return DefaultPendingTTL
+	}
+	d, _ := ParsePendingTTL(*f.Knowledge.PendingTTL)
+	return d
+}
+
+var wholeDaysRE = regexp.MustCompile(`^[0-9]{1,4}d$`)
+
+// ParsePendingTTL reads a pendingTTL strictly: a duration with a unit (a whole number of days with the suffix d, or what
+// time.ParseDuration reads), from 1 hour to 90 days; the single character 0 switches the rule off. A bare number, a unit-less
+// value, "0s" and "0d" are refused, so that a typo does not turn the rule off or make it a minute long.
+func ParsePendingTTL(v string) (time.Duration, error) {
+	const lo, hi = time.Hour, 90 * 24 * time.Hour
+	if v == "0" {
+		return 0, nil
+	}
+	var d time.Duration
+	if wholeDaysRE.MatchString(v) {
+		n, _ := strconv.Atoi(strings.TrimSuffix(v, "d"))
+		d = time.Duration(n) * 24 * time.Hour
+	} else {
+		var err error
+		if d, err = time.ParseDuration(v); err != nil || strings.TrimSpace(v) != v {
+			return 0, fmt.Errorf("pendingTTL %q: want a duration with a unit (1h to 90d, e.g. 7d or 36h), or 0 to switch the rule off", v)
+		}
+	}
+	if d < lo || d > hi {
+		return 0, fmt.Errorf("pendingTTL %q is outside 1h to 90d (0 switches the rule off)", v)
+	}
+	return d, nil
 }
 
 // Conversion holds the settings of the conversion of originals (section knowledge.conversion). It needs the original store
@@ -226,6 +268,11 @@ func Load(path string) (*File, error) {
 		}
 		if k.MaxInFlightUploadBytes != nil && *k.MaxInFlightUploadBytes < 0 {
 			return nil, errors.New("knowledge: maxInFlightUploadBytes must not be negative")
+		}
+	}
+	if k := f.Knowledge; k != nil && k.PendingTTL != nil {
+		if _, err := ParsePendingTTL(*k.PendingTTL); err != nil {
+			return nil, fmt.Errorf("knowledge: %w", err)
 		}
 	}
 	if k := f.Knowledge; k != nil && k.Conversion != nil {

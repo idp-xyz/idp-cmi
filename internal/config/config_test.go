@@ -190,3 +190,48 @@ func TestMaxMemoryTokensDefaultsAndIsRangeChecked(t *testing.T) {
 		}
 	}
 }
+
+func pendingTTLFile(t *testing.T, line string) (*File, error) {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "cmi.yaml")
+	body := "knowledge:\n  indexContext: false\n"
+	if line != "" {
+		body += "  " + line + "\n"
+	}
+	_ = os.WriteFile(p, []byte(body), 0o600)
+	return Load(p)
+}
+
+// P6: the unit is spelled out, the range is 1 hour to 90 days, 0 switches the rule off, and the default is 7 days.
+func TestPendingTTLIsParsedStrictly(t *testing.T) {
+	for line, want := range map[string]time.Duration{
+		"": 7 * 24 * time.Hour, "pendingTTL: 7d": 7 * 24 * time.Hour, "pendingTTL: 90d": 90 * 24 * time.Hour, "pendingTTL: 1h": time.Hour,
+		"pendingTTL: 36h": 36 * time.Hour, "pendingTTL: 0": 0, "pendingTTL: 30d": 30 * 24 * time.Hour,
+	} {
+		f, err := pendingTTLFile(t, line)
+		if err != nil {
+			t.Errorf("%q: %v", line, err)
+			continue
+		}
+		if got := f.PendingTTLValue(); got != want {
+			t.Errorf("%q: got %v, want %v", line, got, want)
+		}
+	}
+	for _, line := range []string{
+		"pendingTTL: 7", "pendingTTL: 59m", "pendingTTL: 91d", "pendingTTL: 2160h1s", "pendingTTL: -7d", "pendingTTL: -1h", "pendingTTL: \"\"", "pendingTTL: 7days",
+		"pendingTTL: seven", "pendingTTL: 1.5d", "pendingTTL: 0d", "pendingTTL: 0s", "pendingTTL: 1d12h", "pendingTTL: 7D", "pendingTTL: 3600", "pendingTTL: true", "pendingTTL: 1e3h", "pendingTTL: ' 7d'",
+	} {
+		if _, err := pendingTTLFile(t, line); err == nil {
+			t.Errorf("%q was accepted", line)
+		}
+	}
+	// no knowledge section at all: the default
+	p := filepath.Join(t.TempDir(), "cmi.yaml")
+	_ = os.WriteFile(p, []byte("limits:\n  writesPerMinute: 5\n"), 0o600)
+	if f, err := Load(p); err != nil || f.PendingTTLValue() != 7*24*time.Hour {
+		t.Fatalf("%v %v", f, err)
+	}
+	if (&File{}).PendingTTLValue() != 7*24*time.Hour {
+		t.Fatal("no file, the default")
+	}
+}
