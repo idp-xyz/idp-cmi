@@ -1,10 +1,12 @@
 package observability
 
 import (
+	"context"
 	"fmt"
+	"maps"
 	"math"
+	"net"
 	"net/http"
-	"os"
 	"runtime"
 	"sort"
 	"strconv"
@@ -177,7 +179,7 @@ func fmtFloat(v float64) string {
 // Write renders the exposition.
 func (m *Metrics) Write(w *strings.Builder) {
 	m.mu.Lock()
-	counters, hists, gauges := m.counters, m.histograms, m.gauges
+	counters, hists, gauges := maps.Clone(m.counters), maps.Clone(m.histograms), maps.Clone(m.gauges) // a scrape may come while a start still registers
 	m.mu.Unlock()
 	names := make([]string, 0, len(counters)+len(hists)+len(gauges))
 	for n := range counters {
@@ -265,20 +267,33 @@ func HTTPMetrics(m *Metrics, prefix string, next http.Handler) http.Handler {
 	})
 }
 
-// ServeMetrics starts a listener for /metrics (and /healthz) on addr; "" disables it.
-func ServeMetrics(addr string, m *Metrics, log interface{ Info(string, ...any) }) *http.Server {
-	if addr == "" {
-		return nil
+// ServeMetrics listens on addr and serves /metrics, /healthz (the process answers) and /readyz (ready answers nil: the database is
+// there). The server's Addr is the address it was given (addr may ask for port 0). It is bound before it returns, so a caller that depends on the listener can refuse to start; the channel then gives
+// the error that ends the serving, if one does. The caller decides what an empty address means.
+func ServeMetrics(addr string, m *Metrics, ready func(context.Context) error, log interface{ Info(string, ...any) }) (*http.Server, <-chan error, error) {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, nil, err
 	}
 	mux := http.NewServeMux()
 	mux.Handle("GET /metrics", m.Handler())
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok\n")) })
-	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
+		if err := ready(ctx); err != nil {
+			http.Error(w, "not ready", http.StatusServiceUnavailable) // no detail on this port; idp_cmi_db_up says the same
+			return
+		}
+		_, _ = w.Write([]byte("ok\n"))
+	})
+	srv := &http.Server{Addr: ln.Addr().String(), Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	stopped := make(chan error, 1)
 	go func() {
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			fmt.Fprintf(os.Stderr, "metrics listener: %v\n", err)
+		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+			stopped <- err
 		}
 	}()
 	log.Info("metrics listening", "addr", addr)
-	return srv
+	return srv, stopped, nil
 }

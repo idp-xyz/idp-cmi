@@ -97,6 +97,31 @@ type Erasure struct {
 	UpdatedAt      time.Time         `json:"updatedAt"`
 
 	subject string // the subject of a subject erasure, until it is verified; the purge selects by it
+
+	// the domain that could not be done because the object store is away, and since when (zero: not waiting)
+	waitingDomain string
+	waitingSince  time.Time
+}
+
+// storedDomain is a Domain as the row keeps it: with the time since which the erasure has been waiting for the object store there. The
+// interface does not show it; WaitingErasures counts it.
+type storedDomain struct {
+	Domain
+	WaitingSince time.Time `json:"waitingSince,omitzero"`
+}
+
+// storedDomains is what the row's domains column holds.
+func (e *Erasure) storedDomains() []byte {
+	m := make(map[string]storedDomain, len(e.Domains))
+	for k, d := range e.Domains {
+		m[k] = storedDomain{Domain: d}
+	}
+	if d, ok := m[e.waitingDomain]; ok {
+		d.WaitingSince = e.waitingSince
+		m[e.waitingDomain] = d
+	}
+	raw, _ := json.Marshal(m)
+	return raw
 }
 
 const erasureCols = `id::text, requested_by, coalesce(approved_by, ''), coalesce(reason_sha256, ''), selector, subject_hmac IS NOT NULL, coalesce(subject_plain, ''), record_ids::text[], document_ids::text[], status, domains, attempts, created_at, updated_at`
@@ -112,7 +137,14 @@ func scanErasure(row pgx.Row) (*Erasure, error) {
 	}
 	_ = json.Unmarshal(sel, &e.Selector)
 	e.Domains = map[string]Domain{}
-	_ = json.Unmarshal(dom, &e.Domains)
+	var stored map[string]storedDomain
+	_ = json.Unmarshal(dom, &stored)
+	for k, d := range stored {
+		e.Domains[k] = d.Domain
+		if !d.WaitingSince.IsZero() {
+			e.waitingDomain, e.waitingSince = k, d.WaitingSince
+		}
+	}
 	for _, d := range Domains {
 		if _, ok := e.Domains[d]; !ok {
 			e.Domains[d] = Domain{Status: "pending"}
@@ -680,7 +712,7 @@ func (s *Store) purgeOne(ctx context.Context, tenant, id string, maxAttempts int
 	failed, transient := false, false
 	var cause error
 	saveDomains := func() (lost bool, err error) {
-		raw, _ := json.Marshal(e.Domains)
+		raw := e.storedDomains()
 		err = s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
 			tag, err := tx.Exec(ctx, `UPDATE erasures SET domains = $2, lease_until = now() + $4::bigint * interval '1 microsecond', updated_at = now() WHERE id = $1 AND lease_token = $3::uuid AND status = 'running'`,
 				id, raw, token, s.erasureLease().Microseconds())
@@ -707,6 +739,14 @@ func (s *Store) purgeOne(ctx context.Context, tenant, id string, maxAttempts int
 		if derr != nil {
 			d = Domain{Status: "failed", At: s.now().UTC(), Error: derr.Error()}
 			failed, transient, cause = true, blob.Transient(derr), derr
+		}
+		switch {
+		case !transient:
+			e.waitingDomain, e.waitingSince = "", time.Time{}
+		case e.waitingSince.IsZero():
+			e.waitingDomain, e.waitingSince = domain, time.Now().UTC()
+		default: // it was waiting already: the time goes on
+			e.waitingDomain = domain
 		}
 		e.Domains[domain] = d
 		if lost, err := saveDomains(); err != nil {
@@ -756,12 +796,11 @@ func (s *Store) purgeOne(ctx context.Context, tenant, id string, maxAttempts int
 		}
 	}
 	if transient {
-		s.noteWaiting(id, cause)
+		s.warnWaiting(id, e.waitingSince, cause)
 		// the object store is away or overloaded: that is not a failed attempt. The erasure goes back to pending and the worker tries again on
 		// its next round - however long the store is away (D54)
 		return true, release(ctx)
 	}
-	s.noteNotWaiting(id)
 	return true, finish(ctx, func(tx pgx.Tx, n int) error {
 		if !failed && e.subject != "" {
 			// "verified" means none of the subject's content is left. A memory or a personal document that came while the purge ran (a write

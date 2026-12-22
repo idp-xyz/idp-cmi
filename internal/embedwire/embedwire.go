@@ -24,10 +24,13 @@ type Options struct {
 	Store   *postgres.Store // keeps the probe's reference vector; nil: the documents endpoint is asked at every probe
 	Metrics *observability.Metrics
 	Log     *slog.Logger
+	// DocumentsOnly is for a process that answers no queries (the worker): no query embedder, no probe, and no metric that would say
+	// something about queries there (a query endpoint for ever pending, a last success that never comes).
+	DocumentsOnly bool
 }
 
-// Result is what the service wires in: Documents is the store's embedder, Queries the resolver's, Guard the probe (nil
-// when queries use the main endpoint).
+// Result is what the service wires in: Documents is the store's embedder, Queries the resolver's (nil with DocumentsOnly), Guard the
+// probe (nil when queries use the main endpoint).
 type Result struct {
 	Documents embedding.Asymmetric
 	Queries   embedding.Embedder
@@ -48,10 +51,11 @@ func Build(o Options) *Result {
 	failures := m.Counter("idp_cmi_embed_failures_total", FailuresHelp, "kind", "role")
 	seen := &embedding.Seen{}
 	m.GaugeFunc("idp_cmi_embedding_last_success_timestamp_seconds", "Unix time of the last successful embedding request, by role (0: none since the start). Alert on time() minus this.", []string{"role"}, func() []observability.LabeledValue {
-		return []observability.LabeledValue{
-			{Labels: []string{embedding.RoleDocuments}, Value: seen.Unix(embedding.RoleDocuments)},
-			{Labels: []string{embedding.RoleQuery}, Value: seen.Unix(embedding.RoleQuery)},
+		out := []observability.LabeledValue{{Labels: []string{embedding.RoleDocuments}, Value: seen.Unix(embedding.RoleDocuments)}}
+		if !o.DocumentsOnly {
+			out = append(out, observability.LabeledValue{Labels: []string{embedding.RoleQuery}, Value: seen.Unix(embedding.RoleQuery)})
 		}
+		return out
 	})
 	count := func(role, outcome string) { requests.Inc(role, outcome) }
 	// Whole-request failures are counted once per request, here. For documents the store counts what it knows per chunk
@@ -64,6 +68,9 @@ func Build(o Options) *Result {
 	}
 	r := &Result{Seen: seen, Failure: func(kind string) { failures.Inc(kind, embedding.RoleDocuments) }}
 	r.Documents = embedding.Asymmetric{Base: embedding.Counted{Base: o.Main, Role: embedding.RoleDocuments, On: count, OnFailure: onFailure, Seen: seen}, QueryPrefix: e.QueryPrefix, DocumentPrefix: e.DocumentPrefix}
+	if o.DocumentsOnly {
+		return r
+	}
 	if o.Query == nil {
 		r.Queries = embedding.Asymmetric{Base: embedding.Counted{Base: o.Main, Role: embedding.RoleQuery, On: count, OnFailure: onFailure, Seen: seen}, QueryPrefix: e.QueryPrefix, DocumentPrefix: e.DocumentPrefix}.Queries()
 		return r

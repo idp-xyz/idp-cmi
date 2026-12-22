@@ -30,6 +30,7 @@ import (
 	"idp-cmi/internal/ingest"
 	"idp-cmi/internal/observability"
 	"idp-cmi/internal/pdp"
+	"idp-cmi/internal/storemetrics"
 	"idp-cmi/internal/transport"
 )
 
@@ -420,7 +421,9 @@ func (a *API) Handler() http.Handler {
 	if a.Metrics != nil {
 		a.resolves = a.Metrics.Counter("idp_cmi_resolves_total", "Context resolutions by outcome.", "outcome")
 		a.writes = a.Metrics.Counter("idp_cmi_memory_writes_total", "Memory writes by outcome (stored, flagged, quota, rate_limited, rejected).", "outcome")
-		a.registerGauges()
+		if a.Store != nil { // the service has registered them already, whatever its form (cmd/idp-cmi); the same again changes nothing
+			storemetrics.Register(a.Metrics, a.Store)
+		}
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok\n")) })

@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"sync"
@@ -11,8 +10,6 @@ import (
 	"idp-cmi/adapters/store/postgres"
 	"idp-cmi/internal/authorization"
 	"idp-cmi/internal/cmi"
-	"idp-cmi/internal/embedwire"
-	"idp-cmi/internal/observability"
 	"idp-cmi/internal/transport"
 )
 
@@ -180,59 +177,6 @@ func (a *API) countWrite(out *cmi.MemoryRecord, err error) {
 	default:
 		a.count("stored")
 	}
-}
-
-// registerGauges exposes the projection backlog and the connection pool. The backlog query runs at
-// scrape time with a short timeout; a failed query reports nothing rather than a wrong zero.
-func (a *API) registerGauges() {
-	if a.Store == nil {
-		return
-	}
-	embedFailures := a.Metrics.Counter("idp_cmi_embed_failures_total", embedwire.FailuresHelp, "kind", "role")
-	a.Store.OnEmbedFailure = func(kind string) { embedFailures.Inc(kind, "documents") }
-	probeFailures := a.Metrics.Counter("idp_cmi_embed_probe_failures_total", "Probe texts the embedding endpoint refused (by role): the endpoint is failing, or the probe text is refused by its configuration.", "role")
-	a.Store.OnProbeFailure = func() { probeFailures.Inc("documents") }
-	a.Metrics.GaugeFunc("idp_cmi_erasures_waiting_for_store", "Erasures held up because the object store of the originals cannot be reached.", nil, func() []observability.LabeledValue {
-		n, _ := a.Store.WaitingErasures()
-		return []observability.LabeledValue{{Value: float64(n)}}
-	})
-	a.Metrics.GaugeFunc("idp_cmi_erasures_waiting_oldest_seconds", "How long the longest-waiting such erasure has been waiting (0 when none).", nil, func() []observability.LabeledValue {
-		_, age := a.Store.WaitingErasures()
-		return []observability.LabeledValue{{Value: age}}
-	})
-	a.Metrics.GaugeFunc("idp_cmi_projection_pending", "Embedding projection events not yet processed (all tenants).", nil, func() []observability.LabeledValue {
-		n, _, err := a.projection()
-		if err != nil {
-			return nil
-		}
-		return []observability.LabeledValue{{Value: float64(n)}}
-	})
-	a.Metrics.GaugeFunc("idp_cmi_projection_oldest_age_seconds", "Age of the oldest unprocessed projection event (0 when none).", nil, func() []observability.LabeledValue {
-		_, age, err := a.projection()
-		if err != nil {
-			return nil
-		}
-		return []observability.LabeledValue{{Value: age}}
-	})
-	a.Metrics.GaugeFunc("idp_cmi_db_up", "1 when the database answers, 0 when it does not.", nil, func() []observability.LabeledValue {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		if a.Store.Pool.Ping(ctx) != nil {
-			return []observability.LabeledValue{{Value: 0}}
-		}
-		return []observability.LabeledValue{{Value: 1}}
-	})
-}
-
-var errNoStore = errors.New("no store")
-
-func (a *API) projection() (int, float64, error) {
-	if a.Store == nil {
-		return 0, 0, errNoStore
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	return a.Store.ProjectionTotals(ctx)
 }
 
 // DefaultImportBytesInFlight bounds the bytes of import archives being received at once (D81), separately from the originals'.

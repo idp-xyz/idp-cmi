@@ -83,8 +83,8 @@ type Store struct {
 
 	vec vectorState
 
-	waitMu  sync.Mutex
-	waiting map[string]*waitingErasure // erasures held up by an object store that cannot be reached (D54)
+	warnMu sync.Mutex
+	warned map[string]time.Time // when this process last warned that an erasure waits for the object store (D54)
 }
 
 // Open connects as the service role and verifies that RLS applies to it.
@@ -369,47 +369,58 @@ func isRLSViolation(err error) bool {
 	return errors.As(err, &pgErr) && pgErr.Code == "42501"
 }
 
-type waitingErasure struct {
-	since, warned time.Time
-}
-
-// noteWaiting records that an erasure could not finish because the object store is away, and warns - at most once a minute for
-// each erasure - how long it has been waiting.
-func (s *Store) noteWaiting(id string, cause error) {
-	s.waitMu.Lock()
-	defer s.waitMu.Unlock()
-	if s.waiting == nil {
-		s.waiting = map[string]*waitingErasure{}
-	}
-	w := s.waiting[id]
+// warnWaiting warns that an erasure could not finish because the object store is away, and how long it has been waiting: at most once
+// a minute for each erasure from this process. Whether an erasure waits, and since when, is in the database (WaitingErasures); this
+// map only spaces out the log lines, so an entry older than a minute says nothing and is dropped.
+func (s *Store) warnWaiting(id string, since time.Time, cause error) {
 	now := time.Now()
-	if w == nil {
-		w = &waitingErasure{since: now}
-		s.waiting[id] = w
-	}
-	if now.Sub(w.warned) >= time.Minute {
-		w.warned = now
-		if s.Log != nil {
-			s.Log.Warn("an erasure is waiting for the object store", "erasure", id, "waiting", now.Sub(w.since).Round(time.Second).String(), "cause", cause)
+	s.warnMu.Lock()
+	defer s.warnMu.Unlock()
+	for k, at := range s.warned {
+		if now.Sub(at) >= time.Minute {
+			delete(s.warned, k)
 		}
 	}
+	if _, recent := s.warned[id]; recent {
+		return
+	}
+	if s.warned == nil {
+		s.warned = map[string]time.Time{}
+	}
+	s.warned[id] = now
+	if s.Log != nil {
+		s.Log.Warn("an erasure is waiting for the object store", "erasure", id, "waiting", now.Sub(since).Round(time.Second).String(), "cause", cause)
+	}
 }
 
-func (s *Store) noteNotWaiting(id string) {
-	s.waitMu.Lock()
-	defer s.waitMu.Unlock()
-	delete(s.waiting, id)
-}
-
-// WaitingErasures is how many erasures are held up by the object store being away, and for how many seconds the longest has been.
+// WaitingErasures is how many erasures of all tenants are held up by the object store being away, and for how many seconds the longest
+// has been. It is read from the database (the mark purgeOne leaves with the failed domain, storedDomain), so every process gives the
+// same answer, whichever of them tried last; n is negative when the database did not answer.
 func (s *Store) WaitingErasures() (n int, oldestSeconds float64) {
-	s.waitMu.Lock()
-	defer s.waitMu.Unlock()
-	for _, w := range s.waiting {
-		n++
-		if d := time.Since(w.since).Seconds(); d > oldestSeconds {
-			oldestSeconds = d
-		}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	tenants, err := s.ListTenants(ctx)
+	if err != nil {
+		return -1, 0
+	}
+	// erasures has only the tenant's own policy, so each tenant is bound in turn; one batch, so the round trips do not grow with them
+	b := &pgx.Batch{}
+	for _, t := range tenants {
+		b.Queue(`SELECT set_config('app.tenant_id', $1, true)`, t)
+		b.Queue(`SELECT count(*), coalesce(extract(epoch FROM now() - min(since)), 0)::float8 FROM (
+			SELECT (SELECT min((d.value ->> 'waitingSince')::timestamptz) FROM jsonb_each(domains) d) AS since
+			FROM erasures WHERE status IN ('pending', 'running')) w WHERE since IS NOT NULL`).QueryRow(func(row pgx.Row) error {
+			var k int
+			var age float64
+			if err := row.Scan(&k, &age); err != nil {
+				return err
+			}
+			n, oldestSeconds = n+k, max(oldestSeconds, age)
+			return nil
+		})
+	}
+	if err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error { return tx.SendBatch(ctx, b).Close() }); err != nil {
+		return -1, 0
 	}
 	return n, oldestSeconds
 }

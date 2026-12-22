@@ -23,6 +23,8 @@ The objectives are starting values chosen without production traffic; revisit th
 | `idp_cmi_memory_writes_total{outcome}` | `stored`, `flagged` (stored but quarantined by the injection scan), `rejected` (invalid, unregistered source, ceiling), `quota`, `rate_limited` |
 | `idp_cmi_projection_pending`, `idp_cmi_projection_oldest_age_seconds` | embedding outbox backlog across tenants |
 | `idp_cmi_db_up` | 1 when the replica can reach PostgreSQL |
+| `idp_cmi_run_form{form}` | 1, labelled `serve`, `api` or `worker` (ADR-0001 D97): says which form is missing when `idp_cmi_db_up` of another one still answers |
+| `idp_cmi_erasures_waiting_for_store`, `idp_cmi_erasures_waiting_oldest_seconds` | erasures held up by the object store, all tenants, from the database: the same in every process, so take the max, not the sum |
 
 ## Not covered here
 

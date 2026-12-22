@@ -1,6 +1,9 @@
 // Command idp-cmi is the IDP CMI: Context, Memory & Knowledge Infrastructure (ADR-0001).
 //
-//	idp-cmi [serve]                          run the API and the expiry sweeper
+//	idp-cmi [serve]                          run the API and all background work in one process
+//	idp-cmi api                              run the API alone (ADR-0001 D97); a worker has to run beside it
+//	idp-cmi worker                           run the background work alone, with the ingest sandbox's file endpoint; no public listener.
+//	                                         /healthz and /readyz are on IDP_METRICS_LISTEN, which it requires
 //	idp-cmi migrate                          apply schema migrations (owner connection)
 //	idp-cmi vector-index DIMS                HNSW indexes for vectors of that size (pgvector; owner connection, concurrent)
 //	idp-cmi ensure-login USER                create/update a login role in idp_cmi_app; password from IDP_APP_DB_PASSWORD[_FILE]
@@ -41,7 +44,8 @@
 //	IDP_DEV_ALLOW_REMOTE         "true": allow dev-mode (HS256) tokens on a non-loopback listener (default: refused)
 //	IDP_CMI_TLS_CERT_FILE / IDP_CMI_TLS_KEY_FILE   serve HTTPS
 //	IDP_IDENTITY_CA_FILE         extra trusted CAs for the JWKS endpoint
-//	IDP_METRICS_LISTEN           serve Prometheus metrics (/metrics) on this address; off when unset
+//	IDP_METRICS_LISTEN           serve Prometheus metrics (/metrics), /healthz and /readyz on this address; off when unset, except that
+//	                             worker does not start without it
 //	IDP_LOG_LEVEL                debug | info | warn | error
 //	OTEL_EXPORTER_OTLP_ENDPOINT ...   OTLP/HTTP trace export (off without an endpoint)
 package main
@@ -78,6 +82,7 @@ import (
 	"idp-cmi/internal/observability"
 	"idp-cmi/internal/pdp"
 	"idp-cmi/internal/rerank"
+	"idp-cmi/internal/storemetrics"
 	"idp-cmi/internal/ticket"
 	"idp-cmi/internal/transport"
 	"idp-cmi/internal/workload"
@@ -117,8 +122,8 @@ func main() {
 	}
 	var err error
 	switch cmd {
-	case "serve":
-		err = serve(log)
+	case formServe.name, formAPI.name, formWorker.name: // forms.go
+		err = run(log, runForms[cmd])
 	case "migrate":
 		var applied []string
 		applied, err = postgres.Migrate(context.Background(), env("IDP_MIGRATION_DATABASE_URL", ""))
@@ -207,9 +212,57 @@ func writable(dir string) error {
 	return os.Remove(f.Name())
 }
 
-func serve(log *slog.Logger) error {
+// tokenVerifier is what the API authenticates its callers with.
+func tokenVerifier(log *slog.Logger) (*identity.Verifier, error) {
+	identityTLS, err := transport.ClientTLS(env("IDP_IDENTITY_CA_FILE", ""), "", "")
+	if err != nil {
+		return nil, fmt.Errorf("IDP_IDENTITY_CA_FILE: %w", err)
+	}
+	prof := profile()
+	switch {
+	case prof.JWKSURL != "":
+		if !strings.HasPrefix(prof.JWKSURL, "https://") && env("IDP_CMI_ALLOW_INSECURE_JWKS", "false") != "true" {
+			return nil, errors.New("IDP_CMI_JWKS_URL must be https:// (over plain http anyone on the path can supply the signing keys); IDP_CMI_ALLOW_INSECURE_JWKS=true accepts http for a development network")
+		}
+		return identity.NewVerifier(prof, &identity.JWKS{URL: prof.JWKSURL, HTTP: &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{Proxy: nil, TLSClientConfig: identityTLS}}, TTL: 10 * time.Minute, MinRefresh: 30 * time.Second}), nil
+	case devMode() && secret("IDP_DEV_SECRET") != "":
+		if host, _, herr := net.SplitHostPort(env("IDP_CMI_LISTEN", "127.0.0.1:8550")); herr != nil || (host != "127.0.0.1" && host != "::1" && host != "localhost") {
+			if env("IDP_DEV_ALLOW_REMOTE", "false") != "true" {
+				return nil, errors.New("dev mode (HS256 tokens signed with a shared secret) on a non-loopback listener would let anyone with the secret act as any tenant: set IDP_DEV_ALLOW_REMOTE=true to accept that for a development network")
+			}
+			log.Warn("dev mode is on a non-loopback listener: anyone holding IDP_DEV_SECRET can mint tokens for any tenant and role", "listen", env("IDP_CMI_LISTEN", ""))
+		}
+		return identity.NewDevVerifier(prof, []byte(secret("IDP_DEV_SECRET")))
+	}
+	return nil, errors.New("configure IDP_CMI_JWKS_URL (or, in dev mode, IDP_DEV_SECRET)")
+}
+
+func devMode() bool { return env("IDP_DEV_MODE", "false") == "true" }
+
+// every runs f at each tick of interval until ctx ends.
+func every(ctx context.Context, interval time.Duration, f func()) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			f()
+		}
+	}
+}
+
+// run runs the service in one of its forms (forms.go). It wires everything first and starts the loops after that, so that no loop sees
+// a store that is still being set up.
+func run(log *slog.Logger, form runForm) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	l := &launcher{form: form}
+	metricsAddr := env("IDP_METRICS_LISTEN", "")
+	if form.needsMetrics && metricsAddr == "" {
+		return errors.New("IDP_METRICS_LISTEN is required: the " + form.name + " has no other listener, and its probes (/healthz, /readyz) are there")
+	}
 	tp, stopTracing, err := observability.Setup("idp-cmi", version, log)
 	if err != nil {
 		return err
@@ -219,38 +272,19 @@ func serve(log *slog.Logger) error {
 		defer cancel()
 		_ = stopTracing(fctx)
 	}()
-	dev := env("IDP_DEV_MODE", "false") == "true"
-	identityTLS, err := transport.ClientTLS(env("IDP_IDENTITY_CA_FILE", ""), "", "")
-	if err != nil {
-		return fmt.Errorf("IDP_IDENTITY_CA_FILE: %w", err)
-	}
-	prof := profile()
 	var verifier *identity.Verifier
-	switch {
-	case prof.JWKSURL != "":
-		if !strings.HasPrefix(prof.JWKSURL, "https://") && env("IDP_CMI_ALLOW_INSECURE_JWKS", "false") != "true" {
-			return errors.New("IDP_CMI_JWKS_URL must be https:// (over plain http anyone on the path can supply the signing keys); IDP_CMI_ALLOW_INSECURE_JWKS=true accepts http for a development network")
-		}
-		verifier = identity.NewVerifier(prof, &identity.JWKS{URL: prof.JWKSURL, HTTP: &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{Proxy: nil, TLSClientConfig: identityTLS}}, TTL: 10 * time.Minute, MinRefresh: 30 * time.Second})
-	case dev && secret("IDP_DEV_SECRET") != "":
-		if host, _, herr := net.SplitHostPort(env("IDP_CMI_LISTEN", "127.0.0.1:8550")); herr != nil || (host != "127.0.0.1" && host != "::1" && host != "localhost") {
-			if env("IDP_DEV_ALLOW_REMOTE", "false") != "true" {
-				return errors.New("dev mode (HS256 tokens signed with a shared secret) on a non-loopback listener would let anyone with the secret act as any tenant: set IDP_DEV_ALLOW_REMOTE=true to accept that for a development network")
-			}
-			log.Warn("dev mode is on a non-loopback listener: anyone holding IDP_DEV_SECRET can mint tokens for any tenant and role", "listen", env("IDP_CMI_LISTEN", ""))
-		}
-		if verifier, err = identity.NewDevVerifier(prof, []byte(secret("IDP_DEV_SECRET"))); err != nil {
-			return err
-		}
-	default:
-		return errors.New("configure IDP_CMI_JWKS_URL (or, in dev mode, IDP_DEV_SECRET)")
+	l.wire(wireVerifier, func() { verifier, err = tokenVerifier(log) })
+	if err != nil {
+		return err
 	}
 	store, err := postgres.Open(ctx, env("IDP_DATABASE_URL", ""))
 	if err != nil {
 		return err
 	}
 	defer store.Close()
+	store.Log = log
 	store.RetryBackoff = 30 * time.Second // a failed erasure waits 30 s times its attempts before the worker tries it again (D82)
+	var gate *blob.Gate
 	if originals, err := knowledgeOriginals(); err != nil {
 		return err
 	} else if originals != nil {
@@ -262,50 +296,45 @@ func serve(log *slog.Logger) error {
 		if err := writable(store.TempDir); err != nil { // downloads are verified through a file there (the root file system is read-only)
 			return fmt.Errorf("IDP_CMI_TEMP_DIR: downloads of originals need a writable temporary directory: %w", err)
 		}
-		gate := &blob.Gate{S3: originals}
+		gate = &blob.Gate{S3: originals}
 		store.Originals = gate
-		go gate.Run(ctx, log, 30*time.Second)
-		log.Info("knowledge originals configured; reaching the store in the background", "endpoint", env("IDP_CMI_ORIGINALS_ENDPOINT", ""), "bucket", env("IDP_CMI_ORIGINALS_BUCKET", ""))
 	}
+
 	metrics := observability.NewMetrics()
-	if ms := observability.ServeMetrics(env("IDP_METRICS_LISTEN", ""), metrics, log); ms != nil {
-		defer ms.Close()
+	metrics.GaugeFunc("idp_cmi_run_form", "1, labelled with the form this process runs in: serve (everything), api or worker.", []string{"form"}, func() []observability.LabeledValue {
+		return []observability.LabeledValue{{Labels: []string{form.name}, Value: 1}}
+	})
+	storemetrics.Register(metrics, store)
+	var metricsStopped <-chan error // nil, so never ready, where the form can do without the listener
+	if metricsAddr != "" {
+		ms, stopped, err := observability.ServeMetrics(metricsAddr, metrics, store.Pool.Ping, log)
+		switch {
+		case err == nil:
+			defer ms.Close()
+			if form.needsMetrics {
+				metricsStopped = stopped
+			}
+		case form.needsMetrics:
+			return fmt.Errorf("IDP_METRICS_LISTEN: %w", err)
+		default:
+			fmt.Fprintf(os.Stderr, "metrics listener: %v\n", err)
+		}
 	}
+
 	sweep, err := time.ParseDuration(env("IDP_CMI_SWEEP", "1m"))
 	if err != nil {
 		return fmt.Errorf("IDP_CMI_SWEEP: %w", err)
+	}
+	ingestEvery, err := time.ParseDuration(env("IDP_CMI_INGEST", "10s"))
+	if err != nil {
+		return fmt.Errorf("IDP_CMI_INGEST: %w", err)
 	}
 	cfg, err := config.Load(env("IDP_CMI_CONFIG", ""))
 	if err != nil {
 		return fmt.Errorf("IDP_CMI_CONFIG: %w", err)
 	}
-	pendingTTL := cfg.PendingTTLValue() // ADR-0001 D95: versions that wait for their original and see nothing for this long are withdrawn
-	expired := metrics.Counter("idp_cmi_pending_expired_total", "Versions waiting for their original that were withdrawn after pendingTTL without activity.")
-	if sweep > 0 {
-		go func() {
-			t := time.NewTicker(sweep)
-			defer t.Stop()
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-t.C:
-					if n, err := store.Sweep(ctx); err != nil && ctx.Err() == nil {
-						log.Warn("expiry sweep failed", "error", err)
-					} else if n > 0 {
-						log.Info("expired content", "rows", n)
-					}
-					if n, err := store.ReapPending(ctx, pendingTTL); err != nil && ctx.Err() == nil {
-						log.Warn("withdrawing the versions that wait for their original failed", "error", err)
-					} else if n > 0 {
-						expired.Add(float64(n))
-						log.Info("withdrew versions that waited too long for their original", "versions", n)
-					}
-				}
-			}
-		}()
-	}
-	store.Log = log
+
+	// ---- what requests and loops need, without a loop ----
 	if k := cfg.Knowledge; k != nil { // ADR-0001 D55, D56
 		store.Knowledge.IndexContext = k.IndexContext
 		if k.PersonalQuotaDocuments != nil {
@@ -315,206 +344,174 @@ func serve(log *slog.Logger) error {
 			store.Knowledge.PersonalQuotaBytes = *k.PersonalQuotaBytes
 		}
 	}
+	var conversion *config.Conversion
 	if k := cfg.Knowledge; k != nil && k.Conversion != nil && k.Conversion.Enabled { // ADR-0001 D61 to D70
-		stopConversion, err := startConversion(ctx, log, store, metrics, k.Conversion, instanceName())
+		conversion = k.Conversion
+		l.wire(wireConversion, func() { err = wireConversionSettings(store, conversion) })
 		if err != nil {
 			return fmt.Errorf("knowledge.conversion: %w", err)
 		}
-		defer stopConversion()
 	}
-	if store.Originals != nil { // the import of archives (D81): the archive waits in the object store, so there has to be one
-		iw := &postgres.ImportWorker{Store: store, Owner: instanceName(), Log: log}
-		if v := env("IDP_CMI_IMPORT_MEMORY_BYTES", ""); v != "" { // what the worker may hold for an archive and its entry (default 512 MiB)
-			n, err := strconv.ParseInt(v, 10, 64)
-			if err != nil || n < 1 {
-				return fmt.Errorf("IDP_CMI_IMPORT_MEMORY_BYTES: want a number of bytes")
-			}
-			iw.Budget = postgres.NewByteBudget(n)
-		}
-		go iw.Run(ctx)
-	}
-	var embedder embedding.Embedder
-	if e := cfg.Embedding; e != nil { // ADR-0001 D11
-		tlsCfg, err := transport.ClientTLS(e.CAFile, "", "")
-		if err != nil {
-			return fmt.Errorf("embedding: %w", err)
-		}
-		embedder = &embedding.OpenAI{BaseURL: e.BaseURL, ModelName: e.Model, APIKey: e.APIKey, Dimensions: e.Dimensions, Timeout: e.Timeout,
-			HTTP: &http.Client{Transport: &http.Transport{Proxy: nil, TLSClientConfig: tlsCfg}}}
-		if e.Floor == 0 || e.LexicalBlend == 0 { // D37: the built-in values are the legacy ones, right for no model in particular
-			log.Warn("embedding.floor or embedding.lexicalBlend is not set: using the legacy relevance (floor 0.35, the larger of lexical and semantic); the cosine scale differs between models, so calibrate yours (tests/eval, ADR-0001 D37)",
-				"floor", e.Floor, "lexicalBlend", e.LexicalBlend, "model", e.Model)
-		}
-		var queryBase embedding.Embedder
-		if q := e.Query; q != nil { // D59: queries have an endpoint of their own, guarded by a probe against the main one
-			queryBase = &embedding.OpenAI{BaseURL: q.BaseURL, ModelName: e.Model, APIKey: q.APIKey, Dimensions: e.Dimensions, Timeout: q.Timeout,
-				HTTP: &http.Client{Transport: &http.Transport{Proxy: nil, TLSClientConfig: tlsCfg}}}
-		}
-		wired := embedwire.Build(embedwire.Options{Config: e, Main: embedder, Query: queryBase, Store: store, Metrics: metrics, Log: log})
-		store.Embedder = wired.Documents
-		store.MaxMemoryTokens = e.MaxMemoryTokens
-		// D80: the lease of a projection claim covers one embedding pass: ten times one call's timeout (the default 30 s is what
-		// OpenAI applies when embedding.timeout is 0), and at least ten minutes. A lease that runs out early only means a second
-		// worker embeds the same events again, which the write guards and the claim token make harmless
-		callTimeout := e.Timeout
-		if callTimeout <= 0 {
-			callTimeout = 30 * time.Second
-		}
-		store.ClaimLease = max(10*time.Minute, 10*callTimeout)
-		store.OnEmbedFailure = wired.Failure // the API's own hook, set later, replaces it with the same count
-		embedder = wired.Queries
-		if wired.Guard != nil {
-			go wired.Guard.Run(ctx) // does not hold up the start
-		}
-		workersDone := make(chan struct{})
-		go func() { // ADR-0001 D26, D79: projection and backfill are two loops, so a long backfill never delays the projection
-			defer close(workersDone)
-			store.RunEmbeddingWorkers(ctx, postgres.EmbeddingWorkers{Interval: e.Backfill, ProjectLimit: 200, BackfillLimit: 100,
-				Done: func(kind string, n int, err error) {
-					switch {
-					case err != nil:
-						log.Warn("embedding "+kind+" failed", "error", err)
-					case n > 0 && kind == "project":
-						log.Info("projected events", "events", n, "model", embedder.Model())
-					case n > 0:
-						log.Info("embedded rows", "rows", n, "model", embedder.Model())
-					}
-				}})
-		}()
-		defer func() { stop(); <-workersDone }() // both loops stop with the process
-	}
-	resolver := &cmictx.Resolver{Store: store, Embedder: embedder, Log: log}
-	if e := cfg.Embedding; e != nil {
-		resolver.SemanticFloor, resolver.MemoryFloor, resolver.Blend = e.Floor, e.MemoryFloor, e.LexicalBlend
-	}
-	if rr := cfg.Rerank; rr != nil { // ADR-0001 D39
-		tlsCfg, err := transport.ClientTLS(rr.CAFile, "", "")
-		if err != nil {
-			return fmt.Errorf("rerank: %w", err)
-		}
-		resolver.Reranker = &rerank.Client{URL: rr.URL, Style: rr.Style, ModelName: rr.Model, APIKey: rr.APIKey, Timeout: rr.Timeout,
-			HTTP: &http.Client{Transport: &http.Transport{Proxy: nil, TLSClientConfig: tlsCfg}}}
-		resolver.RerankTop, resolver.RerankFloor = rr.Top, rr.Floor
-	}
-	var pdpClient *pdp.Client
-	pdpOnError := "deny"
-	if au := cfg.Authorization; au != nil && au.PDP != nil { // ADR-0001 D23
-		tlsCfg, err := transport.ClientTLS(au.PDP.CAFile, "", "")
-		if err != nil {
-			return fmt.Errorf("authorization.pdp: %w", err)
-		}
-		pdpClient = &pdp.Client{URL: au.PDP.URL, Timeout: au.PDP.Timeout, HTTP: &http.Client{Transport: &http.Transport{Proxy: nil, TLSClientConfig: tlsCfg}}}
-		pdpOnError = au.PDP.OnError
-	}
-	var approvalClient *approvals.Client
-	if au := cfg.Authorization; au != nil && au.Approvals != nil { // ADR-0001 D30
-		tlsCfg, err := transport.ClientTLS(au.Approvals.CAFile, "", "")
-		if err != nil {
+	var embed *embedwire.Result
+	if cfg.Embedding != nil { // ADR-0001 D11
+		if embed, err = wireEmbedding(log, l, store, metrics, cfg.Embedding); err != nil {
 			return err
 		}
-		approvalClient = &approvals.Client{URL: au.Approvals.URL, Timeout: au.Approvals.Timeout, HTTP: &http.Client{Transport: &http.Transport{Proxy: nil, TLSClientConfig: tlsCfg}}}
 	}
-	a := &api.API{Store: store, Auth: verifier, Resolver: resolver, Log: log, Metrics: metrics, Version: version, Evaluator: &evaluation.Suite{Store: store, Resolver: resolver}, PDP: pdpClient, PDPOnError: pdpOnError, Approvals: approvalClient}
-	if l := cfg.Limits; l != nil {
-		a.Limits = *l
-	}
-	if k := cfg.Knowledge; k != nil && k.MaxInFlightUploadBytes != nil {
-		if err := api.ValidateUploadBudget(*k.MaxInFlightUploadBytes); err != nil {
-			return fmt.Errorf("IDP_CMI_CONFIG: %w", err)
-		}
-		a.MaxUploadBytesInFlight = *k.MaxInFlightUploadBytes
-	}
-	if v := env("IDP_CMI_IMPORT_UPLOAD_BYTES", ""); v != "" { // the archives being received at once (D81), apart from the originals' budget
-		n, err := strconv.ParseInt(v, 10, 64)
-		if err != nil || n < 1 {
-			return fmt.Errorf("IDP_CMI_IMPORT_UPLOAD_BYTES: want a number of bytes")
-		}
-		a.MaxImportBytesInFlight = n
-	}
-	if k := cfg.Knowledge; k != nil && k.MaxConcurrentDownloads != nil {
-		a.MaxConcurrentDownloads = *k.MaxConcurrentDownloads
-	}
-	if k := cfg.Knowledge; k != nil {
-		if k.MaxDownloadsPerCaller != nil {
-			a.MaxDownloadsPerCaller = *k.MaxDownloadsPerCaller
-		}
-		a.TransferTimeout = k.TransferTimeout
-	}
+	var consolidator *consolidate.Consolidator
 	if c := cfg.Consolidation; c != nil { // ADR-0001 D15
 		tlsCfg, err := transport.ClientTLS(c.CAFile, "", "")
 		if err != nil {
 			return fmt.Errorf("consolidation: %w", err)
 		}
-		a.Consolidator = &consolidate.Consolidator{Store: store, Source: c.Source, Log: log, Model: &consolidate.OpenAIChat{BaseURL: c.BaseURL, ModelName: c.Model, APIKey: c.APIKey, Timeout: c.Timeout,
-			HTTP: &http.Client{Transport: &http.Transport{Proxy: nil, TLSClientConfig: tlsCfg}}}}
-		if c.Interval > 0 {
-			go func() {
-				t := time.NewTicker(c.Interval)
-				defer t.Stop()
-				for {
-					select {
-					case <-ctx.Done():
-						return
-					case <-t.C:
-						if s, err := a.Consolidator.RunAll(ctx); err != nil && ctx.Err() == nil {
-							log.Warn("consolidation failed", "error", err)
-						} else if s != nil && s.Groups > 0 {
-							log.Info("consolidated memory", "groups", s.Groups, "created", s.Created, "rejected", s.Rejected, "failed", s.Failed)
-						}
-					}
-				}
-			}()
+		l.wire(wireConsolid, func() {
+			consolidator = &consolidate.Consolidator{Store: store, Source: c.Source, Log: log, Model: &consolidate.OpenAIChat{BaseURL: c.BaseURL, ModelName: c.Model, APIKey: c.APIKey, Timeout: c.Timeout,
+				HTTP: &http.Client{Transport: &http.Transport{Proxy: nil, TLSClientConfig: tlsCfg}}}}
+		})
+	}
+	var ingester *ingest.Ingester
+	l.wire(wireIngester, func() {
+		// connectors fetch what a tenant administrator names: never a non-public address unless the operator allows it (D42)
+		ingester = &ingest.Ingester{Store: store, Owner: instanceName(), Lease: time.Minute, Log: log, HTTP: ingest.NewHTTPClient(env("IDP_CMI_INGEST_ALLOW_PRIVATE", "false") == "true"), FilesystemRoot: env("IDP_CMI_FILESYSTEM_ROOT", "")}
+	})
+	var srv *http.Server
+	if form.has(partAPI) {
+		a, err := newAPI(log, cfg, store, metrics, verifier, embed)
+		if err != nil {
+			return err
 		}
-	}
-	ingestEvery, err := time.ParseDuration(env("IDP_CMI_INGEST", "10s"))
-	if err != nil {
-		return fmt.Errorf("IDP_CMI_INGEST: %w", err)
-	}
-	instance := instanceName()
-	// connectors fetch what a tenant administrator names: never a non-public address unless the operator allows it (D42)
-	a.Ingester = &ingest.Ingester{Store: store, Owner: instance, Lease: time.Minute, Log: log, HTTP: ingest.NewHTTPClient(env("IDP_CMI_INGEST_ALLOW_PRIVATE", "false") == "true"), FilesystemRoot: env("IDP_CMI_FILESYSTEM_ROOT", "")}
-	if ingestEvery > 0 { // ADR-0001 D16
-		go func() {
-			t := time.NewTicker(ingestEvery)
-			defer t.Stop()
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-t.C:
-					if _, err := a.Ingester.SyncDue(ctx); err != nil && ctx.Err() == nil {
-						log.Warn("connector sync failed", "error", err)
-					}
-					if n, err := a.Ingester.Once(ctx, 20); err != nil && ctx.Err() == nil {
-						log.Warn("ingestion failed", "error", err)
-					} else if n > 0 {
-						log.Info("ingested documents", "jobs", n)
-					}
-					if n, err := store.PurgeAll(ctx, 5); err != nil && ctx.Err() == nil { // ADR-0001 D20
-						log.Warn("erasure purge failed", "error", err)
-					} else if n > 0 {
-						log.Info("purged erasures", "erasures", n)
-					}
-				}
+		a.Consolidator, a.Ingester = consolidator, ingester
+		srv = &http.Server{Addr: env("IDP_CMI_LISTEN", "127.0.0.1:8550"), Handler: observability.HTTPMiddleware(tp, "idp-cmi/api", a.Handler()),
+			ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 60 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 120 * time.Second}
+		if cert := env("IDP_CMI_TLS_CERT_FILE", ""); cert != "" {
+			if srv.TLSConfig, err = transport.ServerTLS(cert, env("IDP_CMI_TLS_KEY_FILE", "")); err != nil {
+				return fmt.Errorf("TLS: %w", err)
 			}
-		}()
-	}
-	srv := &http.Server{Addr: env("IDP_CMI_LISTEN", "127.0.0.1:8550"), Handler: observability.HTTPMiddleware(tp, "idp-cmi/api", a.Handler()),
-		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 60 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 120 * time.Second}
-	if cert := env("IDP_CMI_TLS_CERT_FILE", ""); cert != "" {
-		if srv.TLSConfig, err = transport.ServerTLS(cert, env("IDP_CMI_TLS_KEY_FILE", "")); err != nil {
-			return fmt.Errorf("TLS: %w", err)
 		}
+	}
+	var importer *postgres.ImportWorker
+	if form.has(partImport) && store.Originals != nil { // the import of archives (D81): the archive waits in the object store, so there has to be one
+		importer = &postgres.ImportWorker{Store: store, Owner: instanceName(), Log: log}
+		if v := env("IDP_CMI_IMPORT_MEMORY_BYTES", ""); v != "" { // what the worker may hold for an archive and its entry (default 512 MiB)
+			n, err := strconv.ParseInt(v, 10, 64)
+			if err != nil || n < 1 {
+				return fmt.Errorf("IDP_CMI_IMPORT_MEMORY_BYTES: want a number of bytes")
+			}
+			importer.Budget = postgres.NewByteBudget(n)
+		}
+	}
+
+	// ---- the loops and the listeners ----
+	if conversion != nil && form.has(partConversion) { // first: it is the one that can still refuse to start
+		stopConversion, err := startConversion(ctx, log, store, metrics, conversion, instanceName())
+		if err != nil {
+			return fmt.Errorf("knowledge.conversion: %w", err)
+		}
+		l.started = append(l.started, partConversion)
+		defer stopConversion()
+	}
+	if gate != nil {
+		l.loop(partGate, func() { gate.Run(ctx, log, 30*time.Second) })
+		log.Info("knowledge originals configured; reaching the store in the background", "endpoint", env("IDP_CMI_ORIGINALS_ENDPOINT", ""), "bucket", env("IDP_CMI_ORIGINALS_BUCKET", ""))
+	}
+	if sweep > 0 && form.has(partSweep) {
+		pendingTTL := cfg.PendingTTLValue() // ADR-0001 D95: versions that wait for their original and see nothing for this long are withdrawn
+		expired := metrics.Counter("idp_cmi_pending_expired_total", "Versions waiting for their original that were withdrawn after pendingTTL without activity.")
+		l.loop(partSweep, func() {
+			every(ctx, sweep, func() {
+				if n, err := store.Sweep(ctx); err != nil && ctx.Err() == nil {
+					log.Warn("expiry sweep failed", "error", err)
+				} else if n > 0 {
+					log.Info("expired content", "rows", n)
+				}
+				if n, err := store.ReapPending(ctx, pendingTTL); err != nil && ctx.Err() == nil {
+					log.Warn("withdrawing the versions that wait for their original failed", "error", err)
+				} else if n > 0 {
+					expired.Add(float64(n))
+					log.Info("withdrew versions that waited too long for their original", "versions", n)
+				}
+			})
+		})
+	}
+	if importer != nil {
+		l.loop(partImport, func() { importer.Run(ctx) })
+	}
+	if embed != nil {
+		if embed.Guard != nil {
+			l.loop(partQueryProbe, func() { embed.Guard.Run(ctx) }) // does not hold up the start
+		}
+		if form.has(partProjection) {
+			workersDone := make(chan struct{})
+			l.loop(partProjection, func() { // ADR-0001 D26, D79: projection and backfill are two loops, so a long backfill never delays the projection
+				defer close(workersDone)
+				store.RunEmbeddingWorkers(ctx, postgres.EmbeddingWorkers{Interval: cfg.Embedding.Backfill, ProjectLimit: 200, BackfillLimit: 100,
+					Done: func(kind string, n int, err error) {
+						switch {
+						case err != nil:
+							log.Warn("embedding "+kind+" failed", "error", err)
+						case n > 0 && kind == "project":
+							log.Info("projected events", "events", n, "model", embed.Documents.Model())
+						case n > 0:
+							log.Info("embedded rows", "rows", n, "model", embed.Documents.Model())
+						}
+					}})
+			})
+			defer func() { stop(); <-workersDone }() // both loops stop with the process
+		}
+	}
+	if consolidator != nil && cfg.Consolidation.Interval > 0 {
+		l.loop(partConsolidation, func() {
+			every(ctx, cfg.Consolidation.Interval, func() {
+				if s, err := consolidator.RunAll(ctx); err != nil && ctx.Err() == nil {
+					log.Warn("consolidation failed", "error", err)
+				} else if s != nil && s.Groups > 0 {
+					log.Info("consolidated memory", "groups", s.Groups, "created", s.Created, "rejected", s.Rejected, "failed", s.Failed)
+				}
+			})
+		})
+	}
+	if ingestEvery > 0 { // ADR-0001 D16
+		l.loop(partConnectors, func() {
+			every(ctx, ingestEvery, func() {
+				if _, err := ingester.SyncDue(ctx); err != nil && ctx.Err() == nil {
+					log.Warn("connector sync failed", "error", err)
+				}
+				if n, err := ingester.Once(ctx, 20); err != nil && ctx.Err() == nil {
+					log.Warn("ingestion failed", "error", err)
+				} else if n > 0 {
+					log.Info("ingested documents", "jobs", n)
+				}
+				if n, err := store.PurgeAll(ctx, 5); err != nil && ctx.Err() == nil { // ADR-0001 D20
+					log.Warn("erasure purge failed", "error", err)
+				} else if n > 0 {
+					log.Info("purged erasures", "erasures", n)
+				}
+			})
+		})
+	}
+	if srv == nil {
+		l.report(log)
+		select {
+		case err := <-metricsStopped:
+			return fmt.Errorf("the metrics listener stopped, and with it the probes: %w", err)
+		case <-ctx.Done():
+		}
+		if !l.wait(20 * time.Second) { // what is cut off is taken up again when its lease runs out
+			log.Warn("background work was still running 20 s after the stop")
+		}
+		return nil
 	}
 	errc := make(chan error, 1)
-	go func() {
-		if srv.TLSConfig != nil {
+	useTLS := srv.TLSConfig != nil // read before the server runs: serving sets the field, with or without a certificate
+	l.loop(partAPI, func() {
+		if useTLS {
 			errc <- srv.ListenAndServeTLS("", "")
 		} else {
 			errc <- srv.ListenAndServe()
 		}
-	}()
-	log.Info("idp-cmi listening", "addr", srv.Addr, "devMode", dev, "tls", srv.TLSConfig != nil, "sweep", sweep.String(), "embedding", embedder != nil, "consolidation", a.Consolidator != nil, "ingest", ingestEvery.String(), "pdp", pdpClient != nil)
+	})
+	l.report(log)
+	log.Info("idp-cmi listening", "addr", srv.Addr, "devMode", devMode(), "tls", useTLS, "sweep", sweep.String(), "embedding", embed != nil, "consolidation", consolidator != nil, "ingest", ingestEvery.String(), "pdp", cfg.Authorization != nil && cfg.Authorization.PDP != nil)
 	select {
 	case err := <-errc:
 		return err
@@ -523,6 +520,102 @@ func serve(log *slog.Logger) error {
 	sctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	return srv.Shutdown(sctx)
+}
+
+// wireEmbedding builds the embedders (D11, D37, D59) and gives the store the one for documents. It starts nothing: the probe is run's.
+func wireEmbedding(log *slog.Logger, l *launcher, store *postgres.Store, metrics *observability.Metrics, e *config.Embedding) (*embedwire.Result, error) {
+	tlsCfg, err := transport.ClientTLS(e.CAFile, "", "")
+	if err != nil {
+		return nil, fmt.Errorf("embedding: %w", err)
+	}
+	documents := &embedding.OpenAI{BaseURL: e.BaseURL, ModelName: e.Model, APIKey: e.APIKey, Dimensions: e.Dimensions, Timeout: e.Timeout,
+		HTTP: &http.Client{Transport: &http.Transport{Proxy: nil, TLSClientConfig: tlsCfg}}}
+	queries := l.form.has(wireQueries)
+	if queries && (e.Floor == 0 || e.LexicalBlend == 0) { // D37: the built-in values are the legacy ones, right for no model in particular
+		log.Warn("embedding.floor or embedding.lexicalBlend is not set: using the legacy relevance (floor 0.35, the larger of lexical and semantic); the cosine scale differs between models, so calibrate yours (tests/eval, ADR-0001 D37)",
+			"floor", e.Floor, "lexicalBlend", e.LexicalBlend, "model", e.Model)
+	}
+	var queryBase embedding.Embedder
+	if q := e.Query; q != nil && queries { // D59: queries have an endpoint of their own, guarded by a probe against the main one
+		queryBase = &embedding.OpenAI{BaseURL: q.BaseURL, ModelName: e.Model, APIKey: q.APIKey, Dimensions: e.Dimensions, Timeout: q.Timeout,
+			HTTP: &http.Client{Transport: &http.Transport{Proxy: nil, TLSClientConfig: tlsCfg}}}
+	}
+	wired := embedwire.Build(embedwire.Options{Config: e, Main: documents, Query: queryBase, Store: store, Metrics: metrics, Log: log, DocumentsOnly: !queries})
+	l.wire(wireQueries, func() {}) // the resolver takes it from the result (newAPI)
+	l.wire(wireDocuments, func() {
+		store.Embedder = wired.Documents
+		store.MaxMemoryTokens = e.MaxMemoryTokens
+		store.OnEmbedFailure = wired.Failure // the same count as storemetrics.Register's
+		// D80: the lease of a projection claim covers one embedding pass: ten times one call's timeout (the default 30 s is what
+		// OpenAI applies when embedding.timeout is 0), and at least ten minutes. A lease that runs out early only means a second
+		// worker embeds the same events again, which the write guards and the claim token make harmless
+		callTimeout := e.Timeout
+		if callTimeout <= 0 {
+			callTimeout = 30 * time.Second
+		}
+		store.ClaimLease = max(10*time.Minute, 10*callTimeout)
+	})
+	return wired, nil
+}
+
+// newAPI builds the API and what only it needs: the resolver, the reranker, the policy decision point, the approvals, the limits.
+func newAPI(log *slog.Logger, cfg *config.File, store *postgres.Store, metrics *observability.Metrics, verifier *identity.Verifier, embed *embedwire.Result) (*api.API, error) {
+	resolver := &cmictx.Resolver{Store: store, Log: log}
+	if e := cfg.Embedding; e != nil {
+		resolver.Embedder = embed.Queries
+		resolver.SemanticFloor, resolver.MemoryFloor, resolver.Blend = e.Floor, e.MemoryFloor, e.LexicalBlend
+	}
+	if rr := cfg.Rerank; rr != nil { // ADR-0001 D39
+		tlsCfg, err := transport.ClientTLS(rr.CAFile, "", "")
+		if err != nil {
+			return nil, fmt.Errorf("rerank: %w", err)
+		}
+		resolver.Reranker = &rerank.Client{URL: rr.URL, Style: rr.Style, ModelName: rr.Model, APIKey: rr.APIKey, Timeout: rr.Timeout,
+			HTTP: &http.Client{Transport: &http.Transport{Proxy: nil, TLSClientConfig: tlsCfg}}}
+		resolver.RerankTop, resolver.RerankFloor = rr.Top, rr.Floor
+	}
+	a := &api.API{Store: store, Auth: verifier, Resolver: resolver, Log: log, Metrics: metrics, Version: version, Evaluator: &evaluation.Suite{Store: store, Resolver: resolver}, PDPOnError: "deny"}
+	if au := cfg.Authorization; au != nil && au.PDP != nil { // ADR-0001 D23
+		tlsCfg, err := transport.ClientTLS(au.PDP.CAFile, "", "")
+		if err != nil {
+			return nil, fmt.Errorf("authorization.pdp: %w", err)
+		}
+		a.PDP = &pdp.Client{URL: au.PDP.URL, Timeout: au.PDP.Timeout, HTTP: &http.Client{Transport: &http.Transport{Proxy: nil, TLSClientConfig: tlsCfg}}}
+		a.PDPOnError = au.PDP.OnError
+	}
+	if au := cfg.Authorization; au != nil && au.Approvals != nil { // ADR-0001 D30
+		tlsCfg, err := transport.ClientTLS(au.Approvals.CAFile, "", "")
+		if err != nil {
+			return nil, err
+		}
+		a.Approvals = &approvals.Client{URL: au.Approvals.URL, Timeout: au.Approvals.Timeout, HTTP: &http.Client{Transport: &http.Transport{Proxy: nil, TLSClientConfig: tlsCfg}}}
+	}
+	if l := cfg.Limits; l != nil {
+		a.Limits = *l
+	}
+	if v := env("IDP_CMI_IMPORT_UPLOAD_BYTES", ""); v != "" { // the archives being received at once (D81), apart from the originals' budget
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n < 1 {
+			return nil, fmt.Errorf("IDP_CMI_IMPORT_UPLOAD_BYTES: want a number of bytes")
+		}
+		a.MaxImportBytesInFlight = n
+	}
+	if k := cfg.Knowledge; k != nil {
+		if k.MaxInFlightUploadBytes != nil {
+			if err := api.ValidateUploadBudget(*k.MaxInFlightUploadBytes); err != nil {
+				return nil, fmt.Errorf("IDP_CMI_CONFIG: %w", err)
+			}
+			a.MaxUploadBytesInFlight = *k.MaxInFlightUploadBytes
+		}
+		if k.MaxConcurrentDownloads != nil {
+			a.MaxConcurrentDownloads = *k.MaxConcurrentDownloads
+		}
+		if k.MaxDownloadsPerCaller != nil {
+			a.MaxDownloadsPerCaller = *k.MaxDownloadsPerCaller
+		}
+		a.TransferTimeout = k.TransferTimeout
+	}
+	return a, nil
 }
 
 // instanceName is this replica's name (the lease owner).
@@ -534,12 +627,22 @@ func instanceName() string {
 	return instance
 }
 
+// wireConversionSettings turns the conversion on for the store: from here an upload of a PDF or Office original queues a job. It starts
+// nothing, so it is all a process needs that takes uploads and leaves the converting to another.
+func wireConversionSettings(store *postgres.Store, c *config.Conversion) error {
+	if store.Originals == nil {
+		return errors.New("originals must be configured (IDP_CMI_ORIGINALS_ENDPOINT): the originals are what is converted")
+	}
+	store.Conversion = postgres.ConversionSettings{Enabled: true, MaxAttempts: c.MaxAttempts, Lease: c.Lease, SandboxConcurrency: c.SandboxConcurrency}
+	return nil
+}
+
 // startConversion starts what the conversion of originals needs (ADR-0001 D62, D63): the file endpoint for the ingest sandbox on
 // its own listener, and the worker that takes the jobs and calls the sandbox through the system gateway. The returned function
 // stops the endpoint.
 func startConversion(ctx context.Context, log *slog.Logger, store *postgres.Store, metrics *observability.Metrics, c *config.Conversion, instance string) (func(), error) {
-	if store.Originals == nil {
-		return nil, errors.New("originals must be configured (IDP_CMI_ORIGINALS_ENDPOINT): the originals are what is converted")
+	if err := wireConversionSettings(store, c); err != nil { // run has set them already; said again so that this never runs without
+		return nil, err
 	}
 	listen := env("IDP_CMI_INGEST_LISTEN", "")
 	if listen == "" {
@@ -575,7 +678,6 @@ func startConversion(ctx context.Context, log *slog.Logger, store *postgres.Stor
 	if err != nil {
 		return nil, fmt.Errorf("tokenCaFile: %w", err)
 	}
-	store.Conversion = postgres.ConversionSettings{Enabled: true, MaxAttempts: c.MaxAttempts, Lease: c.Lease, SandboxConcurrency: c.SandboxConcurrency}
 	tokens := &workload.TokenSource{TokenURL: c.TokenURL, ClientID: c.ClientID, SecretFile: c.ClientSecretFile, Scope: c.Scope,
 		HTTP: workload.NewHTTPClient(15*time.Second, &http.Transport{Proxy: nil, TLSClientConfig: tokTLS})}
 	gateway := &mcpclient.Client{Endpoint: c.GatewayURL, Tokens: tokens, Info: mcpclient.ClientInfo{Name: "idp-cmi", Version: version},

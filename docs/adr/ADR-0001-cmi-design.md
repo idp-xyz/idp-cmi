@@ -518,7 +518,7 @@ R04、R05 在评测测试（`TestRetrievalOnTheLargeSet`、`TestRetrievalOnTheHe
 
 | # | 决策 | 理由 |
 |---|---|---|
-| D60 | **知识管理留在 CMI，不拆仓库**：知识的权威仍是 CMI（平台 `catalog/ownership.yaml`：KnowledgeDocument、KnowledgeBase、知识文档的原件）。**文档转换与 OCR 另立运行单元，不进 CMI 的进程**（平台 `docs/adr/knowledge-base-plan.md` 第 5 节）：第一期（有文字层的 PDF 与 Office，不用视觉模型）用 idp-sandbox 的 office 档位（`pdftext`、`officecli`，在 gVisor 里隔离），按计划选择点 1 的 (a) 另部署一个专做摄入的实例，不新建仓库；计划第 5 节列的三处（文件进出只接 Workspace、沙箱只认网关签名的调用者、容量）在 KB3 开头先实测。选定 OCR / 版面解析器之后，常驻的文档处理服务（选择点 1 的 (d)）放进**独立的新仓库**，不做成 idp-sandbox 里的又一个程序；接口是"文件进，带页码、标题与表格位置的结构化文本出"，它不拥有数据，原件与转换结果仍归 CMI。**先拆进程，再谈拆仓库**：同一仓库出两种运行形态，一种是 API 与 resolve，一种是后台工作（嵌入投影与补算、连接器处理与入库编排、擦除清理、整合、过期清扫），分开部署，资源互不影响。现在 `serve` 把两者放在同一个进程里，`IDP_CMI_INGEST=0` 只关掉连接器处理与擦除清理。 | **三处耦合**：(1) 一次 `resolve` 同时取记忆与知识，合在一起排序（`kinds`），封成一个上下文包；(2) 两者共用同一套可见性（租户 RLS、ACL、组织单元 D22、敏感级别、外部模型上限 D29），权限与检索在同一条 SQL 里（D7、D11）。拆开要么两边各写一套权限（会漂移），要么跨服务合并结果（做不到同一条 SQL）；(3) 包同时引用知识版本与记忆（`VerifyPackage`），一次主体擦除覆盖七个域并只给一个"已核实"（D20、D57），拆开就成了跨服务、要补偿的流程。**另外**：嵌入投影与补算、D58、D59、pgvector、评测工具由记忆与知识共用；改所有者牵动契约 `idp.telos.cmi` 与 HOST、EER、Workspace 三个使用方；每多一个仓库都要 CI、镜像检查、BOM、RUNBOOK、契约、compose 与 kind 接入和验收路径；第一期还没有真实用户，现在拆，大概率要拆第二次。**文档转换要独立的理由硬得多**：解析不可信文件是攻击面（与 idp-browser 渲染不可信网页同类）；依赖与 CMI 完全不同（Python，可能要 GPU，体积大、更新快）；它无状态、不拥有数据，拆出去不牵动权限与擦除。 |
+| D60 | **知识管理留在 CMI，不拆仓库**：知识的权威仍是 CMI（平台 `catalog/ownership.yaml`：KnowledgeDocument、KnowledgeBase、知识文档的原件）。**文档转换与 OCR 另立运行单元，不进 CMI 的进程**（平台 `docs/adr/knowledge-base-plan.md` 第 5 节）：第一期（有文字层的 PDF 与 Office，不用视觉模型）用 idp-sandbox 的 office 档位（`pdftext`、`officecli`，在 gVisor 里隔离），按计划选择点 1 的 (a) 另部署一个专做摄入的实例，不新建仓库；计划第 5 节列的三处（文件进出只接 Workspace、沙箱只认网关签名的调用者、容量）在 KB3 开头先实测。选定 OCR / 版面解析器之后，常驻的文档处理服务（选择点 1 的 (d)）放进**独立的新仓库**，不做成 idp-sandbox 里的又一个程序；接口是"文件进，带页码、标题与表格位置的结构化文本出"，它不拥有数据，原件与转换结果仍归 CMI。**先拆进程，再谈拆仓库**：同一仓库出两种运行形态，一种是 API 与 resolve，一种是后台工作（嵌入投影与补算、连接器处理与入库编排、擦除清理、整合、过期清扫），分开部署，资源互不影响。写这一条时 `serve` 把两者放在同一个进程里；两种运行形态由 **D97** 实现（子命令 `api` 与 `worker`，`serve` 仍是两者合一）。 | **三处耦合**：(1) 一次 `resolve` 同时取记忆与知识，合在一起排序（`kinds`），封成一个上下文包；(2) 两者共用同一套可见性（租户 RLS、ACL、组织单元 D22、敏感级别、外部模型上限 D29），权限与检索在同一条 SQL 里（D7、D11）。拆开要么两边各写一套权限（会漂移），要么跨服务合并结果（做不到同一条 SQL）；(3) 包同时引用知识版本与记忆（`VerifyPackage`），一次主体擦除覆盖七个域并只给一个"已核实"（D20、D57），拆开就成了跨服务、要补偿的流程。**另外**：嵌入投影与补算、D58、D59、pgvector、评测工具由记忆与知识共用；改所有者牵动契约 `idp.telos.cmi` 与 HOST、EER、Workspace 三个使用方；每多一个仓库都要 CI、镜像检查、BOM、RUNBOOK、契约、compose 与 kind 接入和验收路径；第一期还没有真实用户，现在拆，大概率要拆第二次。**文档转换要独立的理由硬得多**：解析不可信文件是攻击面（与 idp-browser 渲染不可信网页同类）；依赖与 CMI 完全不同（Python，可能要 GPU，体积大、更新快）；它无状态、不拥有数据，拆出去不牵动权限与擦除。 |
 
 **重新考虑拆仓库的条件**（出现任一条就按这里的理由重评，不凭感觉）：
 
@@ -1415,3 +1415,45 @@ R04、R05 在评测测试（`TestRetrievalOnTheLargeSet`、`TestRetrievalOnTheHe
 **测试（`tests/integration/background_roles_test.go`，先写、先对着 0025 跑红）**：每次尝试用应用的登录角色，事务里 `app.tenant_id` 是租户 A、`app.role` 是被试角色、目标是租户 B 的行；拒绝只认“0 行”或 42501。`TestTheEmbedderRoleCannotInsertKnowledge`、`…CannotChangeContent`、`…CannotGiveAVectorToARecordThatIsGone`、`…CannotRewriteAProjectionEvent`、`TestTheSweeperRoleTouchesOnlyRecordsThatAreDue`、`…SeesOnlyIdempotencyKeysPastTheirWindow`、`TestTheConverterRoleCannotRewriteAConversion`、`…CannotFailAJobThatIsStillLeased`、`TestTheImporterRoleCannotFailAnImportThatIsStillLeasedOrStillUploading`、`…DeletesOnlyExpiredTicketUses`、`TestTheImporterRoleCannotRewriteAnImport`；`TestTheBackgroundRolesStillDoTheirWork` 用真实的 store 函数确认每条后台路径仍改到行。
 
 **移除行（拿掉那一处控制，看到红，还原）**：① `embedder_docs` 恢复 `FOR ALL`：插入与改内容两个测试红；② 去掉 `memory_records` 的 embedder 触发器：改内容与“已不在的记录”两个测试红；③ 去掉 `projection_events` 的触发器：改事件的测试红；④ 去掉 `sweeper` 策略的时间条件：到期记录与幂等键两个测试红；⑤ 去掉 `knowledge_conversions` 的触发器：转换任务的测试红；⑥ 去掉 `knowledge_imports` 的触发器：导入的测试红；⑦ 去掉 converter 守卫里的租约条件：“仍在租约内的任务”测试红；⑧ 去掉 importer 守卫里的租约条件：“仍在租约内或仍在上传”测试红。
+
+**D97：同一个二进制的三种运行形态（第 20a 批，执行 D60 的“先拆进程”）**，2026-12-22，**决策人委托维护方决定**。设计在平台仓库 `docs/adr/cmi-two-run-forms-design.md`（第 6 节优先）。没有迁移，契约与 HTTP 接口不变；`deploy/kubernetes` 的清单这一批不动，仍跑 `serve`。
+
+**决定**：用子命令，不用环境变量：`idp-cmi api` 只跑接口，`idp-cmi worker` 只跑后台工作，`idp-cmi serve`（缺省）仍是两者合一。理由：平台的叠加层整个替换 ConfigMap 的 `/data`，变量会在那里丢掉；放进共用的 ConfigMap 又会传给 worker；子命令写错直接启动失败（`unknown command`）。
+
+**哪个形态起什么、接什么，只写在一处**：`cmd/idp-cmi/forms.go` 的表。`run`（`main.go`）先接线、后起循环（循环看不到还在布置的 store），每起一样都问这张表；启动日志一行 `run form`，字段 `form`、`started`、`wired`、`notConfigured`。
+
+| 起的 | `serve` | `api` | `worker` |
+|---|---|---|---|
+| `api`：对外的 HTTP 接口 | ✓ | ✓ | |
+| `query-endpoint-probe`：查询端点的探测（D59；解析读它的内存状态） | ✓ | ✓ | |
+| `originals-gate`：对象存储的门（唯一把“可达”设上的地方） | ✓ | ✓ | ✓ |
+| `expiry-sweep`：过期清扫、等原件的版本超期撤回（D95） | ✓ | | ✓ |
+| `conversion-and-file-endpoint`：转换的 worker、票据清理、摄入沙箱的文件端点（D61 到 D70） | ✓ | | ✓ |
+| `archive-import`：压缩包导入的 worker 与它的清扫（D81） | ✓ | | ✓ |
+| `projection-and-backfill`：投影与回填两个循环（D26、D79） | ✓ | | ✓ |
+| `consolidation-timer`：定时整合（D15） | ✓ | | ✓ |
+| `connectors-and-erasure-purge`：连接器同步与入库、擦除清理（D16、D20，同一个定时器） | ✓ | | ✓ |
+
+| 接的（不起循环） | `serve` | `api` | `worker` |
+|---|---|---|---|
+| `token-verifier` | ✓ | ✓ | |
+| `query-embedder` | ✓ | ✓ | |
+| `conversion-settings`：上传据此排转换任务；没配原件存储时三种形态都拒绝启动 | ✓ | ✓ | ✓ |
+| `document-embedder`：写记忆时的向量；投影与回填 | ✓ | ✓ | ✓ |
+| `consolidator`、`ingester`：接口里是手动整合、手动同步，worker 里是定时器 | ✓ | ✓ | ✓ |
+
+知识库的设置与配额（D55、D56）三种形态都设。文件端点与转换 worker 是一行，不分开起：两者之间只有数据库、对象存储和密钥。
+
+**worker 的探针**：`worker` 没有对外的监听，`/healthz` 与新的 `/readyz`（查数据库，3 秒）在指标监听（`IDP_METRICS_LISTEN`）上；这个地址为空或绑不上，`worker` 拒绝启动，运行中监听停了就退出。`serve` 与 `api` 照旧：为空就没有，绑不上只在标准错误写一行，另外也有 `/readyz`。停止时 `worker` 最多等循环 20 秒，被切断的由租约到期后接着做。
+
+**指标**：原来在接口的处理器里注册的那些（投影积压、`idp_cmi_db_up`、探测失败的计数、等对象存储的擦除）挪到 `internal/storemetrics`，三种形态都注册，数都来自数据库，所以各进程一致。新增 `idp_cmi_run_form{form}` 恒为 1，告警用它看少了哪一种（`absent(idp_cmi_db_up)` 会被还活着的那个掩盖）。`worker` 构造嵌入器时不带查询端点：不导出 `idp_cmi_query_endpoint_state`、`idp_cmi_query_endpoint_probes_total`，也不导出 `role="query"` 的最近成功时间（否则永远是 pending 与 0）。
+
+**“在等对象存储的擦除”改从数据库得出**：原来是进程内存里的一张表，谁试过谁知道，别的进程做完了它也不知道。库里原有的字段分不出“等存储”与“存储拒绝”，也没有开始等的时间（`at` 每次重试都变），所以清理在存失败的域时往 `erasures.domains`（jsonb）里那个域多写一个 `waitingSince`：第一次等的时间，重试时保留，成功或真正失败时去掉。**不是迁移**：列没变，上一个发布的二进制忽略这个键；擦除接口不显示它。`erasures` 只有租户自己的策略，所以按租户逐个绑定，在一个事务的一批语句里数完；查不到时不导出，不给假的 0。
+
+**测试**：`cmd/idp-cmi/forms_test.go`（表与启动器）；`tests/integration/run_forms_test.go` 编译真正的二进制（带 `-race`）、用真实的 PostgreSQL 与替身跑起来：`TestTheAPIAndTheWorkerShareTheWork`、`TestServeStillDoesEverything`、`TestTheWorkerNeedsItsMetricsListener`、`TestTheAPIRefusesConversionWithoutOriginals`；`tests/integration/waiting_erasures_test.go`；`internal/observability/listener_test.go`。
+
+**移除行（在隔离的副本里拿掉那一处控制，看到红）**：① `api` 去掉 `conversion-settings`：上传 PDF 得 NOT_CONFIGURED；② `api` 去掉 `document-embedder`：“the memory was written without its vector”；③ `api` 去掉 `consolidator`、④ 去掉 `ingester`：手动整合、登记连接器得 503；⑤ `api` 去掉探测：查询一直不到查询端点；⑥ `api` 去掉门：上传一直“not reachable”；⑦ `worker` 去掉门：转换与导入做不完；⑧ `api` 也起文件端点：只有 `api` 时就转换了、文件端点应答 401、`worker` 起不来；⑨ `worker` 不要求指标监听：没有地址、地址被占时都跑起来了；⑩ `worker` 带查询端点构造嵌入器：导出了 `query_endpoint_state`；⑪ 不为每种形态登记 store 的指标：`worker` 没有积压指标；⑫ 不写 `waitingSince`：两个进程都是 0；⑬ 每次重试都重设时间：等待时间归零；⑭ 真正失败时不去掉标记：仍算在等。①到⑨另有表的单元测试红。以上除 ⑨ 与 ⑫ 到 ⑭ 外都红在 `TestTheAPIAndTheWorkerShareTheWork`
+
+**顺带修正**：指标在启动中被抓取时，登记表的读写原来没有互斥（会使进程崩溃），现在先在锁里复制；`idp-cmi listening` 一行的 `tls` 原来在服务启动之后才读，与它竞争。
+
+**残余**：`embedding.query`、`rerank` 等节的密钥文件在装载配置时就读，所以 `worker` 用同一份配置文件时也要挂上它们；文件系统连接器（开发用）的目录两种形态都要挂：手动同步在 `api` 里列目录，取文件在 `worker` 里；告警规则与 Kubernetes 清单在第 20b 批改。

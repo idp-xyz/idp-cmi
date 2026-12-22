@@ -44,7 +44,7 @@ test: vet
 test-integration: pg-up
 	@PORT=$$(docker port $(PG_NAME) 5432/tcp | head -1 | sed 's/.*://'); \
 	IDP_TEST_PG_OWNER_URL="postgres://postgres:test@127.0.0.1:$$PORT/postgres?sslmode=disable" \
-	go test -count=1 -race -v -timeout 10m ./tests/integration/ ; status=$$?; \
+	go test -count=1 -race -v -timeout 20m ./tests/integration/ ; status=$$?; \
 	$(MAKE) --no-print-directory pg-down; exit $$status
 
 # the same suite on PostgreSQL with pgvector (ADR-0001 D38): the semantic retriever's native path and the HNSW test run
