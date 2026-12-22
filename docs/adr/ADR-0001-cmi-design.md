@@ -1383,3 +1383,35 @@ R04、R05 在评测测试（`TestRetrievalOnTheLargeSet`、`TestRetrievalOnTheHe
 **移除行（拿掉那一处控制，看到红，还原）**：① 去掉 `status = 'pending'`（选择与 UPDATE 两处）：`TestTheReaperTouchesOnlyExpiredPendingVersions` 红（现行版本被改，触发器以 `the sweeper may only expire an active version or withdraw a pending one (active -> revoked)` 拒绝；没有触发器时这就是静默的批量撤回）。② 去掉对 `running` 任务的保护：`TestAVersionBeingConvertedIsKept` 红（“a running job with a live lease keeps the version: 1, revoked”）。③ 去掉任务的创建时间：`TestAVersionWhoseOriginalJustArrivedIsKept` 红（“got 2”）与存原件子测试红。④ 去掉 `FOR UPDATE SKIP LOCKED` 与锁后的再判（先查后改）：`TestACommitAndTheReaperNeverBothWin` 两个子测试红（“the reaper waited for the row lock”）；存原件的子测试里版本被撤回（“status revoked, wanted pending”）。提交使版本生效的子测试在这一行只红在“等了锁”，因为 UPDATE 里硬写的 `pending` 兜住了结果：三层防线（锁、再判、`pending`）各自独立，这一行只拿掉前两层。
 
 **残余**：原件对象不删（同 D54，对象只在擦除时清除；撤回后删对象另议）；不通知上传者（以后随 KB11 的报告）；`duplicate` 等其他状态不在这一批；7 天内一直有活动（比如每隔几天手动重试）的版本不会被撤回，这是有意的；`memory_records` 的 `sweeper` 策略仍是 `FOR ALL`（不属于这一批）。
+
+**D96：后台角色只留它们用到的权限（第 6 批）**，2026-12-22，**决策人委托维护方决定**。设计在平台仓库 `docs/adr/cmi-background-roles-design.md`。
+
+**起因**：`app.role` 只是一个会话变量，任何能以应用角色执行 SQL 的代码都能设它，所以按角色的策略有多宽，后台任务出错或租户路径里出现注入时就能跨租户波及多大。D95 只把 `sweeper` 在文档和转换任务上收窄了；其余仍是 `FOR ALL`、没有 `WITH CHECK`：`embedder` 能在任何租户插入文档、改正文和可见范围，`converter` 能改已完成任务的 `result_key`，`importer` 能换掉导入的 `zip_key` 或租户，`sweeper` 能读删仍在有效期内的幂等键、改写记忆。
+
+**规则（迁移 0026，不改任何非测试的 Go 语句）**：策略按命令拆开，每个角色只能读它读的、改它改的、删它删的，**没有一个角色能插入**；策略管不到列，每个（表，角色）一个 `BEFORE UPDATE` 触发器列出这个角色可改的列，新加的列缺省不许改（每次写向量都要跑的两个 embedder 守卫把 `NEW` 抄进记录变量、把允许的列填回 `OLD` 的值，再用记录镜像比较 `*<> OLD`；其余用 `to_jsonb(NEW) - 允许的列`），拒绝是 42501，只在该角色下触发（租户路径与迁移属主不受影响）。
+
+| 角色 | 表 | 能做的 |
+|---|---|---|
+| embedder | `memory_records`、`knowledge_chunks` | 读；改向量与失败标记六列；记忆的非空向量只写给 `active` 且没有 `erasure_id` 的行 |
+| embedder | `knowledge_documents`、`tenant_policies` | 只读 |
+| embedder | `projection_events` | 读；改 `processed_at`、`attempts`、`claimed_until`、`claim_token` |
+| converter | `knowledge_conversions` | 读；只动到期或已死的任务：`queued → running`（`next_attempt_at <= now()`）、`running → running/failed`（`lease_until < now()`）；`result_*` 只能变成 NULL |
+| converter | `knowledge_ticket_uses` | 只读、只删已过期的行 |
+| importer | `knowledge_imports` | 读；`queued → running`、`running → running/failed`（`lease_until < now()`）、`uploading → failed`（建立超过 1 小时）；`zip_key`、`tenant_id` 等不可改 |
+| importer | `knowledge_import_entries` | 没有策略（没有代码在这个角色下碰它） |
+| sweeper | `memory_records` | 只见到期的行；只 `active → expired`，`version + 1` |
+| sweeper | `idempotency_keys` | 只读、只删超过 24 小时的行 |
+
+**与 D95 的关系**：同一个做法推到其余角色；D95 的 `sweeper_docs_read`、`sweeper_docs_update`、触发器与 `embedding_probe_references` 一字未改。D95 里“`memory_records` 的 `sweeper` 策略仍是 `FOR ALL`”这条残余由本条消除。
+
+**pgvector**：`memory_records`、`knowledge_chunks` 的守卫按名字排在维护 `embedding_v` 的触发器之前，所以副本只随数组变；直接写 `embedding_v` 的语句被拒。改这两个触发器的名字时要保持这个先后。
+
+**升级与回退**：上一个发布的副本还在服务时可以执行迁移（它的语句逐字节不变，仍被允许，已在运行的副本照常工作）。但上一个发布的副本一旦**重启**就拒绝启动（`postgres.Open` 要求库版本恰好等于二进制自带的版本，本仓库每个迁移都如此），所以迁移后要尽快滚动完；**退回上一个二进制需要恢复数据库**。迁移在一个事务里对换策略的表短暂取 `ACCESS EXCLUSIVE` 锁，挑空闲时段执行。
+
+**残余**：`embedder` 仍能读所有租户的记忆、块、文档（它的工作就是读正文算向量；要去掉得让嵌入按租户跑）；仍能改任何租户的向量与失败标记；块上“向量只写给现行文档”仍靠语句自己的条件（D80），触发器不查父文档；`sweeper_docs_read` 仍能读所有文档（D95）；`converter`、`importer` 只能在别的租户的任务已经死掉、到期或过期（租约过期的 `running`、到点的 `queued`、超过 1 小时的 `uploading`；导入的 `queued` 随时算到期）时认领它或判它失败，这就是它们的工作；`embedding_probe_references` 不动。
+
+**开销（本机实测，一个事务里 1000 个块的向量写回，1024 维；机器上有别的负载）**：三次取中位数，PostgreSQL 17 无守卫 265 ms、整行转 jsonb 的守卫 493 ms、记录镜像比较 289 ms；带 pgvector 170 / 260 / 202 ms。复测取七次中位数：264 / 489 / 217 ms 与 164 / 265 / 151 ms。整行转 jsonb 慢六成到九成，所以两个每次写回都跑的守卫用记录镜像比较，与无守卫的差别在测量波动之内（首轮 +9%、+19%，复测不高于无守卫）。
+
+**测试（`tests/integration/background_roles_test.go`，先写、先对着 0025 跑红）**：每次尝试用应用的登录角色，事务里 `app.tenant_id` 是租户 A、`app.role` 是被试角色、目标是租户 B 的行；拒绝只认“0 行”或 42501。`TestTheEmbedderRoleCannotInsertKnowledge`、`…CannotChangeContent`、`…CannotGiveAVectorToARecordThatIsGone`、`…CannotRewriteAProjectionEvent`、`TestTheSweeperRoleTouchesOnlyRecordsThatAreDue`、`…SeesOnlyIdempotencyKeysPastTheirWindow`、`TestTheConverterRoleCannotRewriteAConversion`、`…CannotFailAJobThatIsStillLeased`、`TestTheImporterRoleCannotFailAnImportThatIsStillLeasedOrStillUploading`、`…DeletesOnlyExpiredTicketUses`、`TestTheImporterRoleCannotRewriteAnImport`；`TestTheBackgroundRolesStillDoTheirWork` 用真实的 store 函数确认每条后台路径仍改到行。
+
+**移除行（拿掉那一处控制，看到红，还原）**：① `embedder_docs` 恢复 `FOR ALL`：插入与改内容两个测试红；② 去掉 `memory_records` 的 embedder 触发器：改内容与“已不在的记录”两个测试红；③ 去掉 `projection_events` 的触发器：改事件的测试红；④ 去掉 `sweeper` 策略的时间条件：到期记录与幂等键两个测试红；⑤ 去掉 `knowledge_conversions` 的触发器：转换任务的测试红；⑥ 去掉 `knowledge_imports` 的触发器：导入的测试红；⑦ 去掉 converter 守卫里的租约条件：“仍在租约内的任务”测试红；⑧ 去掉 importer 守卫里的租约条件：“仍在租约内或仍在上传”测试红。
