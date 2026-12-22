@@ -1,0 +1,111 @@
+# idp-cmi's background work (`idp-cmi worker`, ADR-0001 D97, D98): expiry, the conversion of originals and the ingest sandbox's file endpoint,
+# archive imports, embedding projection and backfill, the consolidation timer, connectors and the erasure purge. The members' requests do
+# not pass through it: while it is away, what they queue waits. One replica; more may run (every loop takes its work with a lock or a lease).
+#
+# It has no public listener and so no Service here. Its probes are plain http on the metrics port: a patch that changes the scheme of the
+# API's probes must not be applied to it (they have no scheme field). A deployment that sets knowledge.conversion adds to THIS Deployment
+# the port of the file endpoint (IDP_CMI_INGEST_LISTEN), the ticket key and the client secret, and the Service the sandbox calls.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: idp-cmi-worker
+  namespace: idp-cmi
+  labels:
+    app.kubernetes.io/component: cmi-worker
+spec:
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: cmi-worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/component: cmi-worker
+    spec:
+      serviceAccountName: idp-cmi
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: cmi-worker
+          image: idp-cmi
+          command: ["/usr/local/bin/idp-cmi", "worker"]
+          ports:
+            - name: metrics
+              containerPort: 9565
+          envFrom:
+            - configMapRef:
+                name: idp-cmi-env
+          env:
+            - name: IDP_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: idp-cmi-db
+                  key: service-url
+            # the API's files, which this form never reads: emptied, so that neither the server's private key nor the IdP's CA is mounted here
+            - name: IDP_CMI_TLS_CERT_FILE
+              value: ""
+            - name: IDP_CMI_TLS_KEY_FILE
+              value: ""
+            - name: IDP_IDENTITY_CA_FILE
+              value: ""
+            # checked at the start when originals are configured, and the file endpoint sends originals through it; the root file system is read-only
+            - name: IDP_CMI_TEMP_DIR
+              value: /var/cache/idp-cmi
+            # memory (ADR-0001 D81): the pod is 1.5Gi and the Go runtime is held to 1300MiB. The budget of the import jobs is its default, written
+            # out: a job takes 2 x its archive + 100 MiB from it, an archive is at most 128 MiB. Raise the limit with it
+            - name: GOMEMLIMIT
+              value: "1300MiB"
+            - name: IDP_CMI_IMPORT_MEMORY_BYTES
+              value: "536870912"
+          volumeMounts:
+            - name: scratch
+              mountPath: /var/cache/idp-cmi
+            - name: config
+              mountPath: /etc/idp/config
+              readOnly: true
+            - name: model-keys
+              mountPath: /etc/idp/model-keys
+              readOnly: true
+            - name: model-ca
+              mountPath: /etc/idp/model-ca
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            periodSeconds: 20
+          resources:
+            requests: {cpu: 200m, memory: 512Mi}
+            limits: {cpu: "2", memory: 1.5Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: scratch
+          emptyDir:
+            sizeLimit: 512Mi
+        - name: config
+          configMap:
+            name: idp-cmi-config
+        - name: model-keys
+          secret:
+            secretName: idp-cmi-model-keys
+        - name: model-ca
+          secret:
+            secretName: idp-cmi-model-ca
+            optional: true

@@ -136,7 +136,9 @@ func (a *API) authenticate(next http.Handler) http.Handler {
 			transport.WriteProblem(w, transport.Fail(http.StatusUnauthorized, "UNAUTHENTICATED", "invalid token"))
 			return
 		}
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalKey, p)))
+		in := r.WithContext(context.WithValue(r.Context(), principalKey, p))
+		next.ServeHTTP(w, in)
+		r.Pattern = in.Pattern // the mux notes the route it matched on the copy; the metrics and the span outside read it on theirs (D98)
 	})
 }
 

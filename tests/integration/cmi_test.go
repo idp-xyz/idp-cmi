@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -34,41 +35,74 @@ import (
 	"idp-cmi/internal/pdp"
 )
 
+// template is a database with the whole schema, made once per run of the package: every test's own database is a copy of it (about a tenth
+// of the time that all the migrations take, and there are hundreds). The login role is the server's, not a database's, so once is enough too.
+var template struct {
+	sync.Once
+	name string
+	err  error
+}
+
+func onServer(base, sql string) error {
+	conn, err := pgx.Connect(context.Background(), base)
+	if err != nil {
+		return err
+	}
+	defer conn.Close(context.Background())
+	_, err = conn.Exec(context.Background(), sql)
+	return err
+}
+
+func randomName(prefix string) string {
+	b := make([]byte, 6)
+	_, _ = rand.Read(b)
+	return prefix + hex.EncodeToString(b)
+}
+
+func onDatabase(base, name string) *url.URL {
+	u, _ := url.Parse(base)
+	u.Path = "/" + name
+	return u
+}
+
+// TestMain drops the template after the tests, for a server that outlives them.
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if template.name != "" {
+		_ = onServer(os.Getenv("IDP_TEST_PG_OWNER_URL"), "DROP DATABASE IF EXISTS "+template.name+" WITH (FORCE)")
+	}
+	os.Exit(code)
+}
+
+// scratchDB is a database of the test's own with the current schema, and the two connections to it.
 func scratchDB(t *testing.T) (ownerURL, serviceURL string) {
 	t.Helper()
 	base := os.Getenv("IDP_TEST_PG_OWNER_URL")
 	if base == "" {
 		t.Skip("IDP_TEST_PG_OWNER_URL not set (make test-integration)")
 	}
-	ctx := context.Background()
-	b := make([]byte, 6)
-	_, _ = rand.Read(b)
-	name := "idp_cmi_it_" + hex.EncodeToString(b)
-	conn, err := pgx.Connect(ctx, base)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := conn.Exec(ctx, "CREATE DATABASE "+name); err != nil {
-		t.Fatal(err)
-	}
-	conn.Close(ctx)
-	t.Cleanup(func() {
-		c, err := pgx.Connect(context.Background(), base)
-		if err == nil {
-			_, _ = c.Exec(context.Background(), "DROP DATABASE IF EXISTS "+name+" WITH (FORCE)")
-			c.Close(context.Background())
+	const login, password = "idp_cmi_it_svc", "it-service-password"
+	template.Do(func() {
+		template.name = randomName("idp_cmi_it_template_")
+		if template.err = onServer(base, "CREATE DATABASE "+template.name); template.err != nil {
+			return
+		}
+		owner := onDatabase(base, template.name).String()
+		if _, template.err = postgres.Migrate(context.Background(), owner); template.err == nil {
+			template.err = postgres.EnsureLogin(context.Background(), owner, login, password)
 		}
 	})
-	u, _ := url.Parse(base)
-	u.Path = "/" + name
+	if template.err != nil {
+		t.Fatal(template.err)
+	}
+	name := randomName("idp_cmi_it_")
+	if err := onServer(base, "CREATE DATABASE "+name+" TEMPLATE "+template.name); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = onServer(base, "DROP DATABASE IF EXISTS "+name+" WITH (FORCE)") })
+	u := onDatabase(base, name)
 	ownerURL = u.String()
-	if _, err := postgres.Migrate(ctx, ownerURL); err != nil {
-		t.Fatal(err)
-	}
-	if err := postgres.EnsureLogin(ctx, ownerURL, "idp_cmi_it_svc", "it-service-password"); err != nil {
-		t.Fatal(err)
-	}
-	u.User = url.UserPassword("idp_cmi_it_svc", "it-service-password")
+	u.User = url.UserPassword(login, password)
 	return ownerURL, u.String()
 }
 

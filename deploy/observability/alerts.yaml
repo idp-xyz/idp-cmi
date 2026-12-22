@@ -1,6 +1,10 @@
 # Prometheus rules for idp-cmi. Plain rule-file format (promtool check rules), not a CRD: wrap it in
 # a PrometheusRule if your Prometheus is run by the operator. Metric names come from internal/api
 # and internal/observability; tests/deploy checks that every idp_cmi_ name used here is exported.
+#
+# The service runs as `api` and `worker` (or as one `serve`; ADR-0001 D97, D98), and every process exports idp_cmi_run_form{form} = 1. What is
+# read from the database (idp_cmi_db_up, the projection's backlog, the erasures that wait) comes from both: absent() of such a metric says
+# nothing about one form while the other is there, and a value is the same in every process: take the max, never the sum.
 groups:
   - name: idp-cmi-slo
     rules:
@@ -18,19 +22,26 @@ groups:
   - name: idp-cmi-alerts
     rules:
       - alert: IdpCmiMetricsMissing
-        expr: absent(idp_cmi_db_up)
+        expr: absent(idp_cmi_run_form{form=~"api|serve"})
         for: 5m
         labels: {severity: critical}
         annotations:
-          summary: idp-cmi exports no metrics
-          description: No idp-cmi replica is being scraped (down, or the metrics listener / scrape config is broken). Nothing else here can fire until it is back.
+          summary: no idp-cmi API is there
+          description: No process of idp-cmi that serves the API (form api or serve) is being scraped - down, or the metrics listener / scrape config is broken. The rules about requests cannot fire until it is back. The worker has its own alert, IdpCmiWorkerMissing.
+      - alert: IdpCmiWorkerMissing
+        expr: absent(idp_cmi_run_form{form=~"worker|serve"})
+        for: 10m
+        labels: {severity: critical}
+        annotations:
+          summary: no idp-cmi worker is there
+          description: Nothing does idp-cmi's background work (form worker or serve). The API answers and queues, but no original is converted, no archive imported, no connector synchronised, no erasure purged, nothing gets a vector later and nothing expires. The work is taken up when a worker is back. Look at the Deployment idp-cmi-worker and its log.
       - alert: IdpCmiDatabaseDown
         expr: min(idp_cmi_db_up) == 0
         for: 2m
         labels: {severity: critical}
         annotations:
           summary: an idp-cmi replica cannot reach PostgreSQL
-          description: /readyz fails on that replica, so it is out of rotation. Check PostgreSQL first, then the NetworkPolicy and the credentials Secret.
+          description: /readyz fails on that replica - an API replica is out of rotation, a worker does no background work. Which one - idp_cmi_db_up == 0 and idp_cmi_run_form of the same instance. Check PostgreSQL first, then the NetworkPolicy (each form has its own) and the credentials Secret.
       - alert: IdpCmiErrorBudgetBurnFast
         expr: (idp_cmi:errors:rate5m / clamp_min(idp_cmi:requests:rate5m, 1e-9)) > 0.07 and idp_cmi:requests:rate5m > 0.05
         for: 5m
@@ -52,12 +63,12 @@ groups:
           summary: p95 of context resolution above 1 s
           description: Usually the database (check connections and slow queries) or a large embedding backlog degrading retrieval.
       - alert: IdpCmiProjectionBacklog
-        expr: idp_cmi_projection_oldest_age_seconds > 600
+        expr: max(idp_cmi_projection_oldest_age_seconds) > 600
         for: 10m
         labels: {severity: warning}
         annotations:
           summary: the embedding projection is more than 10 minutes behind
-          description: Vector retrieval misses recent writes (full-text still finds them). Check the embedding endpoint and the projection log lines "embedding projection failed".
+          description: Vector retrieval misses recent writes (full-text still finds them). Check that the worker is there (IdpCmiWorkerMissing), then the embedding endpoint and the worker's log lines "embedding project failed".
       - alert: IdpCmiWritesFlaggedHigh
         expr: sum(rate(idp_cmi_memory_writes_total{outcome="flagged"}[15m])) / clamp_min(sum(rate(idp_cmi_memory_writes_total[15m])), 1e-9) > 0.2 and sum(rate(idp_cmi_memory_writes_total[15m])) > 0.01
         for: 15m

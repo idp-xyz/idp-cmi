@@ -1,5 +1,7 @@
-# idp-cmi: the API, the expiry sweeper and the embedding backfill in one Deployment. Replicas share
-# nothing but the database; the sweeper and the backfill are idempotent, so any number may run.
+# idp-cmi in its two run forms (ADR-0001 D97, D98): this file is the API (`idp-cmi api`, the Deployment and the Service idp-cmi) and what both
+# forms share, the ServiceAccount and the two ConfigMaps; worker.yaml is the background work (`idp-cmi worker`, the Deployment
+# idp-cmi-worker). The API alone queues and never does conversions, imports, connector jobs, erasure purges, projection and expiry:
+# the two are deployed together. Replicas of either share nothing but the database and the object store, so any number may run.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -7,6 +9,8 @@ metadata:
   namespace: idp-cmi
 automountServiceAccountToken: false
 ---
+# The settings of both forms, one ConfigMap so that they cannot differ in what they must agree on (the originals' bucket, the configuration
+# file). A form ignores the settings that are only the other's; what names a file the worker is not given is emptied in worker.yaml.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -102,7 +106,7 @@ spec:
       containers:
         - name: cmi
           image: idp-cmi
-          command: ["/usr/local/bin/idp-cmi", "serve"]
+          command: ["/usr/local/bin/idp-cmi", "api"]
           ports:
             - name: api
               containerPort: 8550
@@ -120,14 +124,12 @@ spec:
             # downloads of originals are verified through an (unlinked) file here; the root file system is read-only
             - name: IDP_CMI_TEMP_DIR
               value: /var/cache/idp-cmi
-            # memory (ADR-0001 D81): the pod is 1.5Gi and the Go runtime is held to 1300MiB. The worst case is an archive being received
-            # (256 MiB), an import job (up to 512 MiB), originals being received (256 MiB) and the service's own heap (under 250 MiB). The two
-            # import budgets are their defaults, written out: a job takes 2 x its archive + 100 MiB from the first, an archive of at most
-            # 128 MiB, one tenant at most half of the second
+            # memory (ADR-0001 D81): the pod is 1.5Gi and the Go runtime is held to 1300MiB, as when the import ran here too (the sizes of the
+            # two forms are to be measured before they are changed). What this form holds at worst: archives being received (256 MiB, the
+            # budget below, its default written out; one tenant at most half), originals being received (256 MiB) and its own heap
+            # (under 250 MiB). The memory of the import jobs is the worker's
             - name: GOMEMLIMIT
               value: "1300MiB"
-            - name: IDP_CMI_IMPORT_MEMORY_BYTES
-              value: "536870912"
             - name: IDP_CMI_IMPORT_UPLOAD_BYTES
               value: "268435456"
           volumeMounts:

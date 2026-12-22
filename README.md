@@ -52,7 +52,7 @@ consolidation:   # ADR-0001 D15: OpenAI 兼容 /v1/chat/completions；不配则�
 
 `authorization.pdp`（可选，D23）指向 OPA 风格的决策端点；`authorization.approvals`（可选，D30，`url`、`caFile`、`timeout`）指向核验审批引用的审批系统。租户策略（`PUT /api/v1/policy`）中 `externalModelCeiling`（D29，缺省 internal）限定送往嵌入与整合模型的敏感级别，`requireApproval`（D30）要求接纳候选时带审批引用。`IDP_CMI_INGEST`（缺省 10s）是连接器、擦除与投影 Worker 的轮询间隔；`make test-live`（`IDP_LIVE_OPENAI_URL`、`IDP_LIVE_MODEL`）对真实模型跑整合门禁。
 
-Kubernetes 清单在 `deploy/kubernetes`（未在集群上应用；`tests/deploy` 保证其内部一致）。
+Kubernetes 清单在 `deploy/kubernetes`：接口与后台工作是两个 Deployment（`idp-cmi`、`idp-cmi-worker`），由平台仓库的叠加层组合并在 kind 上验收；`tests/deploy` 保证其内部一致。
 
 运行：`idp-cmi migrate`（owner 连接）→ `idp-cmi ensure-login idp_cmi_svc` → `idp-cmi seed-tenant acme` → `idp-cmi serve`（或分成 `api` 与 `worker`，见下一节；环境变量见 `cmd/idp-cmi/main.go` 的注释）。开发模式下 `idp-cmi dev-token TENANT SUBJECT ROLE...` 签发 HS256 令牌。
 
@@ -64,7 +64,7 @@ Kubernetes 清单在 `deploy/kubernetes`（未在集群上应用；`tests/deploy
 
 | 命令 | 跑什么 | 什么时候用 |
 |---|---|---|
-| `idp-cmi serve`（缺省） | 接口与全部后台工作，一个进程 | 开发、单进程的小部署；`deploy/kubernetes` 的清单现在用它 |
+| `idp-cmi serve`（缺省） | 接口与全部后台工作，一个进程 | 开发、单进程的小部署 |
 | `idp-cmi api` | 只有接口：HTTP（`IDP_CMI_LISTEN`）、查询端点的探测；上传照样排转换任务，写记忆照样当场算向量，手动整合与手动同步照样能用（同步只排队） | 不让大的导入、转换、向量补算与成员的检索抢内存和 CPU。**旁边必须有 `worker`**，否则排队的转换、导入、连接器任务、擦除清理、投影、过期清扫都没有人做 |
 | `idp-cmi worker` | 只有后台工作，加摄入沙箱的文件端点（`IDP_CMI_INGEST_LISTEN`）；没有对外的接口，不需要验证令牌的配置 | 与 `api` 成对部署；多副本安全 |
 
@@ -72,7 +72,8 @@ Kubernetes 清单在 `deploy/kubernetes`（未在集群上应用；`tests/deploy
 - 摄入沙箱的 `IDP_SANDBOX_FILES_URL`（与 `endpointUrl` 一致）要指向 `worker`。
 - `IDP_CMI_IMPORT_UPLOAD_BYTES` 归 `api`，`IDP_CMI_IMPORT_MEMORY_BYTES` 归 `worker`；两者都要数据库、对象存储、文档的嵌入端点和可写的临时目录。只在一种形态里用的环境变量，另一种不看。
 - 启动日志的 `run form` 一行列出这个进程起了什么、接了什么、哪些没有配置；指标 `idp_cmi_run_form{form}` 说明它是哪一种。`idp_cmi_query_endpoint_state` 只有接口一侧有，`idp_cmi_conversions_total` 只有后台一侧有；积压、等对象存储的擦除两个指标来自数据库，两边相同，**不要相加**。
-- 从 `serve` 换过去时先起 `worker`，再把文件端点的地址改过去，最后把 `serve` 换成 `api`；倒回来反着做。
+- Kubernetes（`deploy/kubernetes`，ADR-0001 D98）：Deployment `idp-cmi` 跑 `api`（2 副本，标签 `app.kubernetes.io/component: cmi`），`idp-cmi-worker` 跑 `worker`（1 副本，`cmi-worker`，探针走指标端口的明文 HTTP）；共用 ConfigMap `idp-cmi-env` 与 `idp-cmi-config`，各有自己的 NetworkPolicy。`worker` 不挂 TLS 私钥与身份 CA，清单里把那三个变量置空。开了 `knowledge.conversion` 的叠加层只给 `worker` 加：文件端点的端口与 Service、票据密钥、客户端密钥、到系统网关与令牌端点的出站。
+- **从 `serve` 换过去的次序**：① 先起 `worker`，同时放开它要到的地方（网关与摄入沙箱那边的策略也要放它进来），旧 pod 原有的放行先留着；② 把文件端点的 Service 改选 `worker`；③ 把接口换成 `api`；④ 收掉只给旧 pod 的放行；⑤ 换告警规则。两种进程同时认领任务是安全的（锁与租约）。先收策略会把旧 pod 从系统网关切开，它们手里的转换任务会白白消耗重试次数。**退回反着做**，没有迁移。告警规则要在 `api` 与 `worker` 都起来之后才换：它们读 `idp_cmi_run_form`，D97 之前的发布不导出。
 
 ## 升级到有知识库的版本（ADR-0001 第 24 节）
 

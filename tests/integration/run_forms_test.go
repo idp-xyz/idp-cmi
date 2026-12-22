@@ -2,6 +2,7 @@ package integration
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -167,6 +168,9 @@ func newRig(t *testing.T) *rig {
 	t.Helper()
 	ownerURL, serviceURL := scratchDB(t)
 	inProcess := newEnvOn(t, ownerURL, serviceURL)
+	if on, _ := inProcess.store.Vectors(context.Background()); on {
+		t.Skip("which process does what does not depend on the vector column: make test-integration, on a PostgreSQL without pgvector, runs this")
+	}
 	r := &rig{t: t, bin: cmiBinary(t), api: freeAddr(t), files: freeAddr(t), s3: &fakeS3{}, docs: t.TempDir()}
 	e := *inProcess
 	e.api = &httptest.Server{URL: "http://" + r.api}
@@ -195,9 +199,9 @@ embedding:
   model: m
   floor: 0.3
   lexicalBlend: 0.5
-  backfill: 300ms
+  backfill: 100ms
   query: {baseUrl: %[1]s/queries/v1}
-consolidation: {baseUrl: %[1]s/chat/v1, model: distill, source: distiller, interval: 300ms}
+consolidation: {baseUrl: %[1]s/chat/v1, model: distill, source: distiller, interval: 100ms}
 knowledge:
   conversion:
     enabled: true
@@ -208,14 +212,14 @@ knowledge:
     workloadTenant: system
     workloadSubject: svc-cmi-ingest
     endpointUrl: http://%[4]s
-    interval: 200ms
+    interval: 100ms
 `, models.URL, r.sandbox.URL(), file("client.secret", "s"), r.files))
 	r.vars = map[string]string{
 		"IDP_DATABASE_URL": serviceURL, "IDP_CMI_CONFIG": config, "IDP_CMI_LISTEN": r.api,
 		"IDP_DEV_MODE": "true", "IDP_DEV_SECRET": devSecret, "IDP_CMI_ISSUER": profile.Issuer, "IDP_CMI_AUDIENCE": profile.Audience,
 		"IDP_CMI_ORIGINALS_ENDPOINT": s3.URL, "IDP_CMI_ORIGINALS_BUCKET": "originals", "IDP_CMI_ORIGINALS_ACCESS_KEY_FILE": file("access", "a"), "IDP_CMI_ORIGINALS_SECRET_KEY_FILE": file("secret", "s"),
 		"IDP_CMI_INGEST_LISTEN": r.files, "IDP_CMI_INGEST_TICKET_KEY_FILE": file("ticket.key", "3f9a1c7e5b2d8046a1f3c9e7b5d20486c1e3a5f79b2d4086"),
-		"IDP_CMI_TEMP_DIR": t.TempDir(), "IDP_CMI_FILESYSTEM_ROOT": r.docs, "IDP_CMI_SWEEP": "300ms", "IDP_CMI_INGEST": "300ms",
+		"IDP_CMI_TEMP_DIR": t.TempDir(), "IDP_CMI_FILESYSTEM_ROOT": r.docs, "IDP_CMI_SWEEP": "100ms", "IDP_CMI_INGEST": "100ms",
 	}
 	return r
 }
@@ -534,7 +538,7 @@ func TestTheAPIAndTheWorkerShareTheWork(t *testing.T) {
 		return r.count(`SELECT count(*) FROM memory_records WHERE scope_id = 'thr-timer' AND kind = 'semantic'`)
 	}
 	// ten intervals of every loop: nothing is done, and nothing listens for the sandbox
-	time.Sleep(3 * time.Second)
+	time.Sleep(time.Second)
 	for what, ok := range r.done(w) {
 		if ok {
 			t.Errorf("%s was done with only the api running", what)

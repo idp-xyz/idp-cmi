@@ -29,7 +29,7 @@ spec:
         - {protocol: UDP, port: 53}
         - {protocol: TCP, port: 53}
 ---
-# cmi: ingress on the API port from the HOST and EER namespaces and the ingress controller, metrics
+# cmi (the API): ingress on the API port from the HOST and EER namespaces and the ingress controller, metrics
 # from the monitoring namespace; egress to PostgreSQL, the IdP (JWKS) and the model endpoints
 # (embeddings, consolidation).
 apiVersion: networking.k8s.io/v1
@@ -79,6 +79,54 @@ spec:
             cidr: 203.0.113.10/32       # the IdP (JWKS)
       ports:
         - {protocol: TCP, port: 443}
+    - to:
+        - ipBlock:
+            cidr: 203.0.113.20/32       # model endpoints (embeddings, consolidation)
+      ports:
+        - {protocol: TCP, port: 443}
+    - to:
+        - ipBlock:
+            cidr: 203.0.113.40/32       # knowledge originals on kind: the host RustFS; tests/kind replaces this address
+      ports:
+        - {protocol: TCP, port: 19510}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+      ports:
+        - {protocol: TCP, port: 4318}   # OTLP/HTTP
+---
+# cmi-worker (the background work): ingress for its metrics and probes only; egress to PostgreSQL, the model endpoints (projection and
+# backfill, consolidation), the originals' store and the OTLP collector. Not the IdP: it verifies no tokens. A deployment that converts
+# originals (knowledge.conversion) adds, for these pods and not for the API's: ingress on the file endpoint's port from the ingest sandbox,
+# egress to the system gateway and to the token endpoint. One with connectors adds egress to their sources.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cmi-worker
+  namespace: idp-cmi
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: cmi-worker
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+      ports:
+        - {protocol: TCP, port: 9565}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: databases
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: postgresql
+      ports:
+        - {protocol: TCP, port: 5432}
     - to:
         - ipBlock:
             cidr: 203.0.113.20/32       # model endpoints (embeddings, consolidation)

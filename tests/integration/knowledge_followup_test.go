@@ -68,8 +68,9 @@ func TestExpiredNewestVersionDoesNotResurrectAnOlderOne(t *testing.T) {
 		t.Fatalf("sweep %d %v", n, err)
 	}
 	check("after the sweep")
-	// the same, a time in the middle of v2's life: as-of then shows v2, as-of before v2 started shows v1
-	mid := resolveKnowledge(e, "carol", "ratecard", map[string]any{"asOf": map[string]any{"valid": time.Now().Add(-time.Hour).UTC().Format(time.RFC3339), "recorded": time.Now().UTC().Format(time.RFC3339)}})
+	// the same, a time in the middle of v2's life: as-of then shows v2, as-of before v2 started shows v1. What is recorded by now, to the
+	// fraction: cut to the second it could fall between the writing of v1 and of v2, and then v1 is the right answer
+	mid := resolveKnowledge(e, "carol", "ratecard", map[string]any{"asOf": map[string]any{"valid": time.Now().Add(-time.Hour).UTC().Format(time.RFC3339), "recorded": time.Now().UTC().Format(time.RFC3339Nano)}})
 	if len(items(mid)) != 0 && !has(mid, "newrate2026") {
 		t.Fatalf("as of an hour ago: %v", items(mid))
 	}

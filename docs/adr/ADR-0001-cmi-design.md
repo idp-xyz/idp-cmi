@@ -1456,4 +1456,20 @@ R04、R05 在评测测试（`TestRetrievalOnTheLargeSet`、`TestRetrievalOnTheHe
 
 **顺带修正**：指标在启动中被抓取时，登记表的读写原来没有互斥（会使进程崩溃），现在先在锁里复制；`idp-cmi listening` 一行的 `tls` 原来在服务启动之后才读，与它竞争。
 
-**残余**：`embedding.query`、`rerank` 等节的密钥文件在装载配置时就读，所以 `worker` 用同一份配置文件时也要挂上它们；文件系统连接器（开发用）的目录两种形态都要挂：手动同步在 `api` 里列目录，取文件在 `worker` 里；告警规则与 Kubernetes 清单在第 20b 批改。
+**残余**：`embedding.query`、`rerank` 等节的密钥文件在装载配置时就读，所以 `worker` 用同一份配置文件时也要挂上它们；文件系统连接器（开发用）的目录两种形态都要挂：手动同步在 `api` 里列目录，取文件在 `worker` 里；告警规则与 Kubernetes 清单在第 20b 批改（D98）。
+
+**D98：两种运行形态各一个 Deployment（第 20b 批，落实 D97 的部署）**，2026-12-22，**决策人委托维护方决定**。设计在平台仓库 `docs/adr/cmi-two-run-forms-design.md`（第 6.2 节）。没有迁移，契约与 HTTP 接口不变。
+
+**清单（`deploy/kubernetes`）**：Deployment `idp-cmi` 跑 `api`（2 副本，`component: cmi`，探针走接口端口）；新的 `idp-cmi-worker`（`worker.yaml`）跑 `worker`（1 副本，`component: cmi-worker`，探针 `/readyz`、`/healthz` 走指标端口的明文 HTTP，不写 `scheme`：叠加层给接口探针换 `scheme` 的补丁不能打到它）。Service `idp-cmi` 只选接口。策略 `cmi` 一条不减；新的 `cmi-worker` 入站只有指标，出站是数据库、模型、原件、可观测性，没有身份系统（它不验令牌）。转换要的端口、票据密钥、客户端密钥、系统网关与令牌端点由叠加层只加给 worker，组件清单里不声明 `ingest` 端口。两者的内存请求与上限不变（先拆开，量过再调）；导入的两个预算各归各的形态。
+
+**worker 与接口共用 ConfigMap，但不挂它不读的文件**：考虑过三种做法。① 共用并照样挂上 TLS 与身份 CA：worker 就拿着它用不到的服务器私钥，不取。② 给 worker 单独的 ConfigMap：两边必须一致的设置（原件的桶、配置文件）会各写一份，而且平台的叠加层整个替换 `/data`，忘了替换第二份时 worker 会拿着样例设置跑起来，没有报错，不取。③ **取**：共用 `idp-cmi-env`，worker 在自己的 `env` 里把 `IDP_CMI_TLS_CERT_FILE`、`IDP_CMI_TLS_KEY_FILE`、`IDP_IDENTITY_CA_FILE` 置空（`env` 盖过 `envFrom`，空值等于没设）。清单测试按容器最终得到的环境核对：点名的文件都挂上，不挂的不点名。
+
+**告警（`deploy/observability`）**：`IdpCmiMetricsMissing` 从 `absent(idp_cmi_db_up)` 改为 `absent(idp_cmi_run_form{form=~"api|serve"})`：原来只要另一种形态还在就不响。新增 `IdpCmiWorkerMissing`（10 分钟，critical）。`IdpCmiProjectionBacklog` 取 `max`：各进程的数来自数据库、彼此相同，原来每个进程报一条。规则要在两种形态都换成新发布之后再上（D97 之前不导出 `idp_cmi_run_form`）。
+
+**顺带修正：需要令牌的路由在请求指标里都记成 `unmatched`**。mux 把匹配到的路由写在它收到的那个请求上，而 `authenticate` 交给它的是带身份的副本（`WithContext`），外层的指标与跟踪读的是原来那个。于是 `IdpCmiResolveSlow`（`route="POST /v1/context/resolve"`）从来不会响，跨度名带着原始路径。改为路由之后把 `Pattern` 写回外层的请求。没有令牌或没有匹配的请求仍是 `unmatched`。测试：`internal/api/stack_test.go`（真实的一整层，先红）；`tests/deploy` 核对规则里点名的路由在接口里确实有；`alerts_test.yaml` 有一条解析变慢时会响的用例。
+
+**次序**：先 worker（连同两侧为它放开的策略，旧 pod 原有的放行留着），再文件端点的 Service，再接口，最后收掉只给旧 pod 的放行；倒回来反着做。在一次性集群上走过一遍（第一步起一直有 PDF 在上传）：换过去再换回来，68 份转换全部成功，都只用了一次尝试。
+
+**集成测试的时间**：运行形态的测试在 CI 上一共约 20 秒，第 20a 批那次多出的三分钟主要是那台运行器慢（同样的测试 356 秒对 537 秒）；最费时的是错误矩阵、建库与等磁盘。测试用的 PostgreSQL 用完即弃，改为不等落盘（Makefile 的 `PG_FLAGS`）；每个测试的库从一个迁移好的模板库复制，不再各跑一遍迁移；错误矩阵的 138 行各有自己的库，改为四行并行；运行形态的测试把循环间隔从 200–300 毫秒缩到 100 毫秒（“只有接口时什么都不做”仍等十个间隔），并且只在不带 pgvector 的那一轮跑（它们不依赖向量列）。
+
+**残余**：`knowledge.conversion.tokenCaFile` 若指向身份 CA，叠加层要自己给 worker 挂上；一个 worker 停着时后台工作就等着（不在成员的请求路径上），要两个就改副本数，并把 `conversion.concurrency` 按副本数分。

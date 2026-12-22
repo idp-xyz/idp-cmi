@@ -3,6 +3,9 @@ PG_IMAGE ?= ghcr.io/idp-xyz/mirror:public.ecr.aws__docker__library__postgres__17
 PG_NAME  ?= idp-cmi-test-pg
 PGVECTOR_IMAGE ?= ghcr.io/idp-xyz/mirror:docker.io__pgvector__pgvector__0.8.7-pg17
 
+# the server of the tests is thrown away with its data: it need not wait for the disk at every commit, which is most of what the suite would wait for
+PG_FLAGS ?= -c fsync=off -c synchronous_commit=off -c full_page_writes=off
+
 .PHONY: build test vet test-integration test-integration-pgvector test-eval test-longmemeval e2e test-live pg-up pg-down
 
 # Retrieval evaluation on the labelled set (ADR-0001 D27); UPDATE=1 regenerates docs/eval. Also runs the smoke guard of the hybrid
@@ -54,7 +57,7 @@ test-integration-pgvector:
 pg-up:
 	@docker rm -f $(PG_NAME) >/dev/null 2>&1 || true
 	@bash deploy/pull-image.sh $(PG_IMAGE)
-	@docker run -d --name $(PG_NAME) -e POSTGRES_PASSWORD=test -p 127.0.0.1::5432 $(PG_IMAGE) >/dev/null
+	@docker run -d --name $(PG_NAME) -e POSTGRES_PASSWORD=test -p 127.0.0.1::5432 $(PG_IMAGE) $(PG_FLAGS) >/dev/null
 	@for i in $$(seq 1 60); do docker exec $(PG_NAME) pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 && break; sleep 0.5; done
 
 pg-down:

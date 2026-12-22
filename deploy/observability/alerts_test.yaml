@@ -15,20 +15,81 @@ tests:
           - exp_labels: {severity: critical}
             exp_annotations:
               summary: an idp-cmi replica cannot reach PostgreSQL
-              description: /readyz fails on that replica, so it is out of rotation. Check PostgreSQL first, then the NetworkPolicy and the credentials Secret.
-  - name: no metrics at all
+              description: /readyz fails on that replica - an API replica is out of rotation, a worker does no background work. Which one - idp_cmi_db_up == 0 and idp_cmi_run_form of the same instance. Check PostgreSQL first, then the NetworkPolicy (each form has its own) and the credentials Secret.
+  - name: the API is gone and the worker still answers
     interval: 1m
     input_series:
-      - series: 'up{job="x"}'
-        values: '1 1 1 1 1 1 1 1'
+      - series: 'idp_cmi_run_form{instance="w",form="worker"}'
+        values: '1+0x15'
+      - series: 'idp_cmi_db_up{instance="w"}'
+        values: '1+0x15'
     alert_rule_test:
+      - {eval_time: 15m, alertname: IdpCmiWorkerMissing, exp_alerts: []}
       - eval_time: 7m
         alertname: IdpCmiMetricsMissing
         exp_alerts:
           - exp_labels: {severity: critical}
+            exp_annotations: &api-gone
+              summary: no idp-cmi API is there
+              description: No process of idp-cmi that serves the API (form api or serve) is being scraped - down, or the metrics listener / scrape config is broken. The rules about requests cannot fire until it is back. The worker has its own alert, IdpCmiWorkerMissing.
+  - name: the worker is gone and the API still answers
+    interval: 1m
+    input_series:
+      - series: 'idp_cmi_run_form{instance="a",form="api"}'
+        values: '1+0x15'
+      - series: 'idp_cmi_db_up{instance="a"}'
+        values: '1+0x15'
+    alert_rule_test:
+      - {eval_time: 15m, alertname: IdpCmiMetricsMissing, exp_alerts: []}
+      - {eval_time: 8m, alertname: IdpCmiWorkerMissing, exp_alerts: []}   # a worker that is being replaced
+      - eval_time: 12m
+        alertname: IdpCmiWorkerMissing
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations: &worker-gone
+              summary: no idp-cmi worker is there
+              description: Nothing does idp-cmi's background work (form worker or serve). The API answers and queues, but no original is converted, no archive imported, no connector synchronised, no erasure purged, nothing gets a vector later and nothing expires. The work is taken up when a worker is back. Look at the Deployment idp-cmi-worker and its log.
+  - name: no metrics at all
+    interval: 1m
+    input_series:
+      - series: 'up{job="x"}'
+        values: '1+0x15'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: IdpCmiMetricsMissing
+        exp_alerts: [{exp_labels: {severity: critical}, exp_annotations: *api-gone}]
+      - eval_time: 12m
+        alertname: IdpCmiWorkerMissing
+        exp_alerts: [{exp_labels: {severity: critical}, exp_annotations: *worker-gone}]
+  - name: one process that is both forms
+    interval: 1m
+    input_series:
+      - series: 'idp_cmi_run_form{instance="s",form="serve"}'
+        values: '1+0x15'
+    alert_rule_test:
+      - {eval_time: 15m, alertname: IdpCmiMetricsMissing, exp_alerts: []}
+      - {eval_time: 15m, alertname: IdpCmiWorkerMissing, exp_alerts: []}
+  - name: resolving is slow, and other routes are not
+    interval: 1m
+    input_series:
+      - series: 'idp_cmi_http_request_duration_seconds_bucket{route="POST /v1/context/resolve",le="1"}'
+        values: '0+10x40'
+      - series: 'idp_cmi_http_request_duration_seconds_bucket{route="POST /v1/context/resolve",le="5"}'
+        values: '0+60x40'
+      - series: 'idp_cmi_http_request_duration_seconds_bucket{route="POST /v1/context/resolve",le="+Inf"}'
+        values: '0+60x40'
+      - series: 'idp_cmi_http_request_duration_seconds_bucket{route="GET /readyz",le="1"}'
+        values: '0+6000x40'
+      - series: 'idp_cmi_http_request_duration_seconds_bucket{route="GET /readyz",le="+Inf"}'
+        values: '0+6000x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: IdpCmiResolveSlow
+        exp_alerts:
+          - exp_labels: {severity: warning}
             exp_annotations:
-              summary: idp-cmi exports no metrics
-              description: No idp-cmi replica is being scraped (down, or the metrics listener / scrape config is broken). Nothing else here can fire until it is back.
+              summary: p95 of context resolution above 1 s
+              description: Usually the database (check connections and slow queries) or a large embedding backlog degrading retrieval.
   - name: a projection that stays behind
     interval: 1m
     input_series:
@@ -36,15 +97,17 @@ tests:
         values: '1+0x20'
       - series: 'idp_cmi_projection_oldest_age_seconds{instance="a"}'
         values: '0 700+60x19'
+      - series: 'idp_cmi_projection_oldest_age_seconds{instance="w"}'   # the other form says the same: one alert, not two
+        values: '0 700+60x19'
     alert_rule_test:
       - {eval_time: 5m, alertname: IdpCmiProjectionBacklog, exp_alerts: []}
       - eval_time: 15m
         alertname: IdpCmiProjectionBacklog
         exp_alerts:
-          - exp_labels: {severity: warning, instance: a}
+          - exp_labels: {severity: warning}
             exp_annotations:
               summary: the embedding projection is more than 10 minutes behind
-              description: Vector retrieval misses recent writes (full-text still finds them). Check the embedding endpoint and the projection log lines "embedding projection failed".
+              description: Vector retrieval misses recent writes (full-text still finds them). Check that the worker is there (IdpCmiWorkerMissing), then the embedding endpoint and the worker's log lines "embedding project failed".
   - name: errors above the fast burn threshold
     interval: 1m
     input_series:

@@ -350,11 +350,15 @@ func TestTheErrorMatrix(t *testing.T) {
 			)
 		}
 	}
+	slots := make(chan struct{}, 4)
 	for _, kind := range []string{"memory", "chunks", "mixed"} {
 		for _, pass := range []string{"projection", "backfill"} {
 			for _, row := range rows {
 				kind, pass, row := kind, pass, row
 				t.Run(kind+"/"+pass+"/"+row.name, func(t *testing.T) {
+					t.Parallel() // a row has a database, a store and an endpoint of its own; four at a time, for the server's connections
+					slots <- struct{}{}
+					defer func() { <-slots }()
 					e := newEnv(t)
 					kbSources(e)
 					ordersSource(e)

@@ -1,12 +1,12 @@
-# idp-cmi on Kubernetes (deploy/kubernetes/README.md). NOT YET APPLIED TO A CLUSTER: the reference
-# host has none. tests/deploy keeps these manifests internally consistent (labels, selectors, secret
-# references, mounts, hardening); `kubectl apply --dry-run=server -k deploy/kubernetes` is the next check.
+# idp-cmi on Kubernetes (deploy/kubernetes/README.md). The platform repository composes these manifests in deploy/kubernetes/full and runs
+# them on kind (tests/kind/full.sh). tests/deploy keeps them internally consistent (labels, selectors, secret references, mounts, hardening).
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: idp-cmi
 resources:
   - namespace.yaml
-  - cmi.yaml
+  - cmi.yaml      # the API, and what both forms share
+  - worker.yaml   # the background work
   - migrate-job.yaml
   - networkpolicy.yaml
 # labels, not commonLabels: commonLabels also rewrites every selector, including the NetworkPolicy

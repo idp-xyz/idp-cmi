@@ -47,6 +47,28 @@ func TestAlertRulesUseExportedMetrics(t *testing.T) {
 	}
 }
 
+// Every route an alert rule names must be a route of the API, written as the mux has it: that is the label's value (internal/api, the test
+// of the real stack). A rule for a route that no request carries can never fire.
+func TestAlertRulesNameRealRoutes(t *testing.T) {
+	rules, err := os.ReadFile("../../deploy/observability/alerts.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := os.ReadFile("../../internal/api/api.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := regexp.MustCompile(`route="([^"]+)"`).FindAllStringSubmatch(string(rules), -1)
+	if len(found) == 0 {
+		t.Fatal("no rule names a route")
+	}
+	for _, m := range found {
+		if !strings.Contains(string(src), `mux.Handle("`+m[1]+`"`) {
+			t.Errorf("alerts.yaml names the route %q, which the API does not have", m[1])
+		}
+	}
+}
+
 // The CMI's shipped configuration (the ConfigMap in cmi.yaml) must load with the service's own loader, and carry the
 // calibrated retrieval settings of ADR-0001 D37: a typo in a key would otherwise be found at the first rollout.
 func TestShippedConfigLoads(t *testing.T) {
