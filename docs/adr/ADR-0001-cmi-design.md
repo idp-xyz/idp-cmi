@@ -1473,3 +1473,19 @@ R04、R05 在评测测试（`TestRetrievalOnTheLargeSet`、`TestRetrievalOnTheHe
 **集成测试的时间**：运行形态的测试在 CI 上一共约 20 秒，第 20a 批那次多出的三分钟主要是那台运行器慢（同样的测试 356 秒对 537 秒）；最费时的是错误矩阵、建库与等磁盘。测试用的 PostgreSQL 用完即弃，改为不等落盘（Makefile 的 `PG_FLAGS`）；每个测试的库从一个迁移好的模板库复制，不再各跑一遍迁移；错误矩阵的 138 行各有自己的库，改为四行并行；运行形态的测试把循环间隔从 200–300 毫秒缩到 100 毫秒（“只有接口时什么都不做”仍等十个间隔），并且只在不带 pgvector 的那一轮跑（它们不依赖向量列）。
 
 **残余**：`knowledge.conversion.tokenCaFile` 若指向身份 CA，叠加层要自己给 worker 挂上；一个 worker 停着时后台工作就等着（不在成员的请求路径上），要两个就改副本数，并把 `conversion.concurrency` 按副本数分。
+
+**D99：告警规则做到它们自己说的事；数据库出错不答成“没有登记”（第 28 批）**，2026-12-23，**决策人委托维护方决定**。设计在平台仓库 `docs/adr/cmi-alerts-design.md`（v2，经独立复核）。没有迁移，契约不变，Kubernetes 清单不变。
+
+**数据库出错不是“不存在”（会丢数据的一处）**：写入记忆时查来源，`getSource` 的任何错误原来都答成 409 `CONFLICT`“source … is not registered”。idp-host 把不是“主体正在擦除”的 409 当成已经写过、不重试，所以那一条查询上连接断了，这条记忆就悄悄丢了。改为只有查无此行才是 409，别的错误原样返回（5xx，idp-host 会重试）。登记连接器、建知识库、写文档时查来源是同样的写法，一并改了（查来源的四处调用现在一致）。同一个文件里还有一处同样的写法一并改了：带 `If-Match` 的撤回，查版本出错时原来答 404“没有可撤回的记录”。
+
+**可用率与流量只算调用方的请求**：探针（`/healthz`、`/readyz`）、`/version` 与没匹配上路由的请求（401、404）从所有 SLO 记录规则里排除。探针打在业务端口上，两个副本约 0.5 次/秒：它们自己就把流量下限（0.05 次/秒）撑住，又冲淡每一次失败；数据库断开时 `/readyz` 的 503 还与 `IdpCmiDatabaseDown` 重复。`IdpCmiErrorBudgetBurnSlow` 的下限改用同一小时的流量（新的记录规则 `idp_cmi:requests:rate1h`）：去掉探针后，一阵一阵的流量在两阵之间低于 5 分钟的下限，`for: 30m` 每次被打断，全部失败也不触发。还没有过 5xx 是 100%，这一小时没有请求是没有值。
+
+**写入的结果，一个请求计一次，按最后答了什么**：`idp_cmi_memory_writes_total` 原来只在落库那一步计数，在它之前被拒的（未知字段、不是成员、被策略拒绝、键被重用）和那之前的数据库故障都不在里面，落库时的数据库故障则记成 `rejected`。现在在两个写入路由外面的一层计数（`internal/api/writes.go`），结果多了 `failed`（5xx）；`rejected` 是除配额与限流之外的所有 4xx，包括没有写入角色的调用方（403）；处理器 panic 记 `failed`（这两种设计里没有点名，按“其他 4xx”与“其余”归类）；重放、中途离开的调用方、没有有效令牌的请求不计。六种结果从启动起就以 0 导出：序列随第一次计数才出现时从 1 开始，`rate()` 与 `increase()` 看不到那一次，进程启动后的第一次拒绝从来不会报。
+
+**两种原来算错的请求**：调用方中途离开（请求自己的上下文被取消，而且错误就是它）答 499、不记错误日志，原来是 500；问策略决定点时离开也是，原来是 503 `PDP_UNAVAILABLE`；请求体发到一半断开也是（先把请求体整个读完的路由：写记忆、写文档），原来是 400 并记成 `rejected`。请求体有错而调用方还在，仍是 400；发得太慢、撞上服务器自己的读超时，也仍是 400（`net/http` 这时同样取消请求，所以要分开看）。服务自己的超时仍是 5xx。处理器 panic 原来哪里都不计，现在按 500 计在它的路由上，再原样抛出；`authenticate` 把路由写回外层请求的那一行也要在 panic 时执行，否则它记成 `unmatched`，正好被规则排除。
+
+**数据库挂住时抓取仍答得出**：一次抓取里从数据库读的五个量，原来各问各的、各等 2 秒，数据库不应答时合计 10 秒（量过），等于 Prometheus 缺省的抓取超时：整次抓取失败，触发的是“没有 API”而不是“没有数据库”。现在五个量来自同一次询问、共用一个 2 秒的期限，结果用 1 秒（`internal/storemetrics`）；数据库不应答，`idp_cmi_db_up` 是 0，另外四个没有值；它应答了却锁着表，也在期限内答完。只缓存探测结果的做法代码不更少，而且管不到后一种。
+
+**测试**：`tests/integration/lookup_errors_test.go`、`tests/integration/write_outcomes_test.go`（逐种情形断言六个计数器各自的增量；调用方在插入等锁时离开）、`tests/integration/waiting_erasures_test.go`（锁着的表）、`internal/api/writes_test.go`、`internal/observability/metrics_test.go`、`internal/storemetrics/storemetrics_test.go`（只接受连接、不应答的监听）、`tests/deploy/alerts_test.go`（每条告警都有触发与不触发的用例；规则里点名或排除的每条路由接口里都有）、`deploy/observability/alerts_test.yaml`（CI 用 promtool 跑）。
+
+**残余**：写在 `deploy/observability/README.md` 的 “Known limits”。其中一条不是告警的事：带 `Idempotency-Key` 的写入，记录与键是两个事务，记录落库之后键没存成（数据库出错，或调用方恰在那时离开），用同一个键重试会在 `/v1/memory/records` 写出第二条记录（跑过；`/v1/memory/facts` 不会，同一个值是 `unchanged`）。D19 起就是这样，这一批没有改。

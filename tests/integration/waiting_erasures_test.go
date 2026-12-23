@@ -6,6 +6,9 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"idp-cmi/adapters/blob"
 	"idp-cmi/adapters/store/postgres"
@@ -33,7 +36,7 @@ func TestTheWaitingErasuresAreTheSameInEveryProcess(t *testing.T) {
 	both := func(when string, want int) (oldest float64) {
 		t.Helper()
 		for who, s := range map[string]*postgres.Store{"the process that tried": e.store, "the other": other} {
-			n, age := s.WaitingErasures()
+			n, age := s.WaitingErasures(context.Background())
 			if n != want || age < 0 || (want == 0 && age != 0) {
 				t.Errorf("%s, %s: %d waiting, the oldest for %v s; want %d", when, who, n, age, want)
 			}
@@ -70,6 +73,38 @@ func TestTheWaitingErasuresAreTheSameInEveryProcess(t *testing.T) {
 	both("finished by the other", 0)
 }
 
+// ADR-0001 D99: a database that answers and then holds the queries up (a table locked by a migration) does not hold the scrape up either: one
+// deadline for all that a scrape asks. The database is there, and what it did not say has no value.
+func TestAScrapeAnswersWhileTheTablesAreLocked(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	owner, err := pgx.Connect(ctx, e.ownerURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Close(ctx)
+	tx, err := owner.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `LOCK TABLE erasures, projection_events IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if up, ok := e.series("idp_cmi_db_up"); up != 1 || !ok {
+		t.Errorf("idp_cmi_db_up is %v (exported: %v), want 1", up, ok)
+	}
+	if took := time.Since(start); took > 3*time.Second {
+		t.Errorf("the scrape took %v, want at most 3 s", took.Round(time.Millisecond))
+	}
+	for _, name := range []string{"idp_cmi_erasures_waiting_for_store", "idp_cmi_erasures_waiting_oldest_seconds", "idp_cmi_projection_pending", "idp_cmi_projection_oldest_age_seconds"} {
+		if v, ok := e.series(name); ok {
+			t.Errorf("%s is %v, but the database did not say", name, v)
+		}
+	}
+}
+
 // An erasure that failed for a reason of its own (the store refuses) does not wait for the store.
 func TestAnErasureTheStoreRefusesIsNotWaiting(t *testing.T) {
 	e := newEnv(t)
@@ -83,12 +118,12 @@ func TestAnErasureTheStoreRefusesIsNotWaiting(t *testing.T) {
 	st.down.Store(true)
 	e.erased(map[string]any{"documentIds": []string{id}, "reason": "probe"})
 	_, _ = e.store.PurgeAll(context.Background(), 5)
-	if n, _ := e.store.WaitingErasures(); n != 1 {
+	if n, _ := e.store.WaitingErasures(context.Background()); n != 1 {
 		t.Fatalf("away: %d waiting", n)
 	}
 	st.err = &blob.StatusError{Op: "delete", Status: 403, Code: "AccessDenied"}
 	_, _ = e.store.PurgeAll(context.Background(), 5)
-	if n, age := e.store.WaitingErasures(); n != 0 || age != 0 {
+	if n, age := e.store.WaitingErasures(context.Background()); n != 0 || age != 0 {
 		t.Fatalf("refused: %d waiting for %v s", n, age)
 	}
 }

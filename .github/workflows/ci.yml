@@ -1,9 +1,10 @@
 name: CI
 
 # The merge gate of idp-cmi: formatting and vet, unit and contract tests (race detector on), the
-# integration suite against a throwaway PostgreSQL (the Makefile starts it in Docker), and the
-# offline image build, and the compose end-to-end of the CMI alone (deploy/e2e.sh). The joint run
-# with the idp-host image (HOST=1) needs that image built from the idp-host repository and is not run here.
+# Prometheus alert rules and their unit tests (promtool), the integration suite against a throwaway
+# PostgreSQL (the Makefile starts it in Docker), and the offline image build, and the compose
+# end-to-end of the CMI alone (deploy/e2e.sh). The joint run with the idp-host image (HOST=1) needs
+# that image built from the idp-host repository and is not run here.
 
 on:
   push:
@@ -31,6 +32,12 @@ jobs:
           cache: true
       - name: Formatting, vet, unit and contract tests
         run: make test
+      - name: Prometheus alert rules and their unit tests (promtool)
+        run: |
+          image=ghcr.io/idp-xyz/mirror:docker.io__prom__prometheus__v3.14.0@sha256:5ce7540c3c00ef4ab0c9d2c995c6a5b9c421f44b4a115d97a2c7af3b1c21cbb0
+          bash deploy/pull-image.sh "$image"
+          docker run --rm -v "$PWD/deploy/observability:/r:ro" -w /r --entrypoint promtool "$image" check rules alerts.yaml
+          docker run --rm -v "$PWD/deploy/observability:/r:ro" -w /r --entrypoint promtool "$image" test rules alerts_test.yaml
       - name: Known vulnerabilities in the dependencies and the standard library (govulncheck)
         run: go install golang.org/x/vuln/cmd/govulncheck@latest && "$(go env GOPATH)/bin/govulncheck" ./...
       - name: Integration tests (PostgreSQL in Docker)

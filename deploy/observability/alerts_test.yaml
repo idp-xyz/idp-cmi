@@ -54,6 +54,9 @@ tests:
     input_series:
       - series: 'up{job="x"}'
         values: '1+0x15'
+    promql_expr_test: # nothing is known: not 0 errors, and not 100%
+      - {expr: 'idp_cmi:errors:rate5m', eval_time: 12m, exp_samples: []}
+      - {expr: 'idp_cmi:availability:ratio_rate1h', eval_time: 12m, exp_samples: []}
     alert_rule_test:
       - eval_time: 7m
         alertname: IdpCmiMetricsMissing
@@ -83,6 +86,7 @@ tests:
       - series: 'idp_cmi_http_request_duration_seconds_bucket{route="GET /readyz",le="+Inf"}'
         values: '0+6000x40'
     alert_rule_test:
+      - {eval_time: 15m, alertname: IdpCmiResolveSlow, exp_alerts: []}   # slow for less than 15 minutes
       - eval_time: 30m
         alertname: IdpCmiResolveSlow
         exp_alerts:
@@ -90,6 +94,23 @@ tests:
             exp_annotations:
               summary: p95 of context resolution above 1 s
               description: Usually the database (check connections and slow queries) or a large embedding backlog degrading retrieval.
+  - name: another route is slow, and resolving is just fast enough
+    interval: 1m
+    input_series:
+      - series: 'idp_cmi_http_request_duration_seconds_bucket{route="POST /v1/context/resolve",le="1"}'
+        values: '0+96x40'
+      - series: 'idp_cmi_http_request_duration_seconds_bucket{route="POST /v1/context/resolve",le="5"}'
+        values: '0+100x40'
+      - series: 'idp_cmi_http_request_duration_seconds_bucket{route="POST /v1/context/resolve",le="+Inf"}'
+        values: '0+100x40'
+      - series: 'idp_cmi_http_request_duration_seconds_bucket{route="POST /v1/knowledge/documents",le="1"}'
+        values: '0+10x40'
+      - series: 'idp_cmi_http_request_duration_seconds_bucket{route="POST /v1/knowledge/documents",le="5"}'
+        values: '0+100x40'
+      - series: 'idp_cmi_http_request_duration_seconds_bucket{route="POST /v1/knowledge/documents",le="+Inf"}'
+        values: '0+100x40'
+    alert_rule_test:
+      - {eval_time: 30m, alertname: IdpCmiResolveSlow, exp_alerts: []}
   - name: a projection that stays behind
     interval: 1m
     input_series:
@@ -116,10 +137,279 @@ tests:
       - series: 'idp_cmi_http_requests_total{route="POST /v1/context/resolve",status="500"}'
         values: '0+30x20'
     alert_rule_test:
+      - {eval_time: 5m, alertname: IdpCmiErrorBudgetBurnFast, exp_alerts: []}   # failing for less than 5 minutes
       - eval_time: 15m
         alertname: IdpCmiErrorBudgetBurnFast
         exp_alerts:
           - exp_labels: {severity: critical}
-            exp_annotations:
+            exp_annotations: &burns-fast
               summary: more than 7% of idp-cmi requests fail (burns a 30-day 99.5% budget in about 2 days)
-              description: Look at the 5xx routes with sum by (route) (rate(idp_cmi_http_requests_total{status=~"5.."}[5m])), then the service log (trace id is on every 500).
+              description: Look at the 5xx routes with sum by (route) (rate(idp_cmi_http_requests_total{status=~"5..",route!~"GET /healthz|GET /readyz|GET /version|unmatched"}[5m])), then the service log (trace id is on every 500). Fewer than 3 real requests a minute raise no alert about errors, even if all of them fail; probes, /version and requests that matched no route are not counted.
+  # An alert on a recorded series may see it one evaluation late, because promtool evaluates the two groups in no fixed order. Below, the
+  # hour's requests pass the floor at 2m, so the 30 minutes of the slow burn are over at 32m or at 33m, and no case asks at 32m.
+  - name: 2% of the requests fail, the slow burn and not the fast one
+    interval: 1m
+    input_series:
+      - series: 'idp_cmi_http_requests_total{route="POST /v1/context/resolve",status="200"}'
+        values: '0+98x40'
+      - series: 'idp_cmi_http_requests_total{route="POST /v1/context/resolve",status="500"}'
+        values: '0+2x40'
+    alert_rule_test:
+      - {eval_time: 31m, alertname: IdpCmiErrorBudgetBurnSlow, exp_alerts: []}   # failing for less than 30 minutes
+      - eval_time: 33m
+        alertname: IdpCmiErrorBudgetBurnSlow
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations: &burns-slow
+              summary: idp-cmi availability below 99% for the last hour
+              description: More than 1% of the last hour's requests failed. Fewer than 3 real requests a minute over that hour raise no alert about errors, even if all of them fail; probes, /version and requests that matched no route are not counted.
+      - {eval_time: 40m, alertname: IdpCmiErrorBudgetBurnFast, exp_alerts: []}
+  - name: 0.9% of the requests fail
+    interval: 1m
+    input_series:
+      - series: 'idp_cmi_http_requests_total{route="POST /v1/context/resolve",status="200"}'
+        values: '0+991x40'
+      - series: 'idp_cmi_http_requests_total{route="POST /v1/context/resolve",status="500"}'
+        values: '0+9x40'
+    alert_rule_test:
+      - {eval_time: 40m, alertname: IdpCmiErrorBudgetBurnSlow, exp_alerts: []}
+  - name: half of the requests fail, and there are only two a minute
+    interval: 1m
+    input_series:
+      - series: 'idp_cmi_http_requests_total{route="POST /v1/context/resolve",status="200"}'
+        values: '0+1x40'
+      - series: 'idp_cmi_http_requests_total{route="POST /v1/context/resolve",status="500"}'
+        values: '0+1x40'
+    alert_rule_test:
+      - {eval_time: 40m, alertname: IdpCmiErrorBudgetBurnSlow, exp_alerts: []}
+      - {eval_time: 40m, alertname: IdpCmiErrorBudgetBurnFast, exp_alerts: []}
+  # What the budget counts: callers' requests, not the probes (two replicas: 24 /readyz and 6 /healthz a minute), /version or what matched no
+  # route. 3.6 real requests a minute, 10% of them failing.
+  - name: few requests, one in ten failing, among the probes
+    interval: 1m
+    input_series:
+      - series: 'idp_cmi_http_requests_total{route="POST /v1/context/resolve",status="200"}'
+        values: '0+3.24x90'
+      - series: 'idp_cmi_http_requests_total{route="POST /v1/context/resolve",status="500"}'
+        values: '0+0.36x90'
+      - series: 'idp_cmi_http_requests_total{route="GET /readyz",status="200"}'
+        values: '0+24x90'
+      - series: 'idp_cmi_http_requests_total{route="GET /healthz",status="200"}'
+        values: '0+6x90'
+    promql_expr_test:
+      - expr: 'round(idp_cmi:availability:ratio_rate1h, 0.0001)'
+        eval_time: 80m
+        exp_samples: [{labels: '{}', value: 0.9}]   # 0.9893 with the probes in the hour's requests
+      - expr: 'round(idp_cmi:requests:rate1h, 0.0001)'
+        eval_time: 80m
+        exp_samples: [{labels: '{}', value: 0.06}]
+      - expr: 'round(idp_cmi:requests:rate5m, 0.0001)'
+        eval_time: 80m
+        exp_samples: [{labels: '{}', value: 0.06}]
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: IdpCmiErrorBudgetBurnFast
+        exp_alerts: [{exp_labels: {severity: critical}, exp_annotations: *burns-fast}]
+  - name: one request in ten fails, among as many calls of /version and as many without a token
+    interval: 1m
+    input_series:
+      - series: 'idp_cmi_http_requests_total{route="POST /v1/context/resolve",status="200"}'
+        values: '0+54x40'
+      - series: 'idp_cmi_http_requests_total{route="POST /v1/context/resolve",status="500"}'
+        values: '0+6x40'
+      - series: 'idp_cmi_http_requests_total{route="GET /version",status="200"}'
+        values: '0+60x40'
+      - series: 'idp_cmi_http_requests_total{route="unmatched",status="401"}'
+        values: '0+60x40'
+    promql_expr_test:
+      - expr: 'round(idp_cmi:requests:rate5m, 0.0001)'
+        eval_time: 30m
+        exp_samples: [{labels: '{}', value: 1}]
+      - expr: 'round(idp_cmi:availability:ratio_rate1h, 0.0001)'
+        eval_time: 30m
+        exp_samples: [{labels: '{}', value: 0.9}]
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: IdpCmiErrorBudgetBurnFast
+        exp_alerts: [{exp_labels: {severity: critical}, exp_annotations: *burns-fast}]
+  - name: one request a minute fails, and the rest are probes
+    interval: 1m
+    input_series:
+      - series: 'idp_cmi_http_requests_total{route="POST /v1/context/resolve",status="500"}'
+        values: '0+1x90'
+      - series: 'idp_cmi_http_requests_total{route="GET /readyz",status="200"}'
+        values: '0+24x90'
+      - series: 'idp_cmi_http_requests_total{route="GET /healthz",status="200"}'
+        values: '0+6x90'
+    alert_rule_test:
+      - {eval_time: 80m, alertname: IdpCmiErrorBudgetBurnSlow, exp_alerts: []}
+      - {eval_time: 80m, alertname: IdpCmiErrorBudgetBurnFast, exp_alerts: []}
+  - name: nobody calls but the probes
+    interval: 1m
+    input_series:
+      - series: 'idp_cmi_http_requests_total{route="GET /readyz",status="200"}'
+        values: '0+24x90'
+      - series: 'idp_cmi_http_requests_total{route="GET /healthz",status="200"}'
+        values: '0+6x90'
+    promql_expr_test:
+      - {expr: 'idp_cmi:requests:rate5m', eval_time: 80m, exp_samples: []}
+      - {expr: 'idp_cmi:errors:rate5m', eval_time: 80m, exp_samples: []}
+      - {expr: 'idp_cmi:availability:ratio_rate1h', eval_time: 80m, exp_samples: []}
+  - name: the readiness probe is refused throughout, and no request fails
+    interval: 1m
+    input_series:
+      - series: 'idp_cmi_http_requests_total{route="POST /v1/context/resolve",status="200"}'
+        values: '0+60x90'
+      - series: 'idp_cmi_http_requests_total{route="GET /readyz",status="503"}'
+        values: '0+24x90'
+      - series: 'idp_cmi_http_requests_total{route="GET /healthz",status="200"}'
+        values: '0+6x90'
+    alert_rule_test:
+      - {eval_time: 80m, alertname: IdpCmiErrorBudgetBurnSlow, exp_alerts: []}
+      - {eval_time: 80m, alertname: IdpCmiErrorBudgetBurnFast, exp_alerts: []}
+  - name: ten minutes of requests without a failure, then none
+    interval: 1m
+    input_series:
+      - series: 'idp_cmi_http_requests_total{route="POST /v1/context/resolve",status="200"}'
+        values: '0+60x10 600x160'
+    promql_expr_test:
+      - expr: 'idp_cmi:availability:ratio_rate1h'   # no 5xx was ever counted: 100%, not nothing
+        eval_time: 9m
+        exp_samples: [{labels: 'idp_cmi:availability:ratio_rate1h', value: 1}]
+      - expr: 'idp_cmi:errors:rate5m'
+        eval_time: 9m
+        exp_samples: [{labels: 'idp_cmi:errors:rate5m', value: 0}]
+      - expr: 'idp_cmi:availability:ratio_rate1h'   # no requests: nothing, not 100%
+        eval_time: 150m
+        exp_samples: []
+  # 60 requests in one minute out of ten: in between the 5-minute rate falls to 0, so a floor on it would start "for" again and again.
+  - name: a burst every ten minutes, and all of it fails
+    interval: 1m
+    input_series:
+      - series: 'idp_cmi_http_requests_total{route="POST /v1/context/resolve",status="500"}'
+        values: '0x9 60x9 120x9 180x9 240x9 300x9 360x9 420x9 480x9 540x9 600x9 660x9 720x9 780x9 840x9 900x9 960x9 1020x9'
+    alert_rule_test:
+      - eval_time: 150m
+        alertname: IdpCmiErrorBudgetBurnSlow
+        exp_alerts: [{exp_labels: {severity: warning}, exp_annotations: *burns-slow}]
+  - name: a burst every ten minutes, and a fifth of it fails
+    interval: 1m
+    input_series:
+      - series: 'idp_cmi_http_requests_total{route="POST /v1/context/resolve",status="200"}'
+        values: '0x9 48x9 96x9 144x9 192x9 240x9 288x9 336x9 384x9 432x9 480x9 528x9 576x9 624x9 672x9 720x9 768x9 816x9'
+      - series: 'idp_cmi_http_requests_total{route="POST /v1/context/resolve",status="500"}'
+        values: '0x9 12x9 24x9 36x9 48x9 60x9 72x9 84x9 96x9 108x9 120x9 132x9 144x9 156x9 168x9 180x9 192x9 204x9'
+    alert_rule_test:
+      - eval_time: 150m
+        alertname: IdpCmiErrorBudgetBurnSlow
+        exp_alerts: [{exp_labels: {severity: warning}, exp_annotations: *burns-slow}]
+  # Every outcome of a write is exported at 0 from the start (internal/api, TestEveryWriteOutcomeIsExportedFromTheStart): so the first refusal
+  # is an increase. That the series are there cannot be shown here.
+  - name: the first write is refused by a quota
+    interval: 1m
+    input_series:
+      - series: 'idp_cmi_memory_writes_total{outcome="quota"}'
+        values: '0 0 1x30'
+      - series: 'idp_cmi_memory_writes_total{outcome="rate_limited"}'
+        values: '0x32'
+    alert_rule_test:
+      - {eval_time: 1m, alertname: IdpCmiQuotaRejections, exp_alerts: []}
+      - eval_time: 2m
+        alertname: IdpCmiQuotaRejections
+        exp_alerts:
+          - exp_labels: {severity: info}
+            exp_annotations: &refused
+              summary: writes were refused by a quota or the rate limit
+              description: A member or a writer reached its configured limit (limits in the CMI config). Expected for a runaway agent; if it is a real member, raise the limit or let records expire.
+      - {eval_time: 17m, alertname: IdpCmiQuotaRejections, exp_alerts: []}   # the last refusal is 15 minutes old
+  - name: the first write is refused by the rate limit
+    interval: 1m
+    input_series:
+      - series: 'idp_cmi_memory_writes_total{outcome="quota"}'
+        values: '0x32'
+      - series: 'idp_cmi_memory_writes_total{outcome="rate_limited"}'
+        values: '0 0 1x30'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: IdpCmiQuotaRejections
+        exp_alerts: [{exp_labels: {severity: info}, exp_annotations: *refused}]
+      - {eval_time: 17m, alertname: IdpCmiQuotaRejections, exp_alerts: []}
+  - name: writes have every outcome but a refusal, and the refusals are old ones
+    interval: 1m
+    input_series:
+      - series: 'idp_cmi_memory_writes_total{outcome="stored"}'
+        values: '0+10x30'
+      - series: 'idp_cmi_memory_writes_total{outcome="flagged"}'
+        values: '0+10x30'
+      - series: 'idp_cmi_memory_writes_total{outcome="rejected"}'
+        values: '0+10x30'
+      - series: 'idp_cmi_memory_writes_total{outcome="quota"}'
+        values: '3x30'
+      - series: 'idp_cmi_memory_writes_total{outcome="rate_limited"}'
+        values: '3x30'
+    alert_rule_test:
+      - {eval_time: 20m, alertname: IdpCmiQuotaRejections, exp_alerts: []}
+  # The two alerts about the share of an outcome: of all writes, whatever became of them.
+  - name: 21% of the writes are flagged and 31% rejected
+    interval: 1m
+    input_series:
+      - series: 'idp_cmi_memory_writes_total{outcome="stored"}'
+        values: '0+48x30'
+      - series: 'idp_cmi_memory_writes_total{outcome="flagged"}'
+        values: '0+21x30'
+      - series: 'idp_cmi_memory_writes_total{outcome="rejected"}'
+        values: '0+31x30'
+    alert_rule_test:
+      - {eval_time: 15m, alertname: IdpCmiWritesFlaggedHigh, exp_alerts: []}   # there is a rate from 1m on: 14 minutes
+      - {eval_time: 15m, alertname: IdpCmiWritesRejectedHigh, exp_alerts: []}
+      - eval_time: 16m
+        alertname: IdpCmiWritesFlaggedHigh
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: more than 20% of memory writes are quarantined by the injection scan
+              description: Either a writer is relaying hostile content or the scan is too eager after a change; review GET /v1/memory/records?flagged=true as an administrator.
+      - eval_time: 16m
+        alertname: IdpCmiWritesRejectedHigh
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: more than 30% of memory writes are rejected
+              description: Writers are answered 4xx - an invalid payload or an unknown field, a source that is not registered, or a write that is not allowed (role, ceiling, membership, policy). Often after a deployment that changed what a writer sends. Quotas and the rate limit have their own alert, and the service's own failures are not rejections.
+  - name: 19% of the writes are flagged and 29% rejected
+    interval: 1m
+    input_series:
+      - series: 'idp_cmi_memory_writes_total{outcome="stored"}'
+        values: '0+52x30'
+      - series: 'idp_cmi_memory_writes_total{outcome="flagged"}'
+        values: '0+19x30'
+      - series: 'idp_cmi_memory_writes_total{outcome="rejected"}'
+        values: '0+29x30'
+    alert_rule_test:
+      - {eval_time: 30m, alertname: IdpCmiWritesFlaggedHigh, exp_alerts: []}
+      - {eval_time: 30m, alertname: IdpCmiWritesRejectedHigh, exp_alerts: []}
+  - name: 28% of the writes are rejected and 24% fail in the service   # 37% of those that did not fail
+    interval: 1m
+    input_series:
+      - series: 'idp_cmi_memory_writes_total{outcome="stored"}'
+        values: '0+48x30'
+      - series: 'idp_cmi_memory_writes_total{outcome="failed"}'
+        values: '0+24x30'
+      - series: 'idp_cmi_memory_writes_total{outcome="rejected"}'
+        values: '0+28x30'
+    alert_rule_test:
+      - {eval_time: 30m, alertname: IdpCmiWritesRejectedHigh, exp_alerts: []}
+  - name: every write is flagged, and there is one in two minutes
+    interval: 2m
+    input_series:
+      - series: 'idp_cmi_memory_writes_total{outcome="flagged"}'
+        values: '0+1x20'
+    alert_rule_test:
+      - {eval_time: 40m, alertname: IdpCmiWritesFlaggedHigh, exp_alerts: []}
+  - name: every write is rejected, and there is one in two minutes
+    interval: 2m
+    input_series:
+      - series: 'idp_cmi_memory_writes_total{outcome="rejected"}'
+        values: '0+1x20'
+    alert_rule_test:
+      - {eval_time: 40m, alertname: IdpCmiWritesRejectedHigh, exp_alerts: []}

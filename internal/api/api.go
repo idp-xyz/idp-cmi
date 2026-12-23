@@ -10,10 +10,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/jackc/pgx/v5"
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -137,8 +139,8 @@ func (a *API) authenticate(next http.Handler) http.Handler {
 			return
 		}
 		in := r.WithContext(context.WithValue(r.Context(), principalKey, p))
+		defer func() { r.Pattern = in.Pattern }() // the mux notes the route it matched on the copy; the metrics and the span outside read it on theirs (D98), after a panic too (D99)
 		next.ServeHTTP(w, in)
-		r.Pattern = in.Pattern // the mux notes the route it matched on the copy; the metrics and the span outside read it on theirs (D98)
 	})
 }
 
@@ -165,8 +167,9 @@ var errOtherMember = transport.Fail(http.StatusForbidden, "FORBIDDEN", "another 
 
 // withHeaders is a body with response headers (idempotent replays say so).
 type withHeaders struct {
-	body    any
-	headers map[string]string
+	body     any
+	headers  map[string]string
+	replayed bool // the answer of an earlier request, repeated
 }
 
 // ifMatch reads the expected version from If-Match (D19); 0 when absent.
@@ -195,14 +198,18 @@ func (a *API) idempotent(r *http.Request, p authorization.Principal, raw []byte,
 		return 0, nil, err
 	}
 	if replayed {
-		return http.StatusOK, &withHeaders{body: body, headers: map[string]string{"Idempotent-Replayed": "true"}}, nil
+		return http.StatusOK, &withHeaders{body: body, headers: map[string]string{"Idempotent-Replayed": "true"}, replayed: true}, nil
 	}
 	return status, body, nil
 }
 
-// readBody reads a bounded JSON body once (so it can be hashed and decoded).
+// readBody reads a bounded JSON body once (so it can be hashed and decoded). A caller who breaks off while sending it left (callerLeft): net/http
+// cancels the request on any failed read of the connection, so its own read timeout, a caller who is there but too slow, is told apart.
 func readBody(r *http.Request) ([]byte, error) {
 	raw, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, MaxBody))
+	if gone := r.Context().Err(); err != nil && errors.Is(gone, context.Canceled) && !errors.Is(err, os.ErrDeadlineExceeded) {
+		return nil, fmt.Errorf("the body broke off: %w", gone)
+	}
 	if err != nil {
 		return nil, transport.Fail(http.StatusBadRequest, "BAD_REQUEST", "body unreadable: "+err.Error())
 	}
@@ -218,21 +225,33 @@ func decodeRaw(raw []byte, v any) error {
 	return nil
 }
 
-// role requires one of the roles; an administrator may do everything.
+// permit requires one of the roles; an administrator may do everything.
+func permit(p authorization.Principal, roles ...string) error {
+	if p.Has(authorization.RoleAdmin) {
+		return nil
+	}
+	for _, role := range roles {
+		if p.Has(role) {
+			return nil
+		}
+	}
+	return transport.Fail(http.StatusForbidden, "FORBIDDEN", "role "+roles[0]+" required")
+}
+
+// role is respond for a handler that requires one of the roles (permit).
 func (a *API) role(h handler, roles ...string) http.HandlerFunc {
+	return a.respond(func(r *http.Request, p authorization.Principal) (int, any, error) {
+		if err := permit(p, roles...); err != nil {
+			return 0, nil, err
+		}
+		return h(r, p)
+	})
+}
+
+// respond writes what a handler returns.
+func (a *API) respond(h handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		p := principalOf(r)
-		ok := p.Has(authorization.RoleAdmin)
-		for _, role := range roles {
-			if p.Has(role) {
-				ok = true
-			}
-		}
-		if !ok {
-			transport.WriteProblem(w, transport.Fail(http.StatusForbidden, "FORBIDDEN", "role "+roles[0]+" required"))
-			return
-		}
-		status, body, err := h(r, p)
+		status, body, err := h(r, principalOf(r))
 		if err != nil {
 			a.writeError(w, r, err)
 			return
@@ -286,20 +305,43 @@ func requestError(err error) error {
 	return err
 }
 
-func (a *API) writeError(w http.ResponseWriter, r *http.Request, err error) {
+// StatusCallerLeft is the status of a request whose caller went away before the answer (nginx's 499): nobody reads it, and the metrics do not
+// count it as a failure of the service.
+const StatusCallerLeft = 499
+
+// callerLeft says that err is the request's own cancellation: the caller closed the connection. A deadline of the service's own is not.
+func callerLeft(r *http.Request, err error) bool {
+	return errors.Is(r.Context().Err(), context.Canceled) && errors.Is(err, context.Canceled)
+}
+
+// errInternal is the answer to a failure of the service itself: it says nothing of what failed.
+var errInternal = transport.Fail(http.StatusInternalServerError, "INTERNAL", "internal error")
+
+// problemOf is the answer to an error of a handler: its status, code and message (errInternal for one that is neither the API's nor the store's).
+func problemOf(err error) *transport.Problem {
 	var se *postgres.Error
 	var pb *transport.Problem
 	switch {
 	case errors.As(err, &pb):
+		return pb
 	case errors.As(err, &se):
 		status := map[string]int{"NOT_FOUND": 404, "CONFLICT": 409, "FORBIDDEN": 403, "INVALID": 422, "GONE": 410, "APPROVAL_REQUIRED": 409, "QUOTA_EXCEEDED": 429, "RATE_LIMITED": 429, "TEXT_MISMATCH": 422, "IMPORT_LIMIT": 429, "NOT_CONFIGURED": 503, "SUBJECT_ERASING": 409}[se.Code]
 		if status == 0 {
 			status = 500
 		}
-		pb = transport.Fail(status, se.Code, se.Message)
-	default:
+		return transport.Fail(status, se.Code, se.Message)
+	}
+	return errInternal
+}
+
+func (a *API) writeError(w http.ResponseWriter, r *http.Request, err error) {
+	if callerLeft(r, err) {
+		transport.WriteProblem(w, transport.Fail(StatusCallerLeft, "CALLER_LEFT", "the caller closed the connection"))
+		return
+	}
+	pb := problemOf(err)
+	if pb == errInternal {
 		a.Log.Error("request failed", "method", r.Method, "path", r.URL.Path, "error", err, "trace", observability.TraceID(r.Context()))
-		pb = transport.Fail(http.StatusInternalServerError, "INTERNAL", "internal error")
 	}
 	transport.WriteProblem(w, pb)
 }
@@ -320,6 +362,9 @@ func (a *API) authorize(r *http.Request, p authorization.Principal, action strin
 		return pdp.Obligations{}, nil
 	}
 	d, err := a.PDP.Decide(r.Context(), pdp.Input{Tenant: p.Tenant, Principal: pdp.Principal{Subject: p.Subject, Roles: p.Roles, Client: p.Client, Actor: p.Actor}, Action: action, Resource: res, Purpose: purpose})
+	if callerLeft(r, err) { // not the PDP's failure
+		return pdp.Obligations{}, err
+	}
 	if err != nil {
 		if a.PDPOnError == "skip" {
 			a.Log.Warn("PDP unavailable; proceeding on the CMI's own authorization", "action", action, "error", err)
@@ -422,7 +467,8 @@ func (a *API) Handler() http.Handler {
 	}
 	if a.Metrics != nil {
 		a.resolves = a.Metrics.Counter("idp_cmi_resolves_total", "Context resolutions by outcome.", "outcome")
-		a.writes = a.Metrics.Counter("idp_cmi_memory_writes_total", "Memory writes by outcome (stored, flagged, quota, rate_limited, rejected).", "outcome")
+		a.writes = a.Metrics.Counter("idp_cmi_memory_writes_total", "Requests to write memory (POST /v1/memory/records and /v1/memory/facts), each counted once by how it was answered: stored; flagged (stored, quarantined by the injection scan); quota and rate_limited (refused with 429); rejected (any other 4xx: an invalid record, an unregistered source, not allowed); failed (5xx). Not counted: replays of an Idempotency-Key, callers who left, requests without a valid token.", "outcome")
+		a.exportWriteOutcomes()
 		if a.Store != nil { // the service has registered them already, whatever its form (cmd/idp-cmi); the same again changes nothing
 			storemetrics.Register(a.Metrics, a.Store)
 		}
@@ -906,7 +952,7 @@ func (a *API) Handler() http.Handler {
 	}, admin))
 
 	// ---- memory (writers) ----
-	mux.Handle("POST /v1/memory/records", a.role(func(r *http.Request, p authorization.Principal) (int, any, error) {
+	mux.Handle("POST /v1/memory/records", a.writeRoute(func(r *http.Request, p authorization.Principal, flagged *bool) (int, any, error) {
 		raw, err := readBody(r)
 		if err != nil {
 			return 0, nil, err
@@ -936,12 +982,12 @@ func (a *API) Handler() http.Handler {
 		}
 		return a.idempotent(r, p, raw, func() (int, any, error) {
 			out, err := a.Store.CreateMemory(r.Context(), p.Tenant, in, p.Subject, v.Ceiling)
-			a.countWrite(out, err)
+			*flagged = err == nil && len(out.Flags) > 0
 			return http.StatusCreated, out, err
 		})
 	}, writer))
 	// Facts (ADR-0001 D41): one current value per (scope, key); a new value closes the old one's validity.
-	mux.Handle("POST /v1/memory/facts", a.role(func(r *http.Request, p authorization.Principal) (int, any, error) {
+	mux.Handle("POST /v1/memory/facts", a.writeRoute(func(r *http.Request, p authorization.Principal, flagged *bool) (int, any, error) {
 		raw, err := readBody(r)
 		if err != nil {
 			return 0, nil, err
@@ -976,10 +1022,9 @@ func (a *API) Handler() http.Handler {
 		return a.idempotent(r, p, raw, func() (int, any, error) {
 			out, err := a.Store.UpsertFact(r.Context(), p.Tenant, in.MemoryRecord, in.Key, in.Value, p.Subject, v.Ceiling)
 			if err != nil {
-				a.countWrite(nil, err)
 				return 0, nil, err
 			}
-			a.countWrite(out.Record, nil)
+			*flagged = len(out.Record.Flags) > 0
 			status := http.StatusCreated
 			if out.Outcome == "unchanged" {
 				status = http.StatusOK

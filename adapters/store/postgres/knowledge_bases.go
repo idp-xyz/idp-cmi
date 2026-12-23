@@ -142,8 +142,11 @@ func (s *Store) CreateKnowledgeBase(ctx context.Context, tenant string, in cmi.K
 	var out *cmi.KnowledgeBase
 	err := s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
 		src, err := getSource(ctx, tx, in.Source)
-		if err != nil {
+		if isNotFound(err) {
 			return fail("CONFLICT", "source %s is not registered", in.Source)
+		}
+		if err != nil { // D99
+			return err
 		}
 		if in.Scope.Kind == cmi.ScopeSubject && src.Kind != cmi.SourceUser {
 			return fail("INVALID", "a personal knowledge base uses a user source")

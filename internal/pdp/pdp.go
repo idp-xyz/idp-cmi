@@ -90,7 +90,7 @@ func (c *Client) Decide(ctx context.Context, in Input) (*Decision, error) {
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err) // the cause too: a caller who left is told from a PDP that is down
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))

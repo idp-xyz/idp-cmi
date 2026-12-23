@@ -144,8 +144,11 @@ func (s *Store) insertMemory(ctx context.Context, tx pgx.Tx, tenant string, in c
 		return nil, fail("FORBIDDEN", "the writer may not record %s content (ceiling %s)", in.Sensitivity, ceiling)
 	}
 	src, err := getSource(ctx, tx, in.Provenance.Source)
-	if err != nil {
+	if isNotFound(err) {
 		return nil, fail("CONFLICT", "source %s is not registered", in.Provenance.Source)
+	}
+	if err != nil { // D99: not a CONFLICT: HOST takes a 409 as "already written" and does not try again, so the memory would be lost
+		return nil, err
 	}
 	if in.Scope.Kind == cmi.ScopeSubject { // D82: nothing is written about a subject whose erasure is under way
 		if err := barSubject(ctx, tx, in.Scope.ID); err != nil {
@@ -363,7 +366,11 @@ func (s *Store) RevokeMemory(ctx context.Context, tenant, id, ref, by, reason st
 		if n == 0 && id != "" {
 			if ifMatch != 0 {
 				var current int
-				if err := tx.QueryRow(ctx, `SELECT version FROM memory_records WHERE id = $1`, id).Scan(&current); err == nil && current != ifMatch {
+				err := tx.QueryRow(ctx, `SELECT version FROM memory_records WHERE id = $1`, id).Scan(&current)
+				if err != nil && !errors.Is(err, pgx.ErrNoRows) { // D99: not "no such record"
+					return err
+				}
+				if err == nil && current != ifMatch {
 					return fail("CONFLICT", "record %s is at version %d, not %d", id, current, ifMatch)
 				}
 			}

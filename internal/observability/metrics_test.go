@@ -84,3 +84,33 @@ func TestHTTPMetricsCountByRouteAndStatus(t *testing.T) {
 		t.Error("a concrete path leaked into a label (cardinality, privacy)")
 	}
 }
+
+// A handler that panics is counted as a 500, whatever it had begun to answer, and the panic goes on to net/http as it was.
+func TestHTTPMetricsCountAPanicAsAFailure(t *testing.T) {
+	m := NewMetrics()
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /before", func(http.ResponseWriter, *http.Request) { panic("boom") })
+	mux.HandleFunc("GET /after", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200); panic("boom") })
+	h := HTTPMetrics(m, "idp_test", mux)
+	for _, path := range []string{"/before", "/after"} {
+		func() {
+			defer func() {
+				if v := recover(); v != "boom" {
+					t.Errorf("%s: the panic that comes out is %v, want boom", path, v)
+				}
+			}()
+			h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", path, nil))
+		}()
+	}
+	var b strings.Builder
+	m.Write(&b)
+	for _, want := range []string{
+		`idp_test_http_requests_total{route="GET /before",status="500"} 1`,
+		`idp_test_http_requests_total{route="GET /after",status="500"} 1`,
+		`idp_test_http_request_duration_seconds_count{route="GET /before"} 1`,
+	} {
+		if !strings.Contains(b.String(), want+"\n") {
+			t.Errorf("missing %q in:\n%s", want, b.String())
+		}
+	}
+}

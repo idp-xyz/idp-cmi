@@ -123,8 +123,11 @@ func (s *Store) CreateConnector(ctx context.Context, tenant string, in Connector
 	var out *Connector
 	err := s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
 		src, err := getSource(ctx, tx, in.Source)
-		if err != nil {
+		if isNotFound(err) {
 			return fail("CONFLICT", "source %s is not registered", in.Source)
+		}
+		if err != nil { // D99
+			return err
 		}
 		if src.Kind != cmi.SourceDocumentStore {
 			return fail("CONFLICT", "connectors belong to document-store sources")

@@ -170,7 +170,7 @@ func TestErasureWaitsForTheObjectStore(t *testing.T) {
 			if got["status"] == "failed" || got["attempts"].(float64) > 1 {
 				t.Fatalf("while the store is away: %v", got)
 			}
-			if n, age := e.store.WaitingErasures(); n != 1 || age < 0 {
+			if n, age := e.store.WaitingErasures(context.Background()); n != 1 || age < 0 {
 				t.Fatalf("the waiting erasure is not counted: %d, %v s", n, age)
 			}
 			st.down.Store(false)
@@ -179,7 +179,7 @@ func TestErasureWaitsForTheObjectStore(t *testing.T) {
 			if got["status"] != "verified" || len(st.Keys()) != 0 {
 				t.Fatalf("after the store is back: %v %v", got["status"], st.Keys())
 			}
-			if n, _ := e.store.WaitingErasures(); n != 0 {
+			if n, _ := e.store.WaitingErasures(context.Background()); n != 0 {
 				t.Fatalf("still counted as waiting: %d", n)
 			}
 		})

@@ -346,6 +346,12 @@ func (s *Store) ListAudit(ctx context.Context, tenant string, limit int) ([]Audi
 	return out, err
 }
 
+// isNotFound tells "there is no such row" from a query that failed.
+func isNotFound(err error) bool {
+	var se *Error
+	return errors.As(err, &se) && se.Code == "NOT_FOUND"
+}
+
 func isUniqueViolation(err error) bool {
 	var pgErr *pgconn.PgError
 	return errors.As(err, &pgErr) && pgErr.Code == "23505"
@@ -396,9 +402,7 @@ func (s *Store) warnWaiting(id string, since time.Time, cause error) {
 // WaitingErasures is how many erasures of all tenants are held up by the object store being away, and for how many seconds the longest
 // has been. It is read from the database (the mark purgeOne leaves with the failed domain, storedDomain), so every process gives the
 // same answer, whichever of them tried last; n is negative when the database did not answer.
-func (s *Store) WaitingErasures() (n int, oldestSeconds float64) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
+func (s *Store) WaitingErasures(ctx context.Context) (n int, oldestSeconds float64) {
 	tenants, err := s.ListTenants(ctx)
 	if err != nil {
 		return -1, 0

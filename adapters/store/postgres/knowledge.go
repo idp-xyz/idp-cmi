@@ -265,8 +265,11 @@ func (s *Store) createDocument(ctx context.Context, tenant string, in cmi.Docume
 			return err
 		}
 		src, err := getSource(ctx, tx, in.Source)
-		if err != nil {
+		if isNotFound(err) {
 			return fail("CONFLICT", "source %s is not registered", in.Source)
+		}
+		if err != nil { // D99
+			return err
 		}
 		b, err := s.resolveBase(ctx, tx, tenant, src, in.KnowledgeBase, by, v)
 		if err != nil {

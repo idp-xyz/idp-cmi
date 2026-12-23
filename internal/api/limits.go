@@ -13,7 +13,7 @@ import (
 	"idp-cmi/internal/transport"
 )
 
-// Limits and write metrics (production readiness): a runaway agent or a misconfigured writer must
+// Limits (production readiness): a runaway agent or a misconfigured writer must
 // not be able to fill the store or hammer it. The limits are soft by design (see config.Limits).
 
 // rateLimiter is a fixed one-minute window per principal, kept in memory (per replica).
@@ -134,17 +134,10 @@ func (g *byteGate) acquire(n, max int64) (release func(), ok bool) {
 	}, true
 }
 
-func (a *API) count(outcome string) {
-	if a.writes != nil {
-		a.writes.Inc(outcome)
-	}
-}
-
 // checkWriteLimits answers 429 when the principal writes too fast or the scope or tenant is full.
 func (a *API) checkWriteLimits(ctx context.Context, p authorization.Principal, scope cmi.Scope) error {
 	l := a.Limits
 	if ok, retry := a.limiter.allow(p.Tenant+"/"+p.Subject, l.WritesPerMinute, time.Now()); !ok {
-		a.count("rate_limited")
 		pb := transport.Fail(http.StatusTooManyRequests, "RATE_LIMITED", "too many memory writes; retry later")
 		pb.RetryAfter = retry
 		return pb
@@ -157,26 +150,12 @@ func (a *API) checkWriteLimits(ctx context.Context, p authorization.Principal, s
 		return err
 	}
 	if l.MaxRecordsPerScope > 0 && inScope >= l.MaxRecordsPerScope {
-		a.count("quota")
 		return transport.Fail(http.StatusTooManyRequests, "QUOTA_EXCEEDED", "this scope already holds the maximum number of records; revoke or let some expire")
 	}
 	if l.MaxRecordsPerTenant > 0 && total >= l.MaxRecordsPerTenant {
-		a.count("quota")
 		return transport.Fail(http.StatusTooManyRequests, "QUOTA_EXCEEDED", "the tenant already holds the maximum number of records")
 	}
 	return nil
-}
-
-// countWrite records a write's outcome: stored, flagged (quarantined by the injection scan) or rejected.
-func (a *API) countWrite(out *cmi.MemoryRecord, err error) {
-	switch {
-	case err != nil:
-		a.count("rejected")
-	case out != nil && len(out.Flags) > 0:
-		a.count("flagged")
-	default:
-		a.count("stored")
-	}
 }
 
 // DefaultImportBytesInFlight bounds the bytes of import archives being received at once (D81), separately from the originals'.

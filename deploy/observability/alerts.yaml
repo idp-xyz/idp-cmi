@@ -9,12 +9,18 @@ groups:
   - name: idp-cmi-slo
     rules:
       # SLI: share of requests that did not fail on the server side. Objective: 99.5% over 30 days.
+      # The requests are the callers': every expression below leaves out the probes and /version (they come to the same port, about 0.5 a second
+      # for two replicas: enough to hold the floors of the alerts up on their own and to thin every failure out, and /readyz is a 503 when the
+      # database is away, which IdpCmiDatabaseDown says) and what matched no route (401 and 404, never a 5xx).
       - record: idp_cmi:requests:rate5m
-        expr: sum(rate(idp_cmi_http_requests_total[5m]))
+        expr: sum(rate(idp_cmi_http_requests_total{route!~"GET /healthz|GET /readyz|GET /version|unmatched"}[5m]))
+      - record: idp_cmi:requests:rate1h
+        expr: sum(rate(idp_cmi_http_requests_total{route!~"GET /healthz|GET /readyz|GET /version|unmatched"}[1h]))
+      # A status has no series before its first request: no 5xx yet is 0 errors. Without any request the ratio has no value, not 100%.
       - record: idp_cmi:errors:rate5m
-        expr: sum(rate(idp_cmi_http_requests_total{status=~"5.."}[5m]))
+        expr: sum(rate(idp_cmi_http_requests_total{status=~"5..",route!~"GET /healthz|GET /readyz|GET /version|unmatched"}[5m])) or 0 * sum(rate(idp_cmi_http_requests_total{route!~"GET /healthz|GET /readyz|GET /version|unmatched"}[5m]))
       - record: idp_cmi:availability:ratio_rate1h
-        expr: 1 - (sum(rate(idp_cmi_http_requests_total{status=~"5.."}[1h])) / clamp_min(sum(rate(idp_cmi_http_requests_total[1h])), 1e-9))
+        expr: 1 - ((sum(rate(idp_cmi_http_requests_total{status=~"5..",route!~"GET /healthz|GET /readyz|GET /version|unmatched"}[1h])) or vector(0)) / (sum(rate(idp_cmi_http_requests_total{route!~"GET /healthz|GET /readyz|GET /version|unmatched"}[1h])) > 0))
       # SLI: resolve latency. Objective: p95 under 1 s over 30 days.
       - record: idp_cmi:resolve_latency_p95:5m
         expr: histogram_quantile(0.95, sum by (le) (rate(idp_cmi_http_request_duration_seconds_bucket{route="POST /v1/context/resolve"}[5m])))
@@ -48,13 +54,15 @@ groups:
         labels: {severity: critical}
         annotations:
           summary: more than 7% of idp-cmi requests fail (burns a 30-day 99.5% budget in about 2 days)
-          description: Look at the 5xx routes with sum by (route) (rate(idp_cmi_http_requests_total{status=~"5.."}[5m])), then the service log (trace id is on every 500).
+          description: Look at the 5xx routes with sum by (route) (rate(idp_cmi_http_requests_total{status=~"5..",route!~"GET /healthz|GET /readyz|GET /version|unmatched"}[5m])), then the service log (trace id is on every 500). Fewer than 3 real requests a minute raise no alert about errors, even if all of them fail; probes, /version and requests that matched no route are not counted.
       - alert: IdpCmiErrorBudgetBurnSlow
-        expr: idp_cmi:availability:ratio_rate1h < 0.99 and idp_cmi:requests:rate5m > 0.05
+        # the floor is on the hour that the ratio is about: requests that come in bursts fall below a 5-minute floor in between, and "for" starts again
+        expr: idp_cmi:availability:ratio_rate1h < 0.99 and idp_cmi:requests:rate1h > 0.05
         for: 30m
         labels: {severity: warning}
         annotations:
           summary: idp-cmi availability below 99% for the last hour
+          description: More than 1% of the last hour's requests failed. Fewer than 3 real requests a minute over that hour raise no alert about errors, even if all of them fail; probes, /version and requests that matched no route are not counted.
       - alert: IdpCmiResolveSlow
         expr: idp_cmi:resolve_latency_p95:5m > 1
         for: 15m
@@ -88,5 +96,5 @@ groups:
         for: 15m
         labels: {severity: warning}
         annotations:
-          summary: more than 30% of memory writes are rejected as invalid or unregistered
-          description: A writer sends unregistered sources or invalid records, often after a deployment that changed its payload.
+          summary: more than 30% of memory writes are rejected
+          description: Writers are answered 4xx - an invalid payload or an unknown field, a source that is not registered, or a write that is not allowed (role, ceiling, membership, policy). Often after a deployment that changed what a writer sends. Quotas and the rate limit have their own alert, and the service's own failures are not rejections.

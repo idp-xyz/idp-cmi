@@ -250,20 +250,29 @@ func (m *Metrics) Handler() http.Handler {
 	})
 }
 
-// HTTPMetrics counts requests by route pattern and status and observes their latency.
+// HTTPMetrics counts requests by route pattern and status and observes their latency. A handler that panics counts as a 500, whatever it had
+// begun to answer; the panic is not caught (net/http closes the connection on it).
 func HTTPMetrics(m *Metrics, prefix string, next http.Handler) http.Handler {
 	total := m.Counter(prefix+"_http_requests_total", "HTTP requests by route and status.", "route", "status")
 	dur := m.Histogram(prefix+"_http_request_duration_seconds", "HTTP request latency by route.", DurationBuckets, "route")
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
+		panicked := true
+		defer func() {
+			status := sw.status
+			if panicked {
+				status = http.StatusInternalServerError
+			}
+			route := r.Pattern
+			if route == "" {
+				route = "unmatched"
+			}
+			total.Inc(route, strconv.Itoa(status))
+			dur.Observe(time.Since(start).Seconds(), route)
+		}()
 		next.ServeHTTP(sw, r)
-		route := r.Pattern
-		if route == "" {
-			route = "unmatched"
-		}
-		total.Inc(route, strconv.Itoa(sw.status))
-		dur.Observe(time.Since(start).Seconds(), route)
+		panicked = false
 	})
 }
 
