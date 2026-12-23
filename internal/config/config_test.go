@@ -191,6 +191,17 @@ func TestMaxMemoryTokensDefaultsAndIsRangeChecked(t *testing.T) {
 	}
 }
 
+func TestTheWriteTimeoutOfTheEmbedding(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "cmi.yaml")
+	for line, want := range map[string]time.Duration{"": 0, "  writeTimeout: 3s\n": 3 * time.Second, "  writeTimeout: -1s\n": -1} { // 0: the store's default; -1: refused
+		_ = os.WriteFile(p, []byte("embedding:\n  baseUrl: http://127.0.0.1:8080/v1\n  model: e5\n"+line), 0o600)
+		f, err := Load(p)
+		if (err != nil) != (want < 0) || err == nil && f.Embedding.WriteTimeout != want {
+			t.Errorf("%q: %+v %v, want %v", line, f, err, want)
+		}
+	}
+}
+
 func pendingTTLFile(t *testing.T, line string) (*File, error) {
 	t.Helper()
 	p := filepath.Join(t.TempDir(), "cmi.yaml")

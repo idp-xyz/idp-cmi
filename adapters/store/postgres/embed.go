@@ -168,12 +168,75 @@ func (s *Store) BackfillEmbeddings(ctx context.Context, limit int) (int, error) 
 	return n, embedErr
 }
 
+// DefaultWriteEmbedTimeout is how long a memory write waits for its vector. idp-host gives a write 5 seconds: with 3 here it has its answer before it
+// gives up when the endpoint hangs (at 5 it would always give up first and get the answer as a replay, one attempt more for every write). And a caller
+// who gives up without an Idempotency-Key and tries again writes a second record: a longer wait would make that likelier.
+const DefaultWriteEmbedTimeout = 3 * time.Second
+
+// maxWriteEmbeds is how many memory writes may be at the embedder at once. A write that finds no place is not made to wait: the projection
+// embeds it.
+const maxWriteEmbeds = 8
+
+// embedWritten gives records that were just committed their vectors (D101), in one call of the embedder, with no transaction and no connection held
+// while it works. It tells its caller nothing, because it changes nothing for them: whatever goes wrong here - the endpoint fails or is slow,
+// the caller left, the database does not answer - the records are stored, and the projection event of each of them is there. A failure is
+// not recorded on the row either: that would keep the backfill from it.
+func (s *Store) embedWritten(ctx context.Context, tenant string, records []writtenRecord) {
+	if len(records) == 0 || s.Embedder == nil || ctx.Err() != nil {
+		return
+	}
+	defer s.writeEmbeds.Add(-1)
+	if s.writeEmbeds.Add(1) > maxWriteEmbeds {
+		if s.Log != nil {
+			s.Log.Debug("too many writes are being embedded; left for the projection", "records", len(records))
+		}
+		return
+	}
+	timeout := s.WriteEmbedTimeout
+	if timeout <= 0 {
+		timeout = DefaultWriteEmbedTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	texts := make([]string, len(records))
+	for i, r := range records {
+		texts[i] = r.text
+	}
+	vecs, model := s.embed(ctx, texts)
+	if vecs == nil { // embed has logged why
+		return
+	}
+	// as the tenant and not as the embedder, which may give a vector to an active record only (migration 0026): a candidate gets its own here
+	err := s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
+		if _, err := pinCeiling(ctx, tx, tenant); err != nil {
+			return err
+		}
+		b := &pgx.Batch{}
+		for i, r := range records {
+			b.Queue(`UPDATE memory_records`+memoryVectorSet+` WHERE id = $1 AND version = $2 AND erasure_id IS NULL AND status = $5 AND embedding IS NULL`+memoryCeilingGuard,
+				r.id, r.version, vecs[i], model, r.status)
+		}
+		return tx.SendBatch(ctx, b).Close()
+	})
+	if err != nil && s.Log != nil {
+		s.Log.Warn("the vectors of a write were not stored; left for the projection", "records", len(records), "error", err)
+	}
+}
+
+// memoryVectorSet writes a vector ($3, of the model $4) and clears an earlier failure.
+const memoryVectorSet = ` SET embedding = $3, embedding_model = $4, embed_error = NULL, embed_error_model = NULL, embed_attempts = 0, embed_retry_at = NULL`
+
+// memoryCeilingGuard holds an update of memory_records to the rows within the tenant's external-model ceiling as it is now (D29): it may have been
+// lowered while the text was embedded.
+var memoryCeilingGuard = ` AND ` + sensitivityRankSQL("sensitivity") + ` <= ` + sensitivityRankSQL("coalesce((SELECT tp.external_model_ceiling FROM tenant_policies tp WHERE tp.tenant_id = memory_records.tenant_id), 'internal')")
+
 // queueMemoryEmbedding queues what an embedding attempt of one memory record leaves, as queueChunkEmbedding does for a chunk (D83): the
 // vector (clearing any earlier failure); a permanent failure, recorded with the model it was for, which counts the attempt and sets
 // no retry time (the record is skipped until the model changes or an administrator clears it); or a transient failure, which counts an
-// attempt and sets the time of the next one (10 s, doubling, at most an hour). Every write is guarded by the version that was embedded.
+// attempt and sets the time of the next one (10 s, doubling, at most an hour). Every write is guarded by the version that was embedded and by
+// the ceiling of the moment.
 func (s *Store) queueMemoryEmbedding(b *pgx.Batch, id string, version int, vec []float32, f embedFail, model string) {
-	const guard = ` WHERE id = $1 AND version = $2 AND erasure_id IS NULL AND status = 'active'`
+	guard := ` WHERE id = $1 AND version = $2 AND erasure_id IS NULL AND status = 'active'` + memoryCeilingGuard
 	// a failure is not written over a record that has its vector of this model meanwhile (the projection runs beside the backfill, D79),
 	// as for a chunk: $model is the parameter after the others
 	noVector := func(n int) string {
@@ -181,7 +244,7 @@ func (s *Store) queueMemoryEmbedding(b *pgx.Batch, id string, version int, vec [
 	}
 	switch {
 	case vec != nil:
-		b.Queue(`UPDATE memory_records SET embedding = $3, embedding_model = $4, embed_error = NULL, embed_error_model = NULL, embed_attempts = 0, embed_retry_at = NULL`+guard, id, version, vec, model)
+		b.Queue(`UPDATE memory_records`+memoryVectorSet+guard, id, version, vec, model)
 	case f.Permanent:
 		if s.OnEmbedFailure != nil {
 			s.OnEmbedFailure("permanent")

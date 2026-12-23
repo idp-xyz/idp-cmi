@@ -64,6 +64,9 @@ type Store struct {
 	ProjectionGrace time.Duration
 	// MaxMemoryTokens is the token budget of a memory text sent to the embedder (D83); zero means cmi.DefaultMaxMemoryTokens.
 	MaxMemoryTokens int
+	// WriteEmbedTimeout is how long the caller of a memory write waits for its vector after the commit (D101); zero means DefaultWriteEmbedTimeout.
+	WriteEmbedTimeout time.Duration
+	writeEmbeds       atomic.Int32 // the memory writes that are being embedded now
 	// OnProbeFailure is called when the probe text is refused: the endpoint is failing, or the probe text is refused by its configuration (D92).
 	OnProbeFailure func()
 	// holdUntil (unix nanoseconds) is the end of a Retry-After the endpoint asked for with a 429 (D92): no pass makes a request before it.

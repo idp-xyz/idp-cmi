@@ -122,7 +122,8 @@ const RecordedBy = "idp-cmi/consolidation"
 // the write-time scan flags are dropped (D12) and listed in the detail; none left = rejected.
 func (s *Store) Consolidate(ctx context.Context, tenant string, g ConsolidationGroup, source, model string, statements []string, modelErr error) (*Consolidation, error) {
 	var out *Consolidation
-	err := s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
+	err := s.writing(ctx, pgx.TxOptions{}, tenant, func(w *writeTx) error {
+		tx := w.tx
 		policy, err := policyOf(ctx, tx, tenant)
 		if err != nil {
 			return err
@@ -166,7 +167,7 @@ func (s *Store) Consolidate(ctx context.Context, tenant string, g ConsolidationG
 					Provenance:  cmi.Provenance{Source: source, Ref: "consolidation:" + id, ObservedAt: observed, RecordedBy: RecordedBy},
 					Validity:    cmi.Validity{ValidFrom: now, ValidUntil: now.Add(time.Duration(policy.ConsolidatedTTLDays) * 24 * time.Hour)},
 					Sensitivity: g.Sensitivity, ACL: g.ACL, Entities: entities}
-				m, err := s.insertMemory(ctx, tx, tenant, rec, RecordedBy, cmi.SensitivityRestricted)
+				m, err := w.insertMemory(ctx, rec, RecordedBy, cmi.SensitivityRestricted)
 				if err != nil {
 					return err
 				}

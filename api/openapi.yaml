@@ -181,8 +181,8 @@ paths:
     post:
       summary: >-
         Index a knowledge document (ADR-0001 D4). A version's identity is (tenant, knowledge base, uri) (D51): a new version in force replaces the current one of the same base and uri only, whatever other bases hold. With no knowledgeBase the document goes into the base named after its source and keeps its uri (connector style);
-        naming a base, the uri is kb://<base>/<path>, otherwise 422. Into a personal base only its owner writes. Idempotency-Key (D19): a repeat with the same request is answered with the first answer once the key is saved. The document and its key
-        are not one transaction (D100): a retry that comes after the document was stored and before its key was writes a new version of the same uri
+        naming a base, the uri is kb://<base>/<path>, otherwise 422. Into a personal base only its owner writes. Idempotency-Key (D19) makes retries safe: the document and its key
+        are one transaction (D101), so a repeat with the same request is answered with the first answer and writes no second version
       parameters: [{$ref: '#/components/parameters/idempotencyKey'}]
       requestBody: {required: true, content: {application/json: {schema: {allOf: [{$ref: '#/components/schemas/Document'}, {type: object, required: [text], properties: {text: {type: string}}}]}}}}
       responses: {'201': {description: indexed, content: {application/json: {schema: {$ref: '#/components/schemas/Document'}}}}, '409': {$ref: '#/components/responses/Problem'}, '422': {$ref: '#/components/responses/Problem'}}

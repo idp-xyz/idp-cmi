@@ -175,45 +175,124 @@ func scanDoc(row pgx.Row) (*cmi.Document, error) {
 // (connectors keep their uris; so does this legacy path). Naming a base, the uri must be kb://<base>/<path> (D51).
 // A version's identity is (tenant, base, uri): a new version retires an older one of the same base only.
 func (s *Store) CreateDocument(ctx context.Context, tenant string, in cmi.Document, text, by string) (*cmi.Document, error) {
-	return s.createDocument(ctx, tenant, in, text, by, Visibility{Subject: by, Roles: []string{"cmi-admin"}}, in.KnowledgeBase != "", false, nil)
+	d, err := s.prepareAdminDocument(ctx, tenant, in, text, by)
+	if err != nil {
+		return nil, err
+	}
+	return s.writeDocument(ctx, tenant, d)
+}
+
+// CreateDocumentOnce is CreateDocument under the writer's Idempotency-Key (documentOnce).
+func (s *Store) CreateDocumentOnce(ctx context.Context, tenant string, in cmi.Document, text, by, key, requestHash string) (status int, body any, replayed bool, err error) {
+	return s.documentOnce(ctx, tenant, by, key, requestHash, func() (preparedDocument, error) { return s.prepareAdminDocument(ctx, tenant, in, text, by) })
+}
+
+func (s *Store) prepareAdminDocument(ctx context.Context, tenant string, in cmi.Document, text, by string) (preparedDocument, error) {
+	return s.prepareDocument(ctx, tenant, in, text, by, Visibility{Subject: by, Roles: []string{"cmi-admin"}}, in.KnowledgeBase != "", nil)
 }
 
 // CreateMemberDocument indexes a document for a caller who is not an administrator.
 // With no knowledge base named, the document goes into the caller's personal base, created on first use.
 // The uri is kb://<base>/<path> of the base it lands in.
 func (s *Store) CreateMemberDocument(ctx context.Context, tenant string, in cmi.Document, text string, v Visibility) (*cmi.Document, error) {
+	d, err := s.prepareMemberDocument(ctx, tenant, in, text, v)
+	if err != nil {
+		return nil, err
+	}
+	return s.writeDocument(ctx, tenant, d)
+}
+
+// CreateMemberDocumentOnce is CreateMemberDocument under the caller's Idempotency-Key (documentOnce).
+func (s *Store) CreateMemberDocumentOnce(ctx context.Context, tenant string, in cmi.Document, text string, v Visibility, key, requestHash string) (status int, body any, replayed bool, err error) {
+	return s.documentOnce(ctx, tenant, v.Subject, key, requestHash, func() (preparedDocument, error) { return s.prepareMemberDocument(ctx, tenant, in, text, v) })
+}
+
+func (s *Store) prepareMemberDocument(ctx context.Context, tenant string, in cmi.Document, text string, v Visibility) (preparedDocument, error) {
 	if in.Source == "" && (in.KnowledgeBase == "" || in.KnowledgeBase == cmi.PersonalAlias) && strings.HasPrefix(in.URI, cmi.PersonalAliasPrefix) {
 		// a create into the personal base names no source (D81): the base's own, or the first user source of the tenant
 		name, err := s.personalSource(ctx, tenant, v.Subject)
 		if err != nil {
-			return nil, err
+			return preparedDocument{}, err
 		}
 		in.Source = name
 		if in.KnowledgeBase == cmi.PersonalAlias {
 			in.KnowledgeBase = ""
 		}
 	}
-	return s.createDocument(ctx, tenant, in, text, v.Subject, v, true, false, nil)
-}
-
-// CreateMemberDocumentPendingText is CreateMemberDocument for a text file that is the text of its own original (an entry of an import):
-// the version waits, with its text already indexed but not searched, for the original that is stored next; storing it brings the version
-// into force (or ends it as a duplicate). A version that is in force never becomes a duplicate (D81).
-func (s *Store) CreateMemberDocumentPendingText(ctx context.Context, tenant string, in cmi.Document, text string, v Visibility) (*cmi.Document, error) {
-	in.AwaitsOriginal = true
-	return s.createDocument(ctx, tenant, in, text, v.Subject, v, true, true, nil)
+	return s.prepareDocument(ctx, tenant, in, text, v.Subject, v, true, nil)
 }
 
 // CreateMemberDocumentFenced is the creation an import entry makes, fenced by the job's lease in the same transaction as the write (a worker
-// that lost the job makes no version: ErrLeaseLost). pendingText makes it the version of CreateMemberDocumentPendingText.
+// that lost the job makes no version: ErrLeaseLost). pendingText is for a text file that is the text of its own original: the version waits,
+// with its text already indexed but not searched, for the original that is stored next; storing it brings the version into force (or ends it
+// as a duplicate). A version that is in force never becomes a duplicate (D81).
 func (s *Store) CreateMemberDocumentFenced(ctx context.Context, tenant string, in cmi.Document, text string, v Visibility, pendingText bool, f *LeaseFence) (*cmi.Document, error) {
 	if pendingText {
 		in.AwaitsOriginal = true
 	}
-	return s.createDocument(ctx, tenant, in, text, v.Subject, v, true, pendingText, f)
+	d, err := s.prepareDocument(ctx, tenant, in, text, v.Subject, v, true, f)
+	if err != nil {
+		return nil, err
+	}
+	return s.writeDocument(ctx, tenant, d)
 }
 
-func (s *Store) createDocument(ctx context.Context, tenant string, in cmi.Document, text, by string, v Visibility, strictURI, pendingText bool, fence *LeaseFence) (*cmi.Document, error) {
+// preparedDocument is a document that is ready for its transaction: checked, cut into chunks, scanned and embedded. It is passed by value, and
+// insertDocument may run twice on the same one (once).
+type preparedDocument struct {
+	in                 cmi.Document
+	defaultSensitivity bool // none was given: the base's applies
+	text, by           string
+	v                  Visibility
+	strictURI          bool
+	fence              *LeaseFence
+	parts              []cmi.LocatedChunk
+	indexes            []string
+	chunkFlags         [][]string
+	docFlags           []string
+	vecs               [][]float32
+	model              string
+}
+
+// writeDocument is insertDocument in a transaction of its own.
+func (s *Store) writeDocument(ctx context.Context, tenant string, d preparedDocument) (out *cmi.Document, err error) {
+	err = s.InTenant(ctx, tenant, func(tx pgx.Tx) (err error) {
+		out, err = s.insertDocument(ctx, tx, tenant, d)
+		return err
+	})
+	return out, err
+}
+
+// documentOnce writes a document under a caller's Idempotency-Key, in one transaction with the key (once, D101). The document is prepared before
+// that transaction, because it is embedded then (D80), and only when the key is free: a look without the lock comes first, so that a replay
+// costs nothing. Two first requests at once both prepare, and one of them writes.
+func (s *Store) documentOnce(ctx context.Context, tenant, subject, key, requestHash string, prepare func() (preparedDocument, error)) (status int, body any, replayed bool, err error) {
+	if err := validIdempotencyKey(key); err != nil {
+		return 0, nil, false, err
+	}
+	var stored *keyedAnswer
+	err = s.InTenant(ctx, tenant, func(tx pgx.Tx) (err error) {
+		stored, err = storedAnswer(ctx, tx, subject, key, requestHash)
+		return err
+	})
+	if err != nil {
+		return 0, nil, false, err
+	}
+	if stored != nil {
+		return stored.status, stored.response, true, nil
+	}
+	d, err := prepare()
+	if err != nil {
+		return 0, nil, false, err
+	}
+	return s.once(ctx, tenant, subject, key, requestHash, func(w *writeTx) (int, any, error) {
+		out, err := s.insertDocument(ctx, w.tx, tenant, d)
+		return 201, out, err
+	})
+}
+
+// prepareDocument does what needs no transaction: it checks the document, cuts it into chunks, scans them (D12) and embeds them.
+func (s *Store) prepareDocument(ctx context.Context, tenant string, in cmi.Document, text, by string, v Visibility, strictURI bool, fence *LeaseFence) (preparedDocument, error) {
 	// awaitsOriginal needs no conversion: a text file is its own text, and a version that waits for a PDF with nothing to convert it is
 	// refused when that file comes (PutOriginal)
 	defaultSensitivity := in.Sensitivity == ""
@@ -221,7 +300,7 @@ func (s *Store) createDocument(ctx context.Context, tenant string, in cmi.Docume
 		in.Sensitivity = cmi.SensitivityInternal // replaced by the base's default once the base is known
 	}
 	if err := cmi.ValidateDocument(&in, text); err != nil {
-		return nil, fail("INVALID", "%s", err)
+		return preparedDocument{}, fail("INVALID", "%s", err)
 	}
 	if in.ACL.Subjects == nil {
 		in.ACL.Subjects = []string{}
@@ -230,11 +309,11 @@ func (s *Store) createDocument(ctx context.Context, tenant string, in cmi.Docume
 		in.ACL.Roles = []string{}
 	}
 	if base := cmi.BaseOfURI(in.URI); base != "" && in.KnowledgeBase != "" && base != in.KnowledgeBase {
-		return nil, fail("INVALID", "uri %s names knowledge base %s, not %s", in.URI, base, in.KnowledgeBase)
+		return preparedDocument{}, fail("INVALID", "uri %s names knowledge base %s, not %s", in.URI, base, in.KnowledgeBase)
 	}
 	parts := cmi.ChunkKnowledge(text)
 	if len(parts) == 0 {
-		return nil, fail("INVALID", "text produced no chunks")
+		return preparedDocument{}, fail("INVALID", "text produced no chunks")
 	}
 	bodies := make([]string, len(parts))
 	indexes := make([]string, len(parts))
@@ -259,113 +338,125 @@ func (s *Store) createDocument(ctx context.Context, tenant string, in cmi.Docume
 			vecs, model = s.embed(ctx, indexes)
 		}
 	}
-	var out *cmi.Document
-	err := s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
-		if err := fence.holds(ctx, tx); err != nil {
-			return err
+	return preparedDocument{in: in, defaultSensitivity: defaultSensitivity, text: text, by: by, v: v, strictURI: strictURI, fence: fence,
+		parts: parts, indexes: indexes, chunkFlags: chunkFlags, docFlags: docFlags, vecs: vecs, model: model}, nil
+}
+
+// insertDocument writes a prepared document inside the caller's transaction, with every check that needs the database.
+func (s *Store) insertDocument(ctx context.Context, tx pgx.Tx, tenant string, d preparedDocument) (*cmi.Document, error) {
+	in, text, by, v, parts := d.in, d.text, d.by, d.v, d.parts
+	if err := d.fence.holds(ctx, tx); err != nil {
+		return nil, err
+	}
+	src, err := getSource(ctx, tx, in.Source)
+	if isNotFound(err) {
+		return nil, fail("CONFLICT", "source %s is not registered", in.Source)
+	}
+	if err != nil { // D99
+		return nil, err
+	}
+	b, err := s.resolveBase(ctx, tx, tenant, src, in.KnowledgeBase, by, v)
+	if err != nil {
+		return nil, err
+	}
+	if b.Status != cmi.KnowledgeBaseActive {
+		return nil, fail("CONFLICT", "knowledge base %s is archived", b.Name)
+	}
+	if b.ScopeKind == cmi.ScopeSubject { // D82: nothing is written into the personal base of a subject whose erasure is under way
+		if err := barSubject(ctx, tx, b.ScopeID); err != nil {
+			return nil, err
 		}
-		src, err := getSource(ctx, tx, in.Source)
-		if isNotFound(err) {
-			return fail("CONFLICT", "source %s is not registered", in.Source)
+	}
+	if b.SourceID != src.ID {
+		return nil, fail("INVALID", "document source %s is not the knowledge base's source", src.Name)
+	}
+	if d.defaultSensitivity {
+		in.Sensitivity = b.DefaultSensitivity
+	}
+	if !isAdmin(v.Roles) && v.Ceiling != "" && !cmi.Within(in.Sensitivity, v.Ceiling) {
+		return nil, fail("FORBIDDEN", "document sensitivity %s is above the caller's ceiling", in.Sensitivity)
+	}
+	if !cmi.Within(in.Sensitivity, b.Ceiling) {
+		return nil, fail("INVALID", "document sensitivity %s is above the knowledge base ceiling %s", in.Sensitivity, b.Ceiling)
+	}
+	if in.KnowledgeBase == "" && b.ScopeKind == cmi.ScopeSubject && strings.HasPrefix(in.URI, cmi.PersonalAliasPrefix) {
+		in.URI = cmi.KnowledgeURIPrefix(b.Name) + strings.TrimPrefix(in.URI, cmi.PersonalAliasPrefix) // D53: stored under the canonical name
+	}
+	prefix := cmi.KnowledgeURIPrefix(b.Name)
+	if d.strictURI && !strings.HasPrefix(in.URI, prefix) {
+		return nil, fail("INVALID", "an upload into knowledge base %s uses a uri of the form %s<path>", b.Name, prefix)
+	}
+	if other := cmi.BaseOfURI(in.URI); other != "" && other != b.Name {
+		return nil, fail("INVALID", "uri %s names knowledge base %s, not %s", in.URI, other, b.Name)
+	}
+	inForce := in.ValidFrom.IsZero() || !in.ValidFrom.After(s.now())
+	if err := s.checkNewVersionQuota(ctx, tx, b, in.URI, len(text), inForce); err != nil {
+		return nil, err
+	}
+	var version int
+	if err := tx.QueryRow(ctx, `SELECT coalesce(max(version), 0) + 1 FROM knowledge_documents WHERE knowledge_base_id = $1 AND uri = $2`, b.ID, in.URI).Scan(&version); err != nil {
+		return nil, err
+	}
+	var validFrom, validUntil, reviewDue any
+	if !in.ValidFrom.IsZero() {
+		validFrom = in.ValidFrom
+	}
+	if !in.ValidUntil.IsZero() {
+		validUntil = in.ValidUntil
+	}
+	if !in.ReviewDue.IsZero() {
+		reviewDue = in.ReviewDue
+	}
+	id := NewUUID()
+	status := "active"
+	if in.AwaitsOriginal { // the version waits for the text of the original that is stored next; it is in force from that commit (D77)
+		status = "pending"
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO knowledge_documents (id, tenant_id, source_id, knowledge_base_id, uri, title, version, content_sha256, byte_size, chunk_count, valid_from, valid_until, doc_type, owner, review_due, sensitivity, acl_subjects, acl_roles, created_by, flags, status)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`,
+		id, tenant, src.ID, b.ID, in.URI, in.Title, version, cmi.ContentSHA256(text), len(text), len(parts), validFrom, validUntil, in.DocType, in.Owner, reviewDue, in.Sensitivity, in.ACL.Subjects, in.ACL.Roles, by, d.docFlags, status); err != nil {
+		return nil, err
+	}
+	if !in.AwaitsOriginal { // a version with text of its own: a uri that was an alias is a document now (D81)
+		if _, err := tx.Exec(ctx, `DELETE FROM knowledge_aliases WHERE knowledge_base_id = $1 AND alias_uri = $2`, b.ID, in.URI); err != nil {
+			return nil, err
 		}
-		if err != nil { // D99
-			return err
-		}
-		b, err := s.resolveBase(ctx, tx, tenant, src, in.KnowledgeBase, by, v)
+	}
+	vecs := d.vecs
+	if vecs != nil { // D29: the ceiling may have been lowered while the chunks were embedded
+		ceiling, err := pinCeiling(ctx, tx, tenant)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if b.Status != cmi.KnowledgeBaseActive {
-			return fail("CONFLICT", "knowledge base %s is archived", b.Name)
+		if !cmi.Within(in.Sensitivity, ceiling) {
+			vecs = nil
 		}
-		if b.ScopeKind == cmi.ScopeSubject { // D82: nothing is written into the personal base of a subject whose erasure is under way
-			if err := barSubject(ctx, tx, b.ScopeID); err != nil {
-				return err
-			}
+	}
+	batch := &pgx.Batch{}
+	for i, part := range parts {
+		var vec, vecModel any
+		if vecs != nil {
+			vec, vecModel = vecs[i], d.model
 		}
-		if b.SourceID != src.ID {
-			return fail("INVALID", "document source %s is not the knowledge base's source", src.Name)
+		flags := d.chunkFlags[i]
+		if flags == nil {
+			flags = []string{}
 		}
-		if defaultSensitivity {
-			in.Sensitivity = b.DefaultSensitivity
-		}
-		if !isAdmin(v.Roles) && v.Ceiling != "" && !cmi.Within(in.Sensitivity, v.Ceiling) {
-			return fail("FORBIDDEN", "document sensitivity %s is above the caller's ceiling", in.Sensitivity)
-		}
-		if !cmi.Within(in.Sensitivity, b.Ceiling) {
-			return fail("INVALID", "document sensitivity %s is above the knowledge base ceiling %s", in.Sensitivity, b.Ceiling)
-		}
-		if in.KnowledgeBase == "" && b.ScopeKind == cmi.ScopeSubject && strings.HasPrefix(in.URI, cmi.PersonalAliasPrefix) {
-			in.URI = cmi.KnowledgeURIPrefix(b.Name) + strings.TrimPrefix(in.URI, cmi.PersonalAliasPrefix) // D53: stored under the canonical name
-		}
-		prefix := cmi.KnowledgeURIPrefix(b.Name)
-		if strictURI && !strings.HasPrefix(in.URI, prefix) {
-			return fail("INVALID", "an upload into knowledge base %s uses a uri of the form %s<path>", b.Name, prefix)
-		}
-		if other := cmi.BaseOfURI(in.URI); other != "" && other != b.Name {
-			return fail("INVALID", "uri %s names knowledge base %s, not %s", in.URI, other, b.Name)
-		}
-		inForce := in.ValidFrom.IsZero() || !in.ValidFrom.After(s.now())
-		if err := s.checkNewVersionQuota(ctx, tx, b, in.URI, len(text), inForce); err != nil {
-			return err
-		}
-		var version int
-		if err := tx.QueryRow(ctx, `SELECT coalesce(max(version), 0) + 1 FROM knowledge_documents WHERE knowledge_base_id = $1 AND uri = $2`, b.ID, in.URI).Scan(&version); err != nil {
-			return err
-		}
-		var validFrom, validUntil, reviewDue any
-		if !in.ValidFrom.IsZero() {
-			validFrom = in.ValidFrom
-		}
-		if !in.ValidUntil.IsZero() {
-			validUntil = in.ValidUntil
-		}
-		if !in.ReviewDue.IsZero() {
-			reviewDue = in.ReviewDue
-		}
-		id := NewUUID()
-		status := "active"
-		if in.AwaitsOriginal { // the version waits for the text of the original that is stored next; it is in force from that commit (D77)
-			status = "pending"
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO knowledge_documents (id, tenant_id, source_id, knowledge_base_id, uri, title, version, content_sha256, byte_size, chunk_count, valid_from, valid_until, doc_type, owner, review_due, sensitivity, acl_subjects, acl_roles, created_by, flags, status)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`,
-			id, tenant, src.ID, b.ID, in.URI, in.Title, version, cmi.ContentSHA256(text), len(text), len(parts), validFrom, validUntil, in.DocType, in.Owner, reviewDue, in.Sensitivity, in.ACL.Subjects, in.ACL.Roles, by, docFlags, status); err != nil {
-			return err
-		}
-		if !in.AwaitsOriginal { // a version with text of its own: a uri that was an alias is a document now (D81)
-			if _, err := tx.Exec(ctx, `DELETE FROM knowledge_aliases WHERE knowledge_base_id = $1 AND alias_uri = $2`, b.ID, in.URI); err != nil {
-				return err
-			}
-		}
-		batch := &pgx.Batch{}
-		for i, part := range parts {
-			var vec, vecModel any
-			if vecs != nil {
-				vec, vecModel = vecs[i], model
-			}
-			flags := chunkFlags[i]
-			if flags == nil {
-				flags = []string{}
-			}
-			queueChunk(batch, tenant, id, i, part, indexes[i], flags, vec, vecModel)
-		}
-		for i := range parts { // D26
-			batch.Queue(`INSERT INTO projection_events (tenant_id, kind, object_id, seq, version, action) VALUES ($1, 'chunk', $2, $3, 1, 'upsert')`, tenant, id, i)
-		}
-		if err := tx.SendBatch(ctx, batch).Close(); err != nil {
-			return err
-		}
-		if err := insertEntities(ctx, tx, tenant, "knowledge", id, in.Entities); err != nil {
-			return err
-		}
-		if err := Audit(ctx, tx, tenant, by, "knowledge.create", id, map[string]any{"uri": in.URI, "version": version, "base": b.ID, "chunks": len(parts), "sensitivity": in.Sensitivity, "flags": docFlags, "entities": len(in.Entities)}); err != nil {
-			return err
-		}
-		out, err = scanDoc(tx.QueryRow(ctx, `SELECT `+docCols+` FROM knowledge_documents d JOIN sources s ON s.id = d.source_id WHERE d.id = $1`, id))
-		return err
-	})
-	return out, err
+		queueChunk(batch, tenant, id, i, part, d.indexes[i], flags, vec, vecModel)
+	}
+	for i := range parts { // D26
+		batch.Queue(`INSERT INTO projection_events (tenant_id, kind, object_id, seq, version, action) VALUES ($1, 'chunk', $2, $3, 1, 'upsert')`, tenant, id, i)
+	}
+	if err := tx.SendBatch(ctx, batch).Close(); err != nil {
+		return nil, err
+	}
+	if err := insertEntities(ctx, tx, tenant, "knowledge", id, in.Entities); err != nil {
+		return nil, err
+	}
+	if err := Audit(ctx, tx, tenant, by, "knowledge.create", id, map[string]any{"uri": in.URI, "version": version, "base": b.ID, "chunks": len(parts), "sensitivity": in.Sensitivity, "flags": d.docFlags, "entities": len(in.Entities)}); err != nil {
+		return nil, err
+	}
+	return scanDoc(tx.QueryRow(ctx, `SELECT `+docCols+` FROM knowledge_documents d JOIN sources s ON s.id = d.source_id WHERE d.id = $1`, id))
 }
 
 // resolveBase finds the base an upload goes into and the caller's right to write it (S4, D53). The returned row is

@@ -46,6 +46,7 @@ What the availability counts (ADR-0001 D99):
   alerts up by themselves and thin every failure out, and `/readyz` answers 503 when the database is away, which `IdpCmiDatabaseDown` says.
 - No 5xx yet is 100 %. No requests in the hour is no value, not 100 %.
 - A caller who closed the connection before the answer is counted as status `499`, which is not a failure. A deadline of the service's own is one.
+  A write of memory that was stored by then is the `201` it is.
   Breaking off while sending the body is a 499 too on the routes that write memory and members' or administrators' documents; the other routes
   decode the body as it arrives and answer 400, which is no failure either.
 - A handler that panics is a `500` of its route.
@@ -75,7 +76,8 @@ What the availability counts (ADR-0001 D99):
 | `rejected` | was refused with any other 4xx: an invalid payload or an unknown field, a source that is not registered, above the writer's ceiling, a caller without the writer role, not a member of the unit, denied by the policy, an `Idempotency-Key` used for another request, a subject who is being erased, a fact older than the current one |
 | `failed` | failed in the service (5xx), at whatever step; a handler that panicked is one of them |
 
-Not counted: the replay of an `Idempotency-Key` (the request it repeats was counted), a caller who left (499), and a request without a valid token
+Not counted: the replay of an `Idempotency-Key` (the request it repeats was counted), a caller who left before the write was committed (499; one
+who leaves after that left a write behind, and it is counted as `stored` or `flagged`), and a request without a valid token
 (401: it is not known to be a write of anyone). All six series are there from the start, at 0, so the first refusal of a process is an increase.
 
 ## Known limits
@@ -104,31 +106,49 @@ Not counted: the replay of an `Idempotency-Key` (the request it repeats was coun
 
 ### Writes under an `Idempotency-Key`
 
-On `POST /v1/memory/records` and `POST /v1/memory/facts` the record and the key are one transaction (ADR-0001 D100): both are there or neither,
-and requests with the same key wait for each other. What that does not cover:
+On the four routes that take a key (`POST /v1/memory/records`, `/v1/memory/facts`, `/v1/knowledge/documents`, `/api/v1/knowledge/documents`) what is
+written and the key are one transaction (ADR-0001 D100, D101): both are there or neither, and requests with the same key wait for each other.
+What that does not cover:
 
-- **The two routes that write documents** (`POST /v1/knowledge/documents`, `POST /api/v1/knowledge/documents`) save the key after the document, in a
-  transaction of its own. When the key is not saved (the database fails, or the caller leaves in that moment), the document is there although
-  the answer was a 5xx or a 499, and a retry with the same key writes it again: measured on both routes, a second version of the same `uri` with
-  the same text, answered 201. The older version is superseded, so readers see the text once.
-- **While old and new replicas run side by side** (an upgrade across D100, or back), a replica of the older release takes no lock:
+- **While old and new replicas run side by side** (an upgrade across D100, for documents across D101, or back), a replica of the older release takes
+  no lock:
 
-  | What happens | Records |
+  | What happens | Records, or versions of a document |
   |---|---|
   | the older replica saves the key first | 1: the newer one undoes its write and repeats the older one's answer |
   | the newer replica saves the key first | 2: the older one had committed its record before it looked at the key |
   | the older replica stores a record and not its key, and the retry reaches a newer one | 2 |
 
-- **The last try of a caller that runs out of time while the key is saved** leaves nothing: before D100 the record stayed.
+- **The last try of a caller that runs out of time while the key is saved** leaves nothing.
+- **Two first requests at once with one key both embed the document**: that comes before the transaction. One of them writes.
 - **An erasure between a request and its retry** takes the key with the record, so a late retry writes the record again.
 - **A node of the API that vanishes** (power, a network partition) keeps the lock on its key until PostgreSQL gives the connection up, by default
   after about two hours, and retries with that key time out until then. Shorter keepalives of the server's side can be set in
   the connection string (`tcp_keepalives_idle`, `tcp_keepalives_interval`, `tcp_keepalives_count`). A process that crashes or is killed frees the lock at once.
 - **The rate limit comes before the key**: the retry of a write that was stored can be answered 429.
 - **A commit whose outcome is not known** is answered 5xx. A retry repeats the answer or writes once.
-- **A write that was stored but whose answer was lost** is never counted as `stored`: the retry is a replay, and those are not counted.
-- **Records that were written twice before D100** stay.
+- **Whether an answer arrived is not known here.** A write is counted when it is stored, also when its answer is lost; the retry is a replay and is
+  not counted.
+- **What was written twice before D100 and D101** stays.
 - **A key is kept for 24 hours.** The same request after that is a new one.
+
+### Vectors
+
+A record of memory is stored first and embedded after its commit (ADR-0001 D101). Its caller waits for the vector, at most `embedding.writeTimeout`
+(3 seconds unless it is set: less than the 5 seconds idp-host gives a write). When there is none by then - the endpoint is slow or fails, the caller left, eight writes are being embedded already - the
+write is answered 201 all the same, and the projection embeds the record in its next pass. Until then the record is found by its words only.
+
+- **A write without an `Idempotency-Key` whose caller gives up while it is embedded is stored**, and a retry stores it again: `POST /v1/memory/records` without
+  a key, and sharing, which has none. Before D101 such a write was undone. A fact answers `unchanged`, and a consolidation has used up its input.
+- **A consolidation is embedded as one batch**: when the endpoint refuses one of its statements, none of them has a vector until the projection.
+- **The projection embeds a new record once more** although it has its vector from the write.
+- **Chunks of documents and a ceiling that is lowered at that moment**: the projection and the backfill look at `externalModelCeiling` when they read
+  a chunk, not when they write its vector. A vector written after the ceiling was lowered stays until the policy is set again. For records of memory
+  the ceiling is a condition of that write; there, only a change of the policy that commits in the same instant is missed.
+- **A document is embedded before its source, its base, the caller's right to it and its quota are checked**: a request that is refused then has cost a
+  call, and its text went to the endpoint (within the ceiling). A document without a sensitivity is not embedded at the write, because its base's
+  default is not known yet, and neither is one whose policy could not be read; the projection does both.
+- **Each record is one row version more than before** (it is inserted, then given its vector). What that costs with an HNSW index was not measured.
 
 ## Not covered here
 

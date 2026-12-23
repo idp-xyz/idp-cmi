@@ -8,8 +8,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/jackc/pgx/v5"
-
 	"idp-cmi/internal/cmi"
 )
 
@@ -35,7 +33,8 @@ type FactOutcome struct {
 func normalizeValue(v string) string { return strings.ToLower(strings.Join(strings.Fields(v), " ")) }
 
 // upsertFact writes the fact in `in` under key and value inside the caller's transaction (MemoryTx).
-func (s *Store) upsertFact(ctx context.Context, tx pgx.Tx, tenant string, in cmi.MemoryRecord, key, value, by, ceiling string) (*FactOutcome, error) {
+func (w *writeTx) upsertFact(ctx context.Context, in cmi.MemoryRecord, key, value, by, ceiling string) (*FactOutcome, error) {
+	s, tx, tenant := w.s, w.tx, w.tenant
 	value = strings.TrimSpace(value)
 	if !FactKeyRE.MatchString(key) {
 		return nil, fail("INVALID", "key must match %s", FactKeyRE)
@@ -104,7 +103,7 @@ func (s *Store) upsertFact(ctx context.Context, tx pgx.Tx, tenant string, in cmi
 			return nil, err
 		}
 	}
-	rec, err := s.insertMemory(ctx, tx, tenant, in, by, ceiling)
+	rec, err := w.insertMemory(ctx, in, by, ceiling)
 	if err != nil {
 		return nil, err
 	}

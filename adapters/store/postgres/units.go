@@ -148,7 +148,8 @@ func (s *Store) Share(ctx context.Context, tenant, id string, to cmi.Scope, reas
 		return nil, fail("INVALID", "share into an organization, team or project")
 	}
 	var out *cmi.MemoryRecord
-	err := s.InTenant(ctx, tenant, func(tx pgx.Tx) error {
+	err := s.writing(ctx, pgx.TxOptions{}, tenant, func(w *writeTx) error {
+		tx := w.tx
 		src, err := scanMemory(tx.QueryRow(ctx, `SELECT `+memoryCols+` FROM memory_records m JOIN sources s ON s.id = m.source_id WHERE m.id = $1 AND m.erasure_id IS NULL`, id))
 		if err != nil {
 			return err
@@ -168,7 +169,7 @@ func (s *Store) Share(ctx context.Context, tenant, id string, to cmi.Scope, reas
 		copyRec.Tags = append(append([]string{}, src.Tags...), "shared")
 		copyRec.Validity = cmi.Validity{ValidFrom: s.now(), ValidUntil: src.Validity.ValidUntil}
 		copyRec.Revocation = nil
-		out, err = s.insertMemory(ctx, tx, tenant, copyRec, by, cmi.SensitivityRestricted)
+		out, err = w.insertMemory(ctx, copyRec, by, cmi.SensitivityRestricted)
 		if err != nil {
 			return err
 		}

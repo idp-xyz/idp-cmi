@@ -7,6 +7,10 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"idp-cmi/adapters/store/postgres"
+	"idp-cmi/internal/config"
+	"idp-cmi/internal/observability"
 )
 
 // ADR-0001 D97: what each form starts and wires, said a second time here, so that a change of the table is a change of this test too.
@@ -68,5 +72,17 @@ func TestTheLauncherStartsOnlyWhatTheFormHas(t *testing.T) {
 	if line["form"] != "api" || line["started"] != "originals-gate" || line["wired"] != "ingester" ||
 		line["notConfigured"] != "api,consolidator,conversion-settings,document-embedder,query-embedder,query-endpoint-probe,token-verifier" {
 		t.Fatalf("%v", line)
+	}
+}
+
+// What the configuration says about embedding reaches the store.
+func TestTheStoreGetsTheSettingsOfTheEmbedding(t *testing.T) {
+	store := &postgres.Store{}
+	if _, err := wireEmbedding(slog.New(slog.DiscardHandler), &launcher{form: formAPI}, store, observability.NewMetrics(), &config.Embedding{BaseURL: "http://127.0.0.1:9/v1", Model: "m",
+		MaxMemoryTokens: 900, WriteTimeout: 3 * time.Second}); err != nil {
+		t.Fatal(err)
+	}
+	if store.Embedder == nil || store.MaxMemoryTokens != 900 || store.WriteEmbedTimeout != 3*time.Second {
+		t.Errorf("embedder %v, %d tokens, a write waits %v", store.Embedder, store.MaxMemoryTokens, store.WriteEmbedTimeout)
 	}
 }

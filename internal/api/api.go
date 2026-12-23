@@ -209,16 +209,6 @@ func (a *API) writeMemory(r *http.Request, p authorization.Principal, raw []byte
 	return keyed(a.Store.WriteMemoryOnce(r.Context(), p.Tenant, p.Subject, key, hash, write))
 }
 
-// idempotent runs the write of a document under the request's Idempotency-Key when there is one (D19). The write and the key are not one
-// transaction (Store.Idempotent).
-func (a *API) idempotent(r *http.Request, p authorization.Principal, raw []byte, write func() (int, any, error)) (int, any, error) {
-	key, hash := requestKey(r, raw)
-	if key == "" {
-		return write()
-	}
-	return keyed(a.Store.Idempotent(r.Context(), p.Tenant, p.Subject, key, hash, write))
-}
-
 // keyed is the answer to a request with an Idempotency-Key: a replay is a 200 that says so.
 func keyed(status int, body any, replayed bool, err error) (int, any, error) {
 	if err != nil {
@@ -494,7 +484,7 @@ func (a *API) Handler() http.Handler {
 	}
 	if a.Metrics != nil {
 		a.resolves = a.Metrics.Counter("idp_cmi_resolves_total", "Context resolutions by outcome.", "outcome")
-		a.writes = a.Metrics.Counter("idp_cmi_memory_writes_total", "Requests to write memory (POST /v1/memory/records and /v1/memory/facts), each counted once by how it was answered: stored; flagged (stored, quarantined by the injection scan); quota and rate_limited (refused with 429); rejected (any other 4xx: an invalid record, an unregistered source, not allowed); failed (5xx). Not counted: replays of an Idempotency-Key, callers who left, requests without a valid token.", "outcome")
+		a.writes = a.Metrics.Counter("idp_cmi_memory_writes_total", "Requests to write memory (POST /v1/memory/records and /v1/memory/facts), each counted once by how it was answered: stored; flagged (stored, quarantined by the injection scan); quota and rate_limited (refused with 429); rejected (any other 4xx: an invalid record, an unregistered source, not allowed); failed (5xx). Not counted: replays of an Idempotency-Key, callers who left before the write was stored, requests without a valid token.", "outcome")
 		a.exportWriteOutcomes()
 		if a.Store != nil { // the service has registered them already, whatever its form (cmd/idp-cmi); the same again changes nothing
 			storemetrics.Register(a.Metrics, a.Store)
@@ -576,10 +566,12 @@ func (a *API) Handler() http.Handler {
 		if _, err := a.authorize(r, p, "knowledge.write", pdp.Resource{Kind: "knowledge", Source: in.Source, Sensitivity: in.Sensitivity, Entities: in.Entities}, ""); err != nil {
 			return 0, nil, err
 		}
-		return a.idempotent(r, p, raw, func() (int, any, error) {
+		key, hash := requestKey(r, raw)
+		if key == "" {
 			out, err := a.Store.CreateDocument(r.Context(), p.Tenant, in.Document, in.Text, p.Subject)
 			return http.StatusCreated, out, err
-		})
+		}
+		return keyed(a.Store.CreateDocumentOnce(r.Context(), p.Tenant, in.Document, in.Text, p.Subject, key, hash))
 	}, admin))
 	mux.Handle("GET /api/v1/knowledge/documents", a.role(func(r *http.Request, p authorization.Principal) (int, any, error) {
 		v, err := a.visibility(r.Context(), p)
@@ -645,10 +637,12 @@ func (a *API) Handler() http.Handler {
 		if _, err := a.authorize(r, p, "knowledge.write", pdp.Resource{Kind: "knowledge", Source: in.Source, Sensitivity: in.Sensitivity, Entities: in.Entities}, ""); err != nil {
 			return 0, nil, err
 		}
-		return a.idempotent(r, p, raw, func() (int, any, error) {
+		key, hash := requestKey(r, raw)
+		if key == "" {
 			out, err := a.Store.CreateMemberDocument(r.Context(), p.Tenant, in.Document, in.Text, v)
 			return http.StatusCreated, out, err
-		})
+		}
+		return keyed(a.Store.CreateMemberDocumentOnce(r.Context(), p.Tenant, in.Document, in.Text, v, key, hash))
 	}, reader, writer))
 	mux.Handle("GET /v1/knowledge/documents", a.role(func(r *http.Request, p authorization.Principal) (int, any, error) {
 		v, err := a.memberView(r, p, pdp.Resource{Kind: "knowledge"})

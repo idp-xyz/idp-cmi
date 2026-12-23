@@ -545,6 +545,7 @@ func wireEmbedding(log *slog.Logger, l *launcher, store *postgres.Store, metrics
 	l.wire(wireDocuments, func() {
 		store.Embedder = wired.Documents
 		store.MaxMemoryTokens = e.MaxMemoryTokens
+		store.WriteEmbedTimeout = e.WriteTimeout
 		store.OnEmbedFailure = wired.Failure // the same count as storemetrics.Register's
 		// D80: the lease of a projection claim covers one embedding pass: ten times one call's timeout (the default 30 s is what
 		// OpenAI applies when embedding.timeout is 0), and at least ten minutes. A lease that runs out early only means a second

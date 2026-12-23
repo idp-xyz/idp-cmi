@@ -36,6 +36,7 @@ embedding:   # ADR-0001 D11: OpenAI 兼容 /v1/embeddings；不配则只有全�
   model: text-embedding-3-small
   apiKeyFile: /run/secrets/embedding
   maxMemoryTokens: 1800   # 缺省 1800，范围 64 到 8192（D83、D86）：记忆文本嵌入前按估计的 token 数截断（中日韩与韩文每字 1 个，ASCII 数字与标点每个字符 1 个，其余每 4 字节 1 个；D90）；嵌入服务拒绝超过 2048 token 的文本；块不受它管
+  writeTimeout: 3s        # 缺省 3s（D101；比 idp-host 给一次写入的 5 秒短）：写一条记忆的调用方在记录提交之后最多等它的向量这么久；到时没有就先应答，由投影补
   query:         # 可选，ADR-0001 D59：查询自己的端点（同一个模型）；文档（投影、回填、写入）仍用上面的端点
     baseUrl: http://embedding-query:8080/v1
     apiKeyFile: /run/secrets/embedding-query   # 自己的密钥，不继承；不写就不带密钥

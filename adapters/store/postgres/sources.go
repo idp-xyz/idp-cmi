@@ -150,6 +150,16 @@ func policyOf(ctx context.Context, tx pgx.Tx, tenant string) (Policy, error) {
 	return p, nil
 }
 
+// pinCeiling returns the tenant's external-model ceiling (D29) and keeps it as it is until the transaction ends. SetPolicy clears the vectors
+// above a new ceiling that it can see: a vector written beside it would stay. A tenant without a stored policy has no row to hold.
+func pinCeiling(ctx context.Context, tx pgx.Tx, tenant string) (ceiling string, err error) {
+	err = tx.QueryRow(ctx, `SELECT external_model_ceiling FROM tenant_policies WHERE tenant_id = $1 FOR SHARE`, tenant).Scan(&ceiling)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return DefaultPolicy.ExternalModelCeiling, nil
+	}
+	return ceiling, err
+}
+
 // GetPolicy returns the tenant's policy.
 func (s *Store) GetPolicy(ctx context.Context, tenant string) (*Policy, error) {
 	var p Policy

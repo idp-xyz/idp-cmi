@@ -103,8 +103,9 @@ func rank(sensitivity string) int {
 }
 
 // insertMemory appends a record inside the caller's transaction: a write (MemoryTx), a share, a consolidation (which writes its statements
-// and marks its inputs atomically, D15). The content is scanned (D12) and embedded (D11) here.
-func (s *Store) insertMemory(ctx context.Context, tx pgx.Tx, tenant string, in cmi.MemoryRecord, by string, ceiling string) (*cmi.MemoryRecord, error) {
+// and marks its inputs atomically, D15). The content is scanned (D12) here; its vector (D11) comes after the commit (Store.writing, D101).
+func (w *writeTx) insertMemory(ctx context.Context, in cmi.MemoryRecord, by, ceiling string) (*cmi.MemoryRecord, error) {
+	s, tx, tenant := w.s, w.tx, w.tenant
 	in.Normalize()
 	if in.Validity.ValidFrom.IsZero() {
 		in.Validity.ValidFrom = s.now()
@@ -158,12 +159,6 @@ func (s *Store) insertMemory(ctx context.Context, tx pgx.Tx, tenant string, in c
 	if len(in.Structured) > 0 {
 		structured = []byte(in.Structured)
 	}
-	var vec, vecModel any
-	if cmi.Within(in.Sensitivity, policy.ExternalModelCeiling) { // D29: above the ceiling nothing goes to the embedding endpoint
-		if vecs, model := s.embed(ctx, []string{s.memoryIndexText(in.Content)}); vecs != nil {
-			vec, vecModel = vecs[0], model
-		}
-	}
 	flags := in.Flags
 	if flags == nil {
 		flags = []string{}
@@ -173,10 +168,10 @@ func (s *Store) insertMemory(ctx context.Context, tx pgx.Tx, tenant string, in c
 	}
 	id := NewUUID()
 	if _, err := tx.Exec(ctx, `INSERT INTO memory_records (id, tenant_id, source_id, scope_kind, scope_id, kind, content, structured, tags, prov_ref, prov_observed_at, prov_recorded_by,
-		valid_from, valid_until, sensitivity, acl_subjects, acl_roles, search, created_by, flags, embedding, embedding_model, status)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, to_tsvector('simple', $7) || to_tsvector('simple', $18), $19, $20, $21, $22, $23)`,
+		valid_from, valid_until, sensitivity, acl_subjects, acl_roles, search, created_by, flags, status)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, to_tsvector('simple', $7) || to_tsvector('simple', $18), $19, $20, $21)`,
 		id, tenant, src.ID, in.Scope.Kind, in.Scope.ID, in.Kind, in.Content, structured, in.Tags, in.Provenance.Ref, in.Provenance.ObservedAt, in.Provenance.RecordedBy,
-		in.Validity.ValidFrom, validUntil, in.Sensitivity, in.ACL.Subjects, in.ACL.Roles, cmi.Bigrams(in.Content), by, flags, vec, vecModel, in.Status); err != nil {
+		in.Validity.ValidFrom, validUntil, in.Sensitivity, in.ACL.Subjects, in.ACL.Roles, cmi.Bigrams(in.Content), by, flags, in.Status); err != nil {
 		return nil, err
 	}
 	if len(contradicts) > 0 && in.Status == cmi.StatusActive {
@@ -201,7 +196,14 @@ func (s *Store) insertMemory(ctx context.Context, tx pgx.Tx, tenant string, in c
 	if err := Audit(ctx, tx, tenant, by, "memory.create", id, map[string]any{"source": src.Name, "ref": in.Provenance.Ref, "scope": in.Scope, "kind": in.Kind, "sensitivity": in.Sensitivity, "flags": flags, "entities": len(in.Entities)}); err != nil {
 		return nil, err
 	}
-	return scanMemory(tx.QueryRow(ctx, `SELECT `+memoryCols+` FROM memory_records m JOIN sources s ON s.id = m.source_id WHERE m.id = $1`, id))
+	out, err := scanMemory(tx.QueryRow(ctx, `SELECT `+memoryCols+` FROM memory_records m JOIN sources s ON s.id = m.source_id WHERE m.id = $1`, id))
+	if err != nil {
+		return nil, err
+	}
+	if cmi.Within(in.Sensitivity, policy.ExternalModelCeiling) { // D29: above the ceiling nothing goes to the embedding endpoint
+		w.toEmbed = append(w.toEmbed, writtenRecord{id: id, version: out.Version, status: out.Status, text: s.memoryIndexText(in.Content)})
+	}
+	return out, nil
 }
 
 // GetMemory returns a record the principal may see (any status: the owner of the view sees its

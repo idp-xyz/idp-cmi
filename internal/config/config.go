@@ -187,6 +187,9 @@ type Embedding struct {
 	CAFile     string        `yaml:"caFile"`
 	Timeout    time.Duration `yaml:"timeout"`
 	Backfill   time.Duration `yaml:"backfill"` // how often rows without a vector are embedded (default 30s)
+	// WriteTimeout is how long the caller of a memory write waits for its vector, after the record is stored (default 3s, ADR-0001 D101); what is not
+	// embedded by then the projection embeds. Timeout bounds the same call too: the shorter of the two applies.
+	WriteTimeout time.Duration `yaml:"writeTimeout"`
 	// MaxMemoryTokens: a memory text is cut to this many (estimated) tokens before it is embedded (default 1800, within [64, 8192]); CJK runs about one
 	// token per rune and the embedding server refuses more than 2048 tokens (ADR-0001 D83). Chunks are sized by the chunker and not cut here.
 	MaxMemoryTokens int `yaml:"maxMemoryTokens"`
@@ -301,6 +304,9 @@ func Load(path string) (*File, error) {
 		}
 		if e.MaxMemoryTokens < 64 || e.MaxMemoryTokens > 8192 {
 			return nil, errors.New("embedding: maxMemoryTokens must be within [64, 8192]")
+		}
+		if e.WriteTimeout < 0 {
+			return nil, errors.New("embedding: writeTimeout must not be negative")
 		}
 		if e.Backfill == 0 {
 			e.Backfill = 30 * time.Second
