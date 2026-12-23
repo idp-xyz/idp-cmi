@@ -201,6 +201,7 @@ func TestASlowBackfillDoesNotDelayProjection(t *testing.T) {
 	}
 	slow := &blockingEmbedder{inner: e.embedder, marker: "slowmarker", started: make(chan struct{}), release: make(chan struct{})}
 	e.store.Embedder = slow
+	e.store.WriteEmbedTimeout = time.Nanosecond // a write does not get its own vector in time: the projection has it to make (D102)
 	wctx, stop := context.WithCancel(ctx)
 	var releaseOnce sync.Once
 	t.Cleanup(func() { stop(); releaseOnce.Do(func() { close(slow.release) }) }) // a failure must not leave the loops stuck
@@ -229,6 +230,9 @@ func TestASlowBackfillDoesNotDelayProjection(t *testing.T) {
 			t.Fatal("the event waited behind the slow backfill")
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+	if withoutVector(e, "memory_records", []string{fresh}) != 0 { // done with a vector, not only marked as done
+		t.Fatal("the event is done and the row has no vector")
 	}
 	// both loops stop on shutdown, also with the backfill still blocked
 	stop()

@@ -184,6 +184,7 @@ func TestErasureDoesNotWaitForABackfillThatIsEmbedding(t *testing.T) {
 func TestASecondPassDoesNotTakeClaimedEvents(t *testing.T) {
 	e := newEnv(t)
 	retireSetup(e)
+	e.store.Embedder = nil // written without a vector: the projection has it to make (D102)
 	e.must(201, "POST", "/api/v1/knowledge/documents", "alice", kbDoc("handbook", "handbook://p", "", longText("claimp", 6)))
 	g := newGate(e.embedder)
 	out := startProject(e, g)
@@ -204,7 +205,9 @@ func TestAnExpiredClaimIsTakenAgainAndProcessedOnce(t *testing.T) {
 	retireSetup(e)
 	ctx := context.Background()
 	conn := retireOwner(e, t)
+	e.store.Embedder = nil // written without a vector: the projection has it to make (D102)
 	d := e.must(201, "POST", "/api/v1/knowledge/documents", "alice", kbDoc("handbook", "handbook://x", "", "expiring claim text"))["documentId"].(string)
+	e.store.Embedder = e.embedder
 	// a worker took the event and died: its lease is still running, then it has run out
 	if _, err := conn.Exec(ctx, `UPDATE projection_events SET claim_token = 'dead', claimed_until = now() + interval '1 hour' WHERE object_id = $1`, d); err != nil {
 		t.Fatal(err)
@@ -234,6 +237,7 @@ func TestAnEmbedFailureReleasesTheClaimAndCountsTheAttempt(t *testing.T) {
 	retireSetup(e)
 	ctx := context.Background()
 	conn := retireOwner(e, t)
+	e.store.Embedder = nil // written without a vector: the projection has it to make (D102)
 	d := e.must(201, "POST", "/api/v1/knowledge/documents", "alice", kbDoc("handbook", "handbook://f", "", "failing embed text"))["documentId"].(string)
 	g := newGate(e.embedder)
 	g.err = errors.New("endpoint down")
@@ -289,6 +293,7 @@ func TestNoTransactionIsHeldWhileTheEmbedderWorks(t *testing.T) {
 	retireSetup(e)
 	ctx := context.Background()
 	conn := retireOwner(e, t)
+	e.store.Embedder = nil // written without a vector: the projection has it to make (D102)
 	e.must(201, "POST", "/api/v1/knowledge/documents", "alice", kbDoc("handbook", "handbook://i", "", longText("idle", 6)))
 	e.must(201, "POST", "/v1/memory/records", "bob", memory("assistant", "idle", "tenant", "", "idle memory record", "internal", e.now))
 	idle := func() (n int) {
@@ -327,6 +332,7 @@ func TestAWorkerThatLostItsClaimDoesNotMarkTheEvent(t *testing.T) {
 	retireSetup(e)
 	ctx := context.Background()
 	conn := retireOwner(e, t)
+	e.store.Embedder = nil // written without a vector: the projection has it to make (D102)
 	d := e.must(201, "POST", "/api/v1/knowledge/documents", "alice", kbDoc("handbook", "handbook://lost", "", "lost claim text"))["documentId"].(string)
 	g := newGate(e.embedder)
 	g.during = func() { // the lease ran out and another worker has the event now

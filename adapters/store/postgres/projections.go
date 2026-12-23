@@ -79,11 +79,12 @@ type projEvent struct {
 
 // Project works up to limit pending events across tenants (D26, D80) in three steps, none of which holds a database transaction
 // across the embedder: (1) in a short transaction it claims the events (a lease and a token), finishes at once those that need no
-// embedding (the row is gone, erased, no longer active, a newer version, above the tenant's ceiling, or the event is a delete), and
-// reads the text of the rest; (2) it embeds, outside any transaction; (3) in a second short transaction it writes each vector only
-// where the row still is what was embedded (same version or revision, same text, not erased, still active) and marks the event
-// processed only if the claim is still its own and the event was not retired meanwhile. Without an embedder nothing is processed
-// and the backlog stays visible. A claim whose lease has run out (a worker that died) is taken again by a later pass.
+// embedding (the row is gone, erased, no longer active, a newer version, above the tenant's ceiling, or has its vector of the current
+// model already, D102; or the event is a delete), and reads the text of the rest; (2) it embeds, outside any transaction; (3) in a
+// second short transaction it writes each vector only where the row still is what was embedded (same version or revision, same text,
+// not erased, still active, within the ceiling of now) and marks the event processed only if the claim is still its own and the event
+// was not retired meanwhile. Without an embedder nothing is processed and the backlog stays visible. A claim whose lease has run out
+// (a worker that died) is taken again by a later pass.
 func (s *Store) Project(ctx context.Context, limit int) (int, error) {
 	if s.Embedder == nil || s.held() {
 		return 0, nil
@@ -130,13 +131,14 @@ func (s *Store) Project(ctx context.Context, limit int) (int, error) {
 				var current int
 				var active bool
 				var err error
-				// D29: content above the tenant's external-model ceiling is never embedded; the event is done
+				// D29: content above the tenant's external-model ceiling is never embedded; the event is done. So is that of a row which has its
+				// vector already, from the write (D102), in the words of the backfill: the two loops agree on what needs one
 				ceiling := sensitivityRankSQL("coalesce(tp.external_model_ceiling, 'internal')")
 				if e.kind == "memory" {
-					err = tx.QueryRow(ctx, `SELECT m.content, m.version, m.status = 'active' AND m.erasure_id IS NULL AND (m.embed_error IS NULL OR m.embed_error_model IS DISTINCT FROM $2) AND `+sensitivityRankSQL("m.sensitivity")+` <= `+ceiling+`
+					err = tx.QueryRow(ctx, `SELECT m.content, m.version, m.status = 'active' AND m.erasure_id IS NULL AND (m.embed_error IS NULL OR m.embed_error_model IS DISTINCT FROM $2) AND (m.embedding IS NULL OR m.embedding_model IS DISTINCT FROM $2) AND `+sensitivityRankSQL("m.sensitivity")+` <= `+ceiling+`
 						FROM memory_records m LEFT JOIN tenant_policies tp ON tp.tenant_id = m.tenant_id WHERE m.id = $1`, e.objectID, model).Scan(&text, &current, &active)
 				} else {
-					err = tx.QueryRow(ctx, `SELECT c.index_text, d.revision, d.status IN ('active', 'superseded') AND (c.embed_error IS NULL OR c.embed_error_model IS DISTINCT FROM $3) AND d.erasure_id IS NULL AND `+sensitivityRankSQL("d.sensitivity")+` <= `+ceiling+`
+					err = tx.QueryRow(ctx, `SELECT c.index_text, d.revision, d.status IN ('active', 'superseded') AND (c.embed_error IS NULL OR c.embed_error_model IS DISTINCT FROM $3) AND (c.embedding IS NULL OR c.embedding_model IS DISTINCT FROM $3) AND d.erasure_id IS NULL AND `+sensitivityRankSQL("d.sensitivity")+` <= `+ceiling+`
 						FROM knowledge_chunks c JOIN knowledge_documents d ON d.id = c.document_id LEFT JOIN tenant_policies tp ON tp.tenant_id = d.tenant_id WHERE c.document_id = $1 AND c.seq = $2`, e.objectID, e.seq, model).Scan(&text, &current, &active)
 				}
 				if err == nil && active && current == e.version {
@@ -145,7 +147,7 @@ func (s *Store) Project(ctx context.Context, limit int) (int, error) {
 					claimed = append(claimed, e.id)
 					continue
 				}
-				// gone, superseded by a newer version, or no longer active: nothing to project, the event is done
+				// gone, superseded by a newer version, no longer active, or it has its vector: nothing to project, the event is done
 			}
 			if e.action == "delete" {
 				if e.kind == "memory" {
@@ -212,12 +214,11 @@ func (s *Store) Project(ctx context.Context, limit int) (int, error) {
 			if e.kind == "memory" {
 				s.queueMemoryEmbedding(b, e.objectID, e.version, vecs[i], fails[i], model)
 			} else if vecs[i] == nil { // a chunk the embedder did not take: recorded, its event is done, the backfill retries a transient one
-				text := e.text
-				s.queueChunkEmbedding(b, e.objectID, e.seq, nil, fails[i], model, &text)
+				s.queueChunkEmbedding(b, e.objectID, e.seq, nil, fails[i], model, e.text)
 			} else {
 				b.Queue(`UPDATE knowledge_chunks c SET embedding = $3, embedding_model = $4, embed_error = NULL, embed_error_model = NULL, embed_attempts = 0, embed_retry_at = NULL
 					FROM knowledge_documents d WHERE c.document_id = $1 AND c.seq = $2 AND d.id = c.document_id AND d.revision = $5 AND c.index_text = $6
-					AND d.erasure_id IS NULL AND d.status IN ('active', 'superseded')`, e.objectID, e.seq, vecs[i], model, e.version, e.text)
+					AND d.erasure_id IS NULL AND d.status IN ('active', 'superseded')`+documentCeilingGuard, e.objectID, e.seq, vecs[i], model, e.version, e.text)
 			}
 			// an event an erasure retired meanwhile keeps its reason; one another worker re-claimed after the lease ran out is theirs
 			b.Queue(`UPDATE projection_events SET processed_at = now(), attempts = attempts + 1 WHERE id = $1 AND processed_at IS NULL AND claim_token = $2`, e.id, token)

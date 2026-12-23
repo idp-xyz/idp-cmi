@@ -430,6 +430,7 @@ func TestTheBackgroundRolesStillDoTheirWork(t *testing.T) {
 		e := newEnv(t)
 		retireSetup(e)
 		conn := retireOwner(e, t)
+		e.store.Embedder = nil // written without vectors: the projection has them to make (D102)
 		rec := e.must(201, "POST", "/v1/memory/records", "bob", memory("assistant", "r1", "tenant", "", "a record to forget", "internal", e.now))["recordId"].(string)
 		doc := e.must(201, "POST", "/api/v1/knowledge/documents", "alice", kbDoc("handbook", "handbook://w", "", longText("work", 3)))["documentId"].(string)
 		inner := e.embedder

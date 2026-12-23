@@ -141,10 +141,19 @@ write is answered 201 all the same, and the projection embeds the record in its 
 - **A write without an `Idempotency-Key` whose caller gives up while it is embedded is stored**, and a retry stores it again: `POST /v1/memory/records` without
   a key, and sharing, which has none. Before D101 such a write was undone. A fact answers `unchanged`, and a consolidation has used up its input.
 - **A consolidation is embedded as one batch**: when the endpoint refuses one of its statements, none of them has a vector until the projection.
-- **The projection embeds a new record once more** although it has its vector from the write.
-- **Chunks of documents and a ceiling that is lowered at that moment**: the projection and the backfill look at `externalModelCeiling` when they read
-  a chunk, not when they write its vector. A vector written after the ceiling was lowered stays until the policy is set again. For records of memory
-  the ceiling is a condition of that write; there, only a change of the policy that commits in the same instant is missed.
+- **The projection embeds what has no vector of the current model, and only that** (ADR-0001 D102). For the rest it marks the event as done. What has its
+  vector from the write, and so costs one call and not two: a new record of memory, and the chunks of a document that was sent with a sensitivity
+  within the ceiling. What the background embeds as before: converted originals, documents sent without a sensitivity, whatever was written while
+  the endpoint was away or slow, and every row after the model was changed. A record that is projected in the moment between its commit and its
+  vector is still embedded twice; both vectors are of the same text.
+- **"projected events" in the worker's log counts events, not calls of the embedder.** The calls are `idp_cmi_embedding_requests_total{role="documents"}`.
+- **`idp_cmi_embedding_last_success_timestamp_seconds{role="documents"}` is each process's own**, and 0 before its first success. A healthy worker with
+  nothing to embed can stay at 0 or grow old. An alert on its age takes the `max` over the processes, and asks for a backlog or for failures as well.
+- **An `api` and a `worker` that differ in `maxMemoryTokens`, `dimensions` or `baseUrl`**: these are not part of the model's identity, so the vector of the
+  write stays, where the worker's used to replace it. To have everything embedded again, change `embedding.model`.
+- **A ceiling that is lowered while the background embeds**: `externalModelCeiling` is a condition of every vector and every failure that is written,
+  for records and for chunks. The two loops cannot hold the policy while they write (their role may only read it): what is missed is a change that
+  commits between a statement of theirs and the commit of its batch, which is at most 200 rows. Such a vector stays until the policy is set again.
 - **A document is embedded before its source, its base, the caller's right to it and its quota are checked**: a request that is refused then has cost a
   call, and its text went to the endpoint (within the ceiling). A document without a sensitivity is not embedded at the write, because its base's
   default is not known yet, and neither is one whose policy could not be read; the projection does both.

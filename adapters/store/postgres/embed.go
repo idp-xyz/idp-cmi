@@ -151,8 +151,7 @@ func (s *Store) BackfillEmbeddings(ctx context.Context, limit int) (int, error) 
 			if !settled(vecs, fails, len(mem)+i) {
 				continue
 			}
-			text := r.text
-			s.queueChunkEmbedding(b, r.id, r.seq, vecs[len(mem)+i], fails[len(mem)+i], model, &text)
+			s.queueChunkEmbedding(b, r.id, r.seq, vecs[len(mem)+i], fails[len(mem)+i], model, r.text)
 		}
 		return tx.SendBatch(ctx, b).Close()
 	})
@@ -230,6 +229,9 @@ const memoryVectorSet = ` SET embedding = $3, embedding_model = $4, embed_error 
 // lowered while the text was embedded.
 var memoryCeilingGuard = ` AND ` + sensitivityRankSQL("sensitivity") + ` <= ` + sensitivityRankSQL("coalesce((SELECT tp.external_model_ceiling FROM tenant_policies tp WHERE tp.tenant_id = memory_records.tenant_id), 'internal')")
 
+// documentCeilingGuard is the same for a chunk, whose sensitivity is its document's: d is knowledge_documents (D102).
+var documentCeilingGuard = ` AND ` + sensitivityRankSQL("d.sensitivity") + ` <= ` + sensitivityRankSQL("coalesce((SELECT tp.external_model_ceiling FROM tenant_policies tp WHERE tp.tenant_id = d.tenant_id), 'internal')")
+
 // queueMemoryEmbedding queues what an embedding attempt of one memory record leaves, as queueChunkEmbedding does for a chunk (D83): the
 // vector (clearing any earlier failure); a permanent failure, recorded with the model it was for, which counts the attempt and sets
 // no retry time (the record is skipped until the model changes or an administrator clears it); or a transient failure, which counts an
@@ -274,21 +276,14 @@ func (s *Store) queueMemoryEmbedding(b *pgx.Batch, id string, version int, vec [
 // queueChunkEmbedding queues what an embedding attempt of one chunk leaves: the vector (clearing any earlier failure), a
 // permanent failure recorded with the model it was for (the chunk is skipped until the model changes or an administrator
 // clears it), or a transient failure that counts an attempt and sets the time of the next one (10 s, doubling, at most an hour).
-func (s *Store) queueChunkEmbedding(b *pgx.Batch, doc string, seq int, vec []float32, f embedFail, model string, ifText *string) {
-	// the backfill runs beside the projection (D79): its write lands only if the chunk still holds exactly the text that was embedded and
-	// no vector of this model is there yet; otherwise the projection owns the row now. The projection passes nil (it read the row in its own transaction)
-	guard, args := "", func(a ...any) []any { return a }
-	if ifText != nil {
-		guard = ` AND index_text = $%d AND (embedding IS NULL OR embedding_model IS DISTINCT FROM $%d)
-			AND EXISTS (SELECT 1 FROM knowledge_documents d WHERE d.id = knowledge_chunks.document_id AND d.erasure_id IS NULL AND d.status IN ('active', 'superseded'))`
-		args = func(a ...any) []any { return append(a, *ifText, model) }
-	}
+func (s *Store) queueChunkEmbedding(b *pgx.Batch, doc string, seq int, vec []float32, f embedFail, model, text string) {
+	// the backfill runs beside the projection (D79), and both write here: a write lands only if the chunk still holds exactly the text that was
+	// embedded, no vector of this model is there yet, and its document may still be embedded: not erased, live, within the ceiling of now
 	with := func(q string, n int) string { // n: how many parameters q has
-		if ifText == nil {
-			return q
-		}
-		return q + fmt.Sprintf(guard, n+1, n+2)
+		return q + fmt.Sprintf(` AND index_text = $%d AND (embedding IS NULL OR embedding_model IS DISTINCT FROM $%d)
+			AND EXISTS (SELECT 1 FROM knowledge_documents d WHERE d.id = knowledge_chunks.document_id AND d.erasure_id IS NULL AND d.status IN ('active', 'superseded')`, n+1, n+2) + documentCeilingGuard + `)`
 	}
+	args := func(a ...any) []any { return append(a, text, model) }
 	switch {
 	case vec != nil:
 		b.Queue(with(`UPDATE knowledge_chunks SET embedding = $3, embedding_model = $4, embed_error = NULL, embed_error_model = NULL, embed_attempts = 0, embed_retry_at = NULL WHERE document_id = $1 AND seq = $2`, 4), args(doc, seq, vec, model)...)
