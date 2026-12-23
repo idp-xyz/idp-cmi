@@ -268,7 +268,7 @@ func seedMemory(t *testing.T, store *postgres.Store, tenant string, ds memoryDat
 		if until > 0 {
 			rec.Validity.ValidUntil = at(until)
 		}
-		if _, err := store.CreateMemory(ctx, tenant, rec, "eval", cmi.SensitivityRestricted); err != nil {
+		if _, err := createMemory(ctx, store, tenant, rec); err != nil {
 			t.Fatal(ref, err)
 		}
 	}
@@ -282,7 +282,7 @@ func seedMemory(t *testing.T, store *postgres.Store, tenant string, ds memoryDat
 		for _, f := range facts {
 			rec := cmi.MemoryRecord{Scope: cmi.Scope{Kind: cmi.ScopeSubject, ID: p.ID + "-facts"}, Content: f.Content, Sensitivity: cmi.SensitivityInternal,
 				Provenance: cmi.Provenance{Source: "idp-host", Ref: f.Ref, ObservedAt: at(f.Day), RecordedBy: "eval"}, Validity: cmi.Validity{ValidFrom: at(f.Day)}}
-			if _, err := store.UpsertFact(ctx, tenant, rec, f.Key, f.Value, "eval", cmi.SensitivityRestricted); err != nil {
+			if err := upsertFact(ctx, store, tenant, rec, f.Key, f.Value); err != nil {
 				t.Fatal(f.Ref, err)
 			}
 		}
@@ -292,7 +292,7 @@ func seedMemory(t *testing.T, store *postgres.Store, tenant string, ds memoryDat
 			for _, f := range p.Facts { // the extractor's own order: oldest first, as the HOST would have written them
 				rec := cmi.MemoryRecord{Scope: cmi.Scope{Kind: cmi.ScopeSubject, ID: p.ID + "-extracted"}, Content: f.Statement, Sensitivity: cmi.SensitivityInternal,
 					Provenance: cmi.Provenance{Source: "idp-host", Ref: fmt.Sprintf("%s-x-%s-%d", p.ID, f.Key, f.Day), ObservedAt: at(f.Day), RecordedBy: "eval"}, Validity: cmi.Validity{ValidFrom: at(f.Day)}}
-				if _, err := store.UpsertFact(ctx, tenant, rec, f.Key, f.Value, "eval", cmi.SensitivityRestricted); err != nil {
+				if err := upsertFact(ctx, store, tenant, rec, f.Key, f.Value); err != nil {
 					var se *postgres.Error
 					if errors.As(err, &se) && se.Code == "CONFLICT" { // a statement older than the current value: the HOST gets 409 too
 						continue
@@ -390,4 +390,20 @@ func memoryReport(version string) string {
 		sb.WriteString("\n")
 	}
 	return sb.String()
+}
+
+// createMemory and upsertFact write one record or fact in a transaction of its own, as a request without an Idempotency-Key does.
+func createMemory(ctx context.Context, store *postgres.Store, tenant string, rec cmi.MemoryRecord) (out *cmi.MemoryRecord, err error) {
+	err = store.WriteMemory(ctx, tenant, func(tx postgres.MemoryTx) (err error) {
+		out, err = tx.CreateMemory(ctx, rec, "eval", cmi.SensitivityRestricted)
+		return err
+	})
+	return out, err
+}
+
+func upsertFact(ctx context.Context, store *postgres.Store, tenant string, rec cmi.MemoryRecord, key, value string) error {
+	return store.WriteMemory(ctx, tenant, func(tx postgres.MemoryTx) error {
+		_, err := tx.UpsertFact(ctx, rec, key, value, "eval", cmi.SensitivityRestricted)
+		return err
+	})
 }

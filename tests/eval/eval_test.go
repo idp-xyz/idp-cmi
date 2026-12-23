@@ -346,7 +346,7 @@ func seed(t *testing.T, ds dataset, store *postgres.Store, tenant, owner string,
 		if m.ValidUntilDaysAgo > 0 {
 			rec.Validity.ValidUntil = now.Add(-time.Duration(m.ValidUntilDaysAgo) * 24 * time.Hour)
 		}
-		created, err := store.CreateMemory(ctx, tenant, rec, "eval", cmi.SensitivityRestricted)
+		created, err := createMemory(ctx, store, tenant, rec)
 		if err != nil {
 			t.Fatal(m.Ref, err)
 		}

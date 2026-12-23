@@ -220,10 +220,14 @@ func MigrateUpTo(ctx context.Context, ownerURL string, maxVersion int) (applied 
 
 // InTenant runs fn in a transaction whose row-level security is bound to tenantID.
 func (s *Store) InTenant(ctx context.Context, tenantID string, fn func(tx pgx.Tx) error) error {
+	return s.inTenant(ctx, pgx.TxOptions{}, tenantID, fn)
+}
+
+func (s *Store) inTenant(ctx context.Context, opts pgx.TxOptions, tenantID string, fn func(tx pgx.Tx) error) error {
 	if tenantID == "" {
 		return fail("FORBIDDEN", "tenant required")
 	}
-	return pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+	return pgx.BeginTxFunc(ctx, s.Pool, opts, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SELECT set_config('app.tenant_id', $1, true)`, tenantID); err != nil {
 			return err
 		}

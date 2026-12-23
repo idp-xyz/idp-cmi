@@ -92,7 +92,7 @@ Go module `idp-cmi`，单个可执行程序 `cmd/idp-cmi`（`serve` = API + 到�
 
 | # | 决策 | 理由 |
 |---|---|---|
-| D19 | **写入幂等与预期版本**：`POST /v1/memory/records` 与 `POST /api/v1/knowledge/documents` 接受 `Idempotency-Key` 头（每租户、每写者唯一）：同键同请求重放返回首次结果（200 而非 201，带 `Idempotent-Replayed: true`），同键不同请求 409 `IDEMPOTENCY_MISMATCH`；键保留 24 小时。撤销与状态转换接受 `If-Match: <recordVersion>`，记录增 `version`（每次状态变化 +1），版本不符 409 `VERSION_CONFLICT`。契约 1.2.0：MemoryRecord / KnowledgeDocument 增可选 `version` | 白皮书 10.2.1、15.1"已知缺口"：Worker 重试会产生重复记忆；状态转换没有并发保护 |
+| D19 | **写入幂等与预期版本**：四条写入路由接受 `Idempotency-Key` 头（每租户、每写者唯一）：`POST /v1/memory/records`、`POST /v1/memory/facts`（这两条的写入与键在一个事务里，D100）与 `POST /v1/knowledge/documents`、`POST /api/v1/knowledge/documents`（键在文档之后另一个事务里存）。同键同请求重放返回首次结果（200 而非 201，带 `Idempotent-Replayed: true`），同键不同请求 409 `CONFLICT`；键保留 24 小时。撤销与状态转换接受 `If-Match: <recordVersion>`，记录增 `version`（每次状态变化 +1），版本不符 409 `CONFLICT`（契约没有为这两种 409 另定代码）。契约 1.2.0：MemoryRecord / KnowledgeDocument 增可选 `version` | 白皮书 10.2.1、15.1"已知缺口"：Worker 重试会产生重复记忆；状态转换没有并发保护 |
 | D20 | **擦除是独立的受控过程**：`POST /api/v1/erasures`（管理员）按记录 id、来源引用、主体或实体发起擦除；同一事务内先对规范读路径设屏障（`erasure_id` 置于记录，所有读路径排除，包读回标 stale 并列出），再由 Worker 异步净化：明文内容、structured、向量、全文索引、实体引用、审计明文被替换为最小化墓碑（保留 id、来源名、时间、擦除原因摘要）；每个域分别记录 pending / done / failed；`GET /api/v1/erasures/{id}` 报告各域状态，只有全部域 done 才标 `verified`。备份不在本仓库承诺范围内，状态里明示 | 白皮书 7.5、9.3：失效、归档、擦除不能混为一谈；"接受删除请求"不等于"所有副本已删" |
 | D21 | **候选与存疑状态**：MemoryRecord 的 `status` 增 `candidate` 与 `disputed`；写者可以 `status: candidate` 提交（整合与连接器的产出按租户策略 `consolidatedAsCandidate` 决定是否先为候选）；候选不进包；管理员或策略许可的审批者以 `POST /v1/memory/records/{id}/transitions`（带 `If-Match`、`reason`、可选 `approvalRef`）转为 active 或 revoked；active 记录与同 scope 内权威来源的新记录冲突时（同 `entities` 且 structured 中声明 `contradicts`）标 `disputed`，不进包直到解决。转换记审计 | 白皮书 7.1、7.4.1：未经验证的聊天与模型输出只能是候选；冲突不能静默覆盖 |
 | D22 | **作用域扩展与多范围检索**：Scope 的 `kind` 增 `organization`、`team`、`project`；租户策略登记组织单元目录（`units: [{kind, id, parent?, members: [subjects], roles: [..]}]`，由管理员维护或由 IdP 声明映射），记录对某单元可见当且仅当调用者是其成员（或持其角色）；`resolve` 的 `scope` 变为可多值（`scopes: [...]`），缺省 = tenant + subject + 调用者所属全部单元 + 请求给出的 thread/agent；条目带 `scope`。个人记忆（subject 范围）发布到单元需 `POST /v1/memory/records/{id}/share`（显式、记来源、可撤回） | 白皮书 6.1–6.4：多范围、组织层级、个人到组织的显式共享 |
@@ -1488,4 +1488,22 @@ R04、R05 在评测测试（`TestRetrievalOnTheLargeSet`、`TestRetrievalOnTheHe
 
 **测试**：`tests/integration/lookup_errors_test.go`、`tests/integration/write_outcomes_test.go`（逐种情形断言六个计数器各自的增量；调用方在插入等锁时离开）、`tests/integration/waiting_erasures_test.go`（锁着的表）、`internal/api/writes_test.go`、`internal/observability/metrics_test.go`、`internal/storemetrics/storemetrics_test.go`（只接受连接、不应答的监听）、`tests/deploy/alerts_test.go`（每条告警都有触发与不触发的用例；规则里点名或排除的每条路由接口里都有）、`deploy/observability/alerts_test.yaml`（CI 用 promtool 跑）。
 
-**残余**：写在 `deploy/observability/README.md` 的 “Known limits”。其中一条不是告警的事：带 `Idempotency-Key` 的写入，记录与键是两个事务，记录落库之后键没存成（数据库出错，或调用方恰在那时离开），用同一个键重试会在 `/v1/memory/records` 写出第二条记录（跑过；`/v1/memory/facts` 不会，同一个值是 `unchanged`）。D19 起就是这样，这一批没有改。
+**残余**：写在 `deploy/observability/README.md` 的 “Known limits”。做这一批时发现带 `Idempotency-Key` 的记忆写入重试会写出第二条，由 D100 解决。
+
+**D100：记忆写入与它的幂等键一起提交（第 29 批）**，2026-12-23，**决策人委托维护方决定**。设计在平台仓库 `docs/adr/cmi-idempotency-design.md`（v2，经独立复核）。没有迁移，契约与 Kubernetes 清单不变。
+
+**原来的洞（D19 起）**：查键、写入、存键是三个事务。写入提交之后键没存成（数据库出错，或调用方恰在那时超时离开），用同一个键重试查不到键，`POST /v1/memory/records` 再写一条；同一个键的两个请求同时到，两个都写，`ON CONFLICT DO NOTHING` 把它盖住。idp-host 正是超时后带同一个键重试。
+
+**做法**：`POST /v1/memory/records` 与 `POST /v1/memory/facts` 带键时，在一个事务里（显式 `READ COMMITTED`）依次：按“租户、写入者、键”上咨询锁（两个整数的形式，类别 72096；别处的咨询锁都是单个 bigint，两种形式的键空间不相交）；锁到手之后用单独一条语句查键；写入；用普通的 `INSERT` 存键；提交。出错、调用方离开、提交失败、应答不是 2xx，都整个回滚，键没有用掉。存键撞了主键（旧版本的副本不上锁，先存了键）就把整个事务重做一次，这回查得到，重放；再撞按服务出错答 5xx，绝不答 409（idp-host 把 409 当“已写过”）。
+
+**写入只能在这个事务里**：`postgres.MemoryTx` 是写记忆与事实的唯一入口，只在 `WriteMemory`（没有键，自己一个事务）与 `WriteMemoryOnce`（带键）的闭包里拿得到；`Store` 上原来导出的 `CreateMemory`、`UpsertFact` 去掉了，漏改一处编译不过，而不是悄悄在第二条连接上自己提交。考虑过把事务放进上下文、由 `InTenant` 认出来：闭包里忘了换上下文照样能编译，洞原样回来，不取。
+
+**文档的两条路由没有并进来**：`createDocument` 在主事务之前调嵌入端点，而任何事务不得跨过一次嵌入调用（D80）。它们仍用 `Store.Idempotent`（三个事务，注释写明不是原子的）。实测：文档已提交、键没存成时，同一个键重试在两条路由上都写出同一个 `uri` 的第二个版本（正文相同，答 201）；读的人只看到新的那个版本。平台里没有调用方给文档的写入带键。
+
+**记下、没有改的**：`insertMemory` 在事务里调嵌入端点（一条短文本），写记忆、写事实、归并、共享都是，按 D80 的字面不合；现在键的锁也在这段时间里被持有，同一个键的重试等它，这是想要的，不同的键不受影响。
+
+**测试**：`tests/integration/idempotency_test.go`，两条路由各跑一遍：键存不成、存键时调用方离开（等那个后端消失再数）、同键并发（从 `pg_locks` 看第二个等的是键而不是表，并且重放之前没有写过；数据库缺省隔离级别是 `REPEATABLE READ` 时也一样）、别的副本先存了键、连撞两次、应答不是 2xx、连接池只有一条连接、被拒后同键重来、`unchanged` 的重放、两个租户、等锁时离开、提交失败、过期；文档的两条各一条重放。
+
+**移除行（逐条拿掉，看到红，恢复）**：去掉锁；去掉锁并加回 `ON CONFLICT DO NOTHING`（两条记录）；只加回 `ON CONFLICT DO NOTHING`；去掉重做；查键挪到上锁之前、或并进同一条语句；不写隔离级别；锁换成单个 bigint 的形式；非 2xx 不回滚；第二次相撞答 409；写入里多拿一条连接；在事务之外写（编译不过）。只去掉锁时记录仍是一条（主键与重做兜住），红的是等待的对象与多余的写入。
+
+**残余**：写在 `deploy/observability/README.md` 的 “Writes under an `Idempotency-Key`”：新旧副本并存（升级与回滚）时的窗口、凭空消失的节点占着锁、擦除之后迟到的重试、限流先于重放、以前写下的重复不清。

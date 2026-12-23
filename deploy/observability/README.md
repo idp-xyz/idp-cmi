@@ -87,9 +87,6 @@ Not counted: the replay of an `Idempotency-Key` (the request it repeats was coun
   not seen by the two budget alerts: it shows as `IdpCmiResolveSlow` (resolve only) or, when the database does not answer at all, as
   `IdpCmiDatabaseDown`.
 - **A caller who leaves during an approval check** (a transition with an `approvalRef`) is still answered 503 `APPROVAL_UNAVAILABLE`, which is in the budget.
-- **A record that was stored while saving its `Idempotency-Key` failed** is answered 5xx and counted `failed`: the record and the key are two
-  transactions. A retry with the same key finds no key and writes again: a second record on `/v1/memory/records`, the same one on
-  `/v1/memory/facts` (the value is `unchanged`). It is the same when the caller leaves in that moment, only with 499 and no count.
 - **The first scrape.** What a process counts before it is scraped for the first time is not seen by `rate()` and `increase()` (one scrape interval).
 - **`idp_cmi_http_requests_total{route,status}` is not exported in advance**: a status has no series before its first request, and that request is not
   seen. The alerts on errors come later for it, they are not lost: 4 failing requests a minute spread over 20 new series were still pending
@@ -104,6 +101,34 @@ Not counted: the replay of an `Idempotency-Key` (the request it repeats was coun
   are not in this counter.
 - **`IdpCmiDatabaseDown` takes the `min()`** of all processes: two replicas that lose the database in turn look like one outage without a break.
 - **The API's probes stay on its own port**: a readiness probe has to ask where the callers do. The rules leave them out instead.
+
+### Writes under an `Idempotency-Key`
+
+On `POST /v1/memory/records` and `POST /v1/memory/facts` the record and the key are one transaction (ADR-0001 D100): both are there or neither,
+and requests with the same key wait for each other. What that does not cover:
+
+- **The two routes that write documents** (`POST /v1/knowledge/documents`, `POST /api/v1/knowledge/documents`) save the key after the document, in a
+  transaction of its own. When the key is not saved (the database fails, or the caller leaves in that moment), the document is there although
+  the answer was a 5xx or a 499, and a retry with the same key writes it again: measured on both routes, a second version of the same `uri` with
+  the same text, answered 201. The older version is superseded, so readers see the text once.
+- **While old and new replicas run side by side** (an upgrade across D100, or back), a replica of the older release takes no lock:
+
+  | What happens | Records |
+  |---|---|
+  | the older replica saves the key first | 1: the newer one undoes its write and repeats the older one's answer |
+  | the newer replica saves the key first | 2: the older one had committed its record before it looked at the key |
+  | the older replica stores a record and not its key, and the retry reaches a newer one | 2 |
+
+- **The last try of a caller that runs out of time while the key is saved** leaves nothing: before D100 the record stayed.
+- **An erasure between a request and its retry** takes the key with the record, so a late retry writes the record again.
+- **A node of the API that vanishes** (power, a network partition) keeps the lock on its key until PostgreSQL gives the connection up, by default
+  after about two hours, and retries with that key time out until then. Shorter keepalives of the server's side can be set in
+  the connection string (`tcp_keepalives_idle`, `tcp_keepalives_interval`, `tcp_keepalives_count`). A process that crashes or is killed frees the lock at once.
+- **The rate limit comes before the key**: the retry of a write that was stored can be answered 429.
+- **A commit whose outcome is not known** is answered 5xx. A retry repeats the answer or writes once.
+- **A write that was stored but whose answer was lost** is never counted as `stored`: the retry is a replay, and those are not counted.
+- **Records that were written twice before D100** stay.
+- **A key is kept for 24 hours.** The same request after that is a new one.
 
 ## Not covered here
 

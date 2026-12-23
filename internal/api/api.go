@@ -185,15 +185,42 @@ func ifMatch(r *http.Request) (int, error) {
 	return n, nil
 }
 
-// idempotent runs write under the request's Idempotency-Key when there is one (D19). The request
-// hash covers the path and the raw body, so a replay with another body is a conflict.
+// requestKey is the request's Idempotency-Key ("": none) and the hash of the request (D19). The hash covers the path and the raw body, so a
+// replay with another body is a conflict.
+func requestKey(r *http.Request, raw []byte) (key, hash string) {
+	key = strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	if key == "" {
+		return "", ""
+	}
+	sum := sha256.Sum256(append([]byte(r.Method+" "+r.URL.Path+"\n"), raw...))
+	return key, hex.EncodeToString(sum[:])
+}
+
+// writeMemory runs write in one transaction, with the request's Idempotency-Key when there is one (D100). write may run twice.
+func (a *API) writeMemory(r *http.Request, p authorization.Principal, raw []byte, write func(postgres.MemoryTx) (int, any, error)) (status int, body any, err error) {
+	key, hash := requestKey(r, raw)
+	if key == "" {
+		err = a.Store.WriteMemory(r.Context(), p.Tenant, func(tx postgres.MemoryTx) (err error) {
+			status, body, err = write(tx)
+			return err
+		})
+		return status, body, err
+	}
+	return keyed(a.Store.WriteMemoryOnce(r.Context(), p.Tenant, p.Subject, key, hash, write))
+}
+
+// idempotent runs the write of a document under the request's Idempotency-Key when there is one (D19). The write and the key are not one
+// transaction (Store.Idempotent).
 func (a *API) idempotent(r *http.Request, p authorization.Principal, raw []byte, write func() (int, any, error)) (int, any, error) {
-	key := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	key, hash := requestKey(r, raw)
 	if key == "" {
 		return write()
 	}
-	sum := sha256.Sum256(append([]byte(r.Method+" "+r.URL.Path+"\n"), raw...))
-	status, body, replayed, err := a.Store.Idempotent(r.Context(), p.Tenant, p.Subject, key, hex.EncodeToString(sum[:]), write)
+	return keyed(a.Store.Idempotent(r.Context(), p.Tenant, p.Subject, key, hash, write))
+}
+
+// keyed is the answer to a request with an Idempotency-Key: a replay is a 200 that says so.
+func keyed(status int, body any, replayed bool, err error) (int, any, error) {
 	if err != nil {
 		return 0, nil, err
 	}
@@ -980,8 +1007,8 @@ func (a *API) Handler() http.Handler {
 		if err := a.checkWriteLimits(r.Context(), p, in.Scope); err != nil {
 			return 0, nil, err
 		}
-		return a.idempotent(r, p, raw, func() (int, any, error) {
-			out, err := a.Store.CreateMemory(r.Context(), p.Tenant, in, p.Subject, v.Ceiling)
+		return a.writeMemory(r, p, raw, func(tx postgres.MemoryTx) (int, any, error) {
+			out, err := tx.CreateMemory(r.Context(), in, p.Subject, v.Ceiling)
 			*flagged = err == nil && len(out.Flags) > 0
 			return http.StatusCreated, out, err
 		})
@@ -1019,8 +1046,8 @@ func (a *API) Handler() http.Handler {
 		if err := a.checkWriteLimits(r.Context(), p, in.Scope); err != nil {
 			return 0, nil, err
 		}
-		return a.idempotent(r, p, raw, func() (int, any, error) {
-			out, err := a.Store.UpsertFact(r.Context(), p.Tenant, in.MemoryRecord, in.Key, in.Value, p.Subject, v.Ceiling)
+		return a.writeMemory(r, p, raw, func(tx postgres.MemoryTx) (int, any, error) {
+			out, err := tx.UpsertFact(r.Context(), in.MemoryRecord, in.Key, in.Value, p.Subject, v.Ceiling)
 			if err != nil {
 				return 0, nil, err
 			}

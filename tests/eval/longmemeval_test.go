@@ -297,7 +297,7 @@ func TestLongMemEval(t *testing.T) {
 				ref := fmt.Sprintf("%s/%d/%d", q.ID, s.i, r)
 				rec := cmi.MemoryRecord{Scope: cmi.Scope{Kind: cmi.ScopeSubject, ID: q.ID}, Kind: cmi.KindEpisodic, Content: text, Sensitivity: cmi.SensitivityInternal,
 					Provenance: cmi.Provenance{Source: "idp-host", Ref: ref, ObservedAt: s.at.Add(time.Duration(r) * time.Second), RecordedBy: "eval"}, Validity: cmi.Validity{ValidFrom: s.at}}
-				made, err := store.CreateMemory(ctx, tenant, rec, "eval", cmi.SensitivityRestricted)
+				made, err := createMemory(ctx, store, tenant, rec)
 				if err != nil {
 					t.Fatal(ref, err)
 				}

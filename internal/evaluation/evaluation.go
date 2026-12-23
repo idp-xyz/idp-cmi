@@ -75,7 +75,11 @@ func (s *Suite) Run(ctx context.Context, tenant, by string) (*postgres.Evaluatio
 		if validity.ValidUntil.IsZero() {
 			rec.Validity = cmi.Validity{ValidFrom: now(), ValidUntil: now().Add(10 * time.Minute)}
 		}
-		m, err := s.Store.CreateMemory(ctx, tenant, rec, RecordedBy, cmi.SensitivityRestricted)
+		var m *cmi.MemoryRecord
+		err := s.Store.WriteMemory(ctx, tenant, func(tx postgres.MemoryTx) (err error) {
+			m, err = tx.CreateMemory(ctx, rec, RecordedBy, cmi.SensitivityRestricted)
+			return err
+		})
 		if err != nil {
 			return "", err
 		}

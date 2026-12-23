@@ -102,18 +102,7 @@ func rank(sensitivity string) int {
 	return map[string]int{cmi.SensitivityPublic: 0, cmi.SensitivityInternal: 1, cmi.SensitivityConfidential: 2, cmi.SensitivityRestricted: 3}[sensitivity]
 }
 
-// CreateMemory appends a record. The writer's ceiling bounds the record's sensitivity; the policy's
-// default TTL applies when no validUntil was given.
-func (s *Store) CreateMemory(ctx context.Context, tenant string, in cmi.MemoryRecord, by string, ceiling string) (*cmi.MemoryRecord, error) {
-	var out *cmi.MemoryRecord
-	err := s.InTenant(ctx, tenant, func(tx pgx.Tx) (err error) {
-		out, err = s.insertMemory(ctx, tx, tenant, in, by, ceiling)
-		return err
-	})
-	return out, err
-}
-
-// insertMemory is CreateMemory inside a caller's transaction (consolidation writes its statements
+// insertMemory appends a record inside the caller's transaction: a write (MemoryTx), a share, a consolidation (which writes its statements
 // and marks its inputs atomically, D15). The content is scanned (D12) and embedded (D11) here.
 func (s *Store) insertMemory(ctx context.Context, tx pgx.Tx, tenant string, in cmi.MemoryRecord, by string, ceiling string) (*cmi.MemoryRecord, error) {
 	in.Normalize()
