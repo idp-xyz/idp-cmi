@@ -17,6 +17,7 @@ import (
 	"idp-cmi/internal/embedding"
 	"io/fs"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -162,8 +163,25 @@ func latest() int {
 	return m[len(m)-1].version
 }
 
+// missingMigrations names the known migrations that have not run although a later one has. Migrate starts after the newest one
+// that ran, so it would pass over them without a word.
+func missingMigrations(applied []int, known []migration) []string {
+	newest := 0
+	for _, v := range applied {
+		newest = max(newest, v)
+	}
+	var missing []string
+	for _, m := range known {
+		if m.version < newest && !slices.Contains(applied, m.version) {
+			missing = append(missing, m.name)
+		}
+	}
+	return missing
+}
+
 // Migrate applies pending migrations as the schema owner, one transaction each, serialized by an
-// advisory lock.
+// advisory lock. A database that misses an earlier migration is refused and nothing is run: a later one
+// may have changed what the missing one was written for, so a person decides (ADR-0001 D103).
 func Migrate(ctx context.Context, ownerURL string) (applied []string, err error) {
 	return MigrateUpTo(ctx, ownerURL, 0)
 }
@@ -184,10 +202,15 @@ func MigrateUpTo(ctx context.Context, ownerURL string, maxVersion int) (applied 
 		return nil, err
 	}
 	var current int
-	if err := conn.QueryRow(ctx, `SELECT coalesce(max(version), 0) FROM schema_migrations`).Scan(&current); err != nil {
+	var ran []int
+	if err := conn.QueryRow(ctx, `SELECT coalesce(max(version), 0), array_agg(version) FROM schema_migrations`).Scan(&current, &ran); err != nil {
 		return nil, err
 	}
-	for _, m := range load() {
+	known := load()
+	if missing := missingMigrations(ran, known); len(missing) > 0 {
+		return nil, fmt.Errorf("migrations missing from the database although later ones ran: %s (nothing was applied)", strings.Join(missing, ", "))
+	}
+	for _, m := range known {
 		if m.version <= current {
 			continue
 		}
